@@ -1,11 +1,19 @@
 # Store listing drafts
 
-These files prepare the Mac App Store listing and static website copy. The
-listing has not been submitted for review or approved for release. The separate
-Support and Privacy website was owner-approved and published.
+These local drafts describe the owner-approved Mac App Store product for Codex
+and Claude Code only. The full GitHub version remains separate, including
+regular chats, Claude projects and account usage. This scope decision does not
+authorize App Review submission or release. The listing has not been submitted
+for review or released. Store build 70 is selected in the version 0.2.5 draft
+with Missing Compliance. The app remains Prepare for Submission with manual
+release selected. The selection, description and reviewer notes were saved and
+verified after reload. Its processed profile-free package is unavailable for
+TestFlight; compliance and final validation remain open.
 
-- `APP_STORE_METADATA.md` contains proposed listing text, verified website URLs
-  and screenshot notes.
+The separate Support and Privacy website was owner-approved and published.
+Changes to these local source files are not evidence of a live website update.
+
+- `APP_STORE_METADATA.md` contains proposed listing text and screenshot notes.
 - `REVIEW_NOTES.md` contains reviewer-facing workflow instructions.
 - `PRIVACY_ANSWERS.md` maps the local-only Store build to privacy questions.
 - `site/` contains the reviewed policy/support source. The published policy also
@@ -18,7 +26,9 @@ live desktop/narrow navigation. The site has no scripts, remote assets,
 analytics, forms or log uploader. Its mail link opens the user's mail app with
 no prefilled message or attachment. Monitoring does not load the website.
 
-The records below are historical, ending November 6, 2026 at 06:17 UTC. The November 12 source updates include separate direct-download privacy disclosures and Store-only listing copy. Their live website publication has not yet been verified.
+## Historical evidence, November 6, 2026
+
+The records below end on November 6, 2026 at 06:17 UTC. They do not establish the current listing, candidate or live website state. See [current Store readiness](../APP_STORE_READINESS.md) for later evidence.
 
 The owner approved a free app and **Spacelydigital@gmail.com** as the public
 support contact. The release App ID `com.spacelydigital.agentboard` is registered.

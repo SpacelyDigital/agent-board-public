@@ -1,6 +1,6 @@
 # App Store listing draft
 
-This copy describes the sandboxed Store edition. Final screenshots and behavior must be checked against the candidate submitted for review. Price: Free.
+This local draft reflects the owner-approved Mac App Store scope: Codex and Claude Code only. The full GitHub version remains separate and includes regular chats, Claude projects and account usage. Scope approval does not authorize App Review submission or release. Final screenshots and behavior must be checked against the candidate approved for submission. Price: Free.
 
 ## Name
 
@@ -16,7 +16,7 @@ See which coding chats are working, waiting for you or ready to review, and retu
 
 ## Description
 
-Agent Board is a local status board for your AI coding chats. It works with the Codex app and Claude Code in Claude Desktop on this Mac. See which chats are working, waiting for you or ready to review, and jump back to the right one.
+Agent Board is a local status board for your AI coding chats. It works with Codex and Claude Code on this Mac, including Claude Code sessions in Claude Desktop. See which chats are working, waiting for you or ready to review, and jump back to the right one.
 
 Mark replies Reviewed, restore them from history, snooze a card or give it a name that is easier to recognize. New activity returns to the board. Your original conversations remain unchanged.
 
@@ -24,7 +24,7 @@ Choose a layout, theme and text size. Monitoring can continue from the menu bar 
 
 The built-in Sample Board lets you try the workflow without connecting a provider. Live monitoring reads only the local source folders you select. Codex weekly usage can appear when a verified local session record contains it; readings may be absent or stale.
 
-Board data stays on your Mac. There is no Agent Board account, analytics, advertising or developer-operated server. This edition does not monitor regular ChatGPT or Claude account chats, retrieve account usage or read saved sign-ins. Provider file formats can change; activity that cannot be confirmed is shown as unavailable.
+Board data stays on your Mac. There is no Agent Board account, analytics, advertising or developer-operated server. This edition does not monitor regular ChatGPT or Claude account chats or Claude cloud projects, retrieve account usage or read saved sign-ins. Provider file formats can change; activity that cannot be confirmed is shown as unavailable.
 
 Requires an Apple silicon Mac with macOS 13 or later. Live monitoring requires the supported provider apps and their separate accounts.
 

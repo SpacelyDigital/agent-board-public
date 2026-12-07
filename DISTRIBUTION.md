@@ -1,5 +1,31 @@
 # Mac distribution
 
+The owner approved two separate products: the full GitHub direct-download
+version, including regular chats, Claude projects and account usage, and a
+Mac App Store version for Codex and Claude Code only. The Store version reads
+local records; optional account readers remain in the full version. Scope
+approval does not authorize App Review submission or release.
+
+Full build 68 is the current verified Mac and GitHub release. Store build 70 is
+a processed engineering upload, not a Store release. Its profile-free package
+received ITMS-90889 and is unavailable for TestFlight. Build 70 is selected in
+the version 0.2.5 draft with Missing Compliance. The app remains Prepare for
+Submission with manual release selected. These states were verified after
+reload; export classification and the remaining Store checks are still open.
+
+Allocate a new build number and freeze source for each candidate. Bind the
+installed app, channel-specific artifacts and deployments to that candidate's
+receipt. Verify each target after deployment. A Store TestFlight candidate must
+meet the approved Store feature scope and its own Apple delivery and workflow
+checks; it does not inherit full-version validation.
+
+The direct download builder requires `--version` and `--build-number`. It checks
+both the app and collector identity before packaging and writes to build-specific
+paths. A local preview or a different feature set is recorded separately from
+the full release.
+
+## Historical Store packaging
+
 The preserved Store engineering candidate is **0.2.5 build 25** with explicit
 US-only optional support. It is an ad-hoc signed Apple-silicon app and unsigned
 installer, not a final Store package. Submission readiness is false. The owner
@@ -100,12 +126,15 @@ Record actual results without promoting previous-build or fixture success.
 
 ## Data and optional external services
 
-The Store archive excludes the prototype’s saved-sign-in, provider-command and
-cloud-project helpers. It has no developer-operated reporting or telemetry
-endpoint. Board state, bookmarks and logs stay local. Quotas use local cached
-observations and the optional quota-only Claude plugin; they may be unavailable
-or stale. Monitoring does not send model prompts.
+The Store archive excludes the full version's saved-sign-in, account-chat,
+provider-command and cloud-project helpers. It has no developer-operated
+reporting or telemetry endpoint. Board state, bookmarks and logs stay local.
+Codex weekly usage can appear from verified local session records and may be
+absent or stale. Claude account usage and its quota plugin are excluded.
+Monitoring does not send model prompts.
 
+The current Store candidate uses hidden support, with no payment link, QR code
+or storefront check. In the historical optional `us-external` configuration,
 Apple StoreKit may process a current-storefront request while About is active
 and again on a support click. The app does not persist/report its result. The
 QR is bundled and has no remote image service. A user-chosen mail or Ko-fi
