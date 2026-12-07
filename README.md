@@ -1,5 +1,16 @@
 # Agent Board
 
+## Downloads and backups
+
+| Edition | Features | Latest package backup |
+| --- | --- | --- |
+| Full Mac edition | Codex, Claude Code, regular chats, Claude projects and account usage | [Full build 72 preview](https://github.com/SpacelyDigital/agent-board-public/releases/tag/full-0.2.5-build72-backup) |
+| Mac App Store edition | Local Codex and Claude Code sessions | [Store build 72 preview and uploaded build 70](https://github.com/SpacelyDigital/agent-board-public/releases/tag/store-0.2.5-build72-backup) |
+
+The [December 6 source backup](https://github.com/SpacelyDigital/agent-board-public/releases/tag/source-backup-2026-12-06) contains the current source for both editions. Its runtime matches build 72. It includes the later edition documentation and related test updates. All 745 tests passed for that source snapshot.
+
+The [current signed and notarized full download](https://github.com/SpacelyDigital/agent-board-public/releases/latest) is build 68. Build 72 packages are engineering previews. The Store draft observations below were last verified on November 12.
+
 The full GitHub direct-download version monitors Codex and Claude Code locally and offers optional account connections for regular ChatGPT and Claude chats, Claude projects and usage. The owner-approved Mac App Store version covers Codex and Claude Code only, using local records and no account readers. Approval of that Store scope does not authorize App Review submission or release. Store packaging and submission readiness are tracked in [APP_STORE_READINESS.md](APP_STORE_READINESS.md); older Store build records are historical.
 
 Agent Board is a local Mac dashboard for Codex, ChatGPT, Claude Code and Claude

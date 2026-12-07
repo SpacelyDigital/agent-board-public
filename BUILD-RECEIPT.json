@@ -1,9 +1,9 @@
 {
   "backup_date": "2026-12-06",
   "product": "Agent Board",
-  "kind": "source backup for both editions",
+  "kind": "repository source with edition guide",
   "source_files": 203,
-  "source_manifest_sha256": "e008787a06267e6d31e192737a3eaa56e9e9caa71c3eb8898c2a7e48d73a8d8a",
+  "source_manifest_sha256": "6460e7f48e35b07ea032f593f8f0ee97c2a132b7a47ff57ed590a90690f1a409",
   "changes_since_build72": [
     "APP_STORE_PACKAGING.md",
     "APP_STORE_READINESS.md",
@@ -18,7 +18,7 @@
   "automated_tests": {
     "count": 745,
     "result": "passed",
-    "scope": "current source snapshot in isolated home"
+    "scope": "exact tagged source snapshot before repository-only edition guide addition"
   },
   "latest_built_snapshot": {
     "version": "0.2.5",
@@ -30,5 +30,8 @@
     "codex_claude_code": "https://github.com/SpacelyDigital/agent-board-public/releases/tag/store-0.2.5-build72-backup"
   },
   "signed_download": "https://github.com/SpacelyDigital/agent-board-public/releases/tag/engineering-0.2.5-build68",
-  "executable_build_created_for_this_backup": false
+  "executable_build_created_for_this_backup": false,
+  "source_backup_tag": "source-backup-2026-12-06",
+  "source_backup_commit": "18d1d14d67f77ed5f7cf2b83ac610d6b96703bc2",
+  "source_backup_manifest_sha256": "e008787a06267e6d31e192737a3eaa56e9e9caa71c3eb8898c2a7e48d73a8d8a"
 }
