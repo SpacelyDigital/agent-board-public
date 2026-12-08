@@ -146,7 +146,16 @@ def validated_profile_bytes(profile):
 def validate_embedded_profile(app, configuration, profile):
     embedded = app / "Contents/embedded.provisionprofile"
     if configuration.signing_channel == "store-distribution" and configuration.provisioning_profile:
-        if profile_file_bytes(embedded) != validated_profile_bytes(profile):
+        content = validated_profile_bytes(profile)
+        try:
+            expires = datetime.fromisoformat(profile["expires_utc"])
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError("The validated profile expiration is invalid.") from error
+        if expires.tzinfo is None or expires.utcoffset() is None:
+            raise ValueError("The validated profile expiration must include its timezone.")
+        if expires <= datetime.now(timezone.utc):
+            raise ValueError("The provisioning profile expired during build validation.")
+        if profile_file_bytes(embedded) != content:
             raise ValueError("The embedded profile differs from the validated snapshot.")
     elif embedded.exists() or embedded.is_symlink():
         raise ValueError("This build must not contain an unexpected provisioning profile.")
@@ -566,6 +575,9 @@ def main():
               "bundle_checks": proof, "package_checks": package_proof,
               "source_sha256": source,
               "artifacts": [{"name": package.name, "bytes": package.stat().st_size, "sha256": sha256(package)}]}
+    if profile:
+        # Signing and exact package validation can outlast the initial profile check.
+        validate_embedded_profile(app, configuration, profile)
     (output / "STORE-PACKAGE-CHECKS.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
 

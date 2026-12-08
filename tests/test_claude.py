@@ -460,6 +460,219 @@ assert sys.modules['process_reader'] is None
             self.assertTrue(all(offset > 0 for offset in offsets))
             self.assertEqual(sum(offsets), 400)
 
+    @staticmethod
+    def append_history(path, record):
+        with path.open("a") as stream:
+            stream.write(json.dumps({"sessionId": path.stem, **record}) + "\n")
+
+    def backlogged_histories(self, active_count=1, active_padding=2000, cold_count=38):
+        active, cold = [], []
+        for index in range(active_count):
+            path = self.path.with_name(f"active-{index}.jsonl")
+            self.append_history(path, self.prompt(f"active-turn-{index}", self.now))
+            self.append_history(path, {"type": "progress", "content": "x" * active_padding})
+            os.utime(path, (self.now, self.now))
+            for _ in range(32):
+                if not self.source._transcript(path)["history_checking"]:
+                    break
+            else:
+                self.fail("The active fixture did not warm up")
+            active.append(path)
+        for index in range(cold_count):
+            path = self.path.with_name(f"cold-{index:02}.jsonl")
+            self.append_history(path, self.prompt(f"cold-turn-{index}", self.now - 120))
+            self.append_history(path, {"type": "progress", "content": "x" * 20000})
+            os.utime(path, (self.now - 120, self.now - 120))
+            cold.append(path)
+        return active, cold
+
+    @patch("claude_source.TRANSCRIPT_POLL_SECONDS", 10)
+    @patch("claude_source.TRANSCRIPT_POLL_BYTES", 8192)
+    def test_warm_active_history_stays_verified_while_every_cold_history_progresses(self):
+        active, cold = self.backlogged_histories()
+        original = self.source._transcript
+        read_bytes = []
+        budgets = set()
+        first = None
+
+        def read(path, captions=True, budget=None):
+            budgets.add(id(budget))
+            before = budget.remaining
+            result = original(path, captions=captions, budget=budget)
+            read_bytes.append(before - budget.remaining)
+            return result
+
+        with patch.object(self.source, "_transcript", side_effect=read):
+            for poll in range(40):
+                at = self.now + poll * 2
+                self.append_history(active[0], {"type": "progress", "content": "progress"})
+                os.utime(active[0], (at, at))
+                read_bytes.clear()
+                budgets.clear()
+                rows, _ = self.source.scan(at, self.now - 3600)
+                row = next(item for item in rows if item["id"] == "active-0")
+                first = first or row
+                self.assertEqual(row["status"], "cooking", f"poll {poll}")
+                self.assertFalse(row["history_checking"])
+                self.assertEqual(row["event_id"], first["event_id"])
+                self.assertEqual(row["history_revision"]["size"], active[0].stat().st_size)
+                self.assertEqual(row["history_revision"]["generation"], first["history_revision"]["generation"])
+                self.assertEqual(len(budgets), 1)
+                self.assertLessEqual(sum(read_bytes), 8192)
+        self.assertTrue(all(self.source._tails[path].offset > 0 for path in cold))
+
+    @patch("claude_source.TRANSCRIPT_POLL_SECONDS", 10)
+    @patch("claude_source.TRANSCRIPT_POLL_BYTES", 8192)
+    def test_freshly_touched_cold_backlog_cannot_displace_warm_active_history(self):
+        active, cold = self.backlogged_histories()
+        for path in cold:
+            os.utime(path, (self.now, self.now))
+        first = None
+        for poll in range(40):
+            at = self.now + poll * 2
+            self.append_history(active[0], {"type": "progress", "content": "progress"})
+            os.utime(active[0], (at, at))
+            rows, _ = self.source.scan(at, self.now - 3600)
+            row = next(item for item in rows if item["id"] == "active-0")
+            first = first or row
+            self.assertEqual(row["status"], "cooking", f"poll {poll}")
+            self.assertFalse(row["history_checking"])
+            self.assertEqual(row["event_id"], first["event_id"])
+            self.assertEqual(row["history_revision"]["size"], active[0].stat().st_size)
+        self.assertTrue(all(self.source._tails[path].offset > 0 for path in cold))
+
+    @patch("claude_source.TRANSCRIPT_POLL_SECONDS", 10)
+    @patch("claude_source.TRANSCRIPT_POLL_BYTES", 8192)
+    def test_two_growing_histories_keep_stable_rotation_despite_recency_changes(self):
+        active, cold = self.backlogged_histories(active_count=2, active_padding=700, cold_count=4)
+        original = self.source._transcript
+        first_reads, reads = [], []
+
+        def read(path, captions=True, budget=None):
+            reads.append(path.stem)
+            return original(path, captions=captions, budget=budget)
+
+        with patch.object(self.source, "_transcript", side_effect=read):
+            for poll in range(12):
+                at = self.now + poll * 2
+                for index, path in enumerate(active):
+                    self.append_history(path, {"type": "progress", "content": "progress"})
+                    # Provider recency order swaps while identities stay fixed.
+                    modified = at if index == poll % 2 else at - 1
+                    os.utime(path, (modified, modified))
+                reads.clear()
+                rows, _ = self.source.scan(at, self.now - 3600)
+                first_reads.append(reads[0])
+                for row in rows:
+                    if row["id"].startswith("active-"):
+                        self.assertEqual(row["status"], "cooking")
+                        self.assertFalse(row["history_checking"])
+        self.assertEqual(first_reads, ["active-0", "active-1"] * 6)
+        self.assertTrue(all(self.source._tails[path].offset > 0 for path in cold))
+
+    @patch("claude_source.TRANSCRIPT_POLL_BYTES", 8192)
+    def test_foreground_reserves_background_time_and_bytes_within_one_budget(self):
+        active, cold = self.backlogged_histories(active_padding=20000, cold_count=2)
+        self.append_history(active[0], {"type": "progress", "content": "changed"})
+        os.utime(active[0], (self.now, self.now))
+        original = self.source._transcript
+        clock = [100.0]
+        background_started, consumed = [], []
+
+        def read(path, captions=True, budget=None):
+            before = budget.remaining
+            if path in cold and not background_started:
+                background_started.append((clock[0], budget.deadline, before))
+            result = original(path, captions=captions, budget=budget)
+            consumed.append(before - budget.remaining)
+            if path in active:
+                clock[0] = budget.deadline
+            return result
+
+        with patch("claude_source.time.monotonic", side_effect=lambda: clock[0]), \
+                patch.object(self.source, "_transcript", side_effect=read):
+            self.source.scan(self.now, self.now - 3600)
+        started, deadline, remaining = background_started[0]
+        self.assertGreater(deadline, started)
+        self.assertAlmostEqual(deadline, 100.075)
+        self.assertEqual(remaining, 1024)
+        self.assertEqual(sum(consumed), 8192)
+        self.assertEqual(sum(self.source._tails[path].offset for path in cold), 1024)
+
+    @patch("claude_source.TRANSCRIPT_POLL_SECONDS", 10)
+    @patch("claude_source.TRANSCRIPT_POLL_BYTES", 8192)
+    def test_over_budget_active_append_stays_unconfirmed_until_verified(self):
+        active, cold = self.backlogged_histories(active_padding=20000, cold_count=2)
+        for poll in range(6):
+            at = self.now + poll * 2
+            self.append_history(active[0], {"type": "progress", "content": "changed"})
+            os.utime(active[0], (at, at))
+            rows, _ = self.source.scan(at, self.now - 3600)
+            row = next(item for item in rows if item["id"] == "active-0")
+            self.assertEqual(row["status"], "disconnected")
+            self.assertTrue(row["history_checking"])
+            self.assertNotIn("history_revision", row)
+        self.assertTrue(all(self.source._tails[path].offset > 0 for path in cold))
+        self.append_history(active[0], self.assistant(timestamp=self.now + 13))
+        os.utime(active[0], (self.now + 13, self.now + 13))
+        for _ in range(8):
+            rows, _ = self.source.scan(self.now + 14, self.now - 3600)
+            row = next(item for item in rows if item["id"] == "active-0")
+            if not row["history_checking"]:
+                break
+        self.assertFalse(row["history_checking"])
+        self.assertEqual(row["status"], "ready")
+        self.assertEqual(row["preview_at"], self.now + 13)
+
+    @patch("claude_source.TRANSCRIPT_POLL_SECONDS", 10)
+    @patch("claude_source.TRANSCRIPT_POLL_BYTES", 8192)
+    def test_priority_verification_preserves_review_and_detects_rewritten_history(self):
+        from board_store import BoardStore
+        store = BoardStore(self.root / "board.sqlite3")
+        self.addCleanup(store.close)
+        self.now = store.activated_at + 1
+        active, _ = self.backlogged_histories(cold_count=4)
+        self.append_history(active[0], self.assistant(timestamp=self.now))
+        rows, _ = self.source.scan(self.now, self.now - 3600)
+        store.apply(rows, self.now)
+        reviewed = store.get("claude:active-0")
+        reviewed_revision = store.transcript_revision("active-0")
+        self.assertEqual(reviewed["status"], "ready")
+        store.review(reviewed["key"], reviewed["event_id"])
+        for poll in range(4):
+            at = self.now + poll + 1
+            self.append_history(active[0], {"type": "progress", "content": "progress"})
+            os.utime(active[0], (at, at))
+            rows, _ = self.source.scan(at, self.now - 3600)
+            store.apply(rows, at)
+            saved = store.get(reviewed["key"])
+            self.assertEqual(saved["reviewed_event"], saved["event_id"])
+            self.assertFalse(saved["notification_eligible"])
+        # A fresh mtime only grants scheduling priority, never permission to
+        # reuse a previously verified completion after its prefix was replaced.
+        active[0].write_text("")
+        self.append_history(active[0], self.prompt("replacement-turn", self.now + 10))
+        os.utime(active[0], (self.now + 10, self.now + 10))
+        rows, _ = self.source.scan(self.now + 10, self.now - 3600)
+        store.apply(rows, self.now + 10)
+        self.assertEqual(store.get(reviewed["key"])["status"], "cooking")
+        self.append_history(active[0], self.assistant(timestamp=self.now + 11))
+        os.utime(active[0], (self.now + 11, self.now + 11))
+        rows, _ = self.source.scan(self.now + 11, self.now - 3600)
+        store.apply(rows, self.now + 11)
+        completed = store.get(reviewed["key"])
+        self.assertEqual(completed["status"], "ready")
+        self.assertNotEqual(completed["event_id"], reviewed["event_id"])
+        self.assertTrue(completed["notification_eligible"])
+        self.assertNotEqual(store.transcript_revision("active-0")["generation"], reviewed_revision["generation"])
+        store.close()
+        restarted = BoardStore(self.root / "board.sqlite3")
+        self.addCleanup(restarted.close)
+        saved = restarted.get(reviewed["key"])
+        self.assertEqual(saved["event_id"], completed["event_id"])
+        self.assertEqual(saved["reviewed_event"], reviewed["event_id"])
+        self.assertTrue(saved["notification_eligible"])
+
     def test_expired_time_budget_cannot_reuse_ready_as_confirmed_after_append(self):
         self.write(self.prompt(), self.assistant())
         self.assertEqual(self.scan()["status"], "ready")

@@ -42,6 +42,8 @@ TRANSCRIPT_TEXT_CHARS = 64 * 1024
 TRANSCRIPT_MAX_FILES = 1024
 TRANSCRIPT_MAX_BUFFER_BYTES = 16 * 1024 * 1024
 TRANSCRIPT_MAX_IDENTITIES = 32768
+TRANSCRIPT_RECENT_SECONDS = 60
+TRANSCRIPT_BACKGROUND_BUDGET_FRACTION = 1 / 8
 BACKGROUND_MAX_IDENTITIES = 4096
 _INTERRUPT = re.compile(r"^\[Request interrupted by user(?: for tool use)?\]$")
 _LOCAL_SESSION = re.compile(r"^local_[A-Za-z0-9-]{1,64}$")
@@ -1501,12 +1503,38 @@ class ClaudeSource:
         eligible_paths = resident_paths
         retained = {path for _, path in resident_paths}
         self._tails = {path: cursor for path, cursor in self._tails.items() if path in retained}
-        budget = _TranscriptBudget()
+        recent_ids = active_ids | {identifier for identifier, _ in eligible_paths
+                                  if transcript_mtimes[identifier] / 1_000_000_000 >= now - TRANSCRIPT_RECENT_SECONDS}
+        priority_ids = {identifier for identifier, path in eligible_paths
+                        if identifier in active_ids or (identifier in recent_ids
+                            and path in self._tails and self._tails[path].indexed_signature is not None)}
+        if not priority_ids:
+            priority_ids = recent_ids
+        priority = sorted((item for item in eligible_paths if item[0] in priority_ids))
+        background = sorted((item for item in eligible_paths if item[0] not in priority_ids))
+        for group in (priority, background):
+            if group:
+                offset = self._scan_rotation % len(group)
+                group[:] = group[offset:] + group[:offset]
         if eligible_paths:
-            offset = self._scan_rotation % len(eligible_paths)
-            eligible_paths = eligible_paths[offset:] + eligible_paths[:offset]
             self._scan_rotation += 1
-        for session_id, path in eligible_paths:
+        eligible_paths = priority + background
+        # Warm recent histories and live work get verification every poll, even
+        # when restoring old histories gives the cold backlog a fresh mtime.
+        # Modification time only schedules work; the cursor verifies the prefix.
+        # Keep a share of the same global budget for older histories as well.
+        budget = _TranscriptBudget()
+        full_deadline = budget.deadline
+        reserved_bytes = 0
+        if priority and background:
+            reserved_bytes = int(budget.remaining * TRANSCRIPT_BACKGROUND_BUDGET_FRACTION)
+            budget.remaining -= reserved_bytes
+            duration = max(0.0, full_deadline - time.monotonic())
+            budget.deadline -= duration * TRANSCRIPT_BACKGROUND_BUDGET_FRACTION
+        for position, (session_id, path) in enumerate(eligible_paths):
+            if position == len(priority):
+                budget.remaining += reserved_bytes
+                budget.deadline = full_deadline
             if session_id not in eligible_ids:
                 continue
             try:

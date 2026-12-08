@@ -12,14 +12,14 @@
     },
     {
       "path": "APP_STORE_PACKAGING.md",
-      "bytes": 19555,
-      "sha256": "ba1ffd4c7fdcd2817d2a4d830fa069227c15b418b94006588f6062f1f50cd406",
+      "bytes": 20010,
+      "sha256": "032132d4074e6ee0bb295c73cfcf79301cafc9117e133269f1eefd4954728ae9",
       "mode": 420
     },
     {
       "path": "APP_STORE_READINESS.md",
-      "bytes": 21490,
-      "sha256": "f3343e60575af23c161a653bb5c656d60512e2d3ff9ea3cb3935118704da5fd5",
+      "bytes": 22208,
+      "sha256": "0daab2c79819b0c155bbcb47c2220b9cb49186073993fb81bd8b3078c429892f",
       "mode": 420
     },
     {
@@ -60,8 +60,8 @@
     },
     {
       "path": "MacApp.swift",
-      "bytes": 93632,
-      "sha256": "f1acf6afbec5a3270e6cf3d320fb661fadd441bb781c5e5ff4b5a18664e4fa0e",
+      "bytes": 93829,
+      "sha256": "27096667aba3034e59cb0de3fac24df9700e17afdbad10a08a0e90b9b995239d",
       "mode": 420
     },
     {
@@ -72,8 +72,8 @@
     },
     {
       "path": "README.md",
-      "bytes": 17752,
-      "sha256": "d392d226111ea78c6bf0105a2d93a309127121a2a3c70203d174502daed8d89b",
+      "bytes": 18135,
+      "sha256": "19b3222227a5bc40a7768b71db2115a98e07425974c5629b847bafa22e7fbf18",
       "mode": 420
     },
     {
@@ -114,8 +114,8 @@
     },
     {
       "path": "build_store.py",
-      "bytes": 37163,
-      "sha256": "b9385ad459905fad7ee16486b76594fa0a8d5650d1491d3a1655c5768c853ba6",
+      "bytes": 37881,
+      "sha256": "47b02697938d6abd0bdb6b6125bc059e307f872097149a83178c25ebb3995f5c",
       "mode": 420
     },
     {
@@ -174,8 +174,8 @@
     },
     {
       "path": "claude_source.py",
-      "bytes": 85786,
-      "sha256": "5d3f621fba09aac5487d1d1ec293896eaabcd9bd3e04bdb6415ecd4e12547c91",
+      "bytes": 87530,
+      "sha256": "aadf9e3abd409fdae99f327d54f179ffeb013a0817f3594021d9c5c70aef3014",
       "mode": 420
     },
     {
@@ -864,8 +864,8 @@
     },
     {
       "path": "tests/native_sample_login_smoke.py",
-      "bytes": 28380,
-      "sha256": "eac918bb2e3a8baeff8dce885f6ef346c6911ae41cda322be1656cd799734ad2",
+      "bytes": 35337,
+      "sha256": "92fd249cedd191d81fd7ebe83e5d3f914e629a00f30f63096e8ce19ce16351f3",
       "mode": 420
     },
     {
@@ -1002,8 +1002,8 @@
     },
     {
       "path": "tests/test_claude.py",
-      "bytes": 61776,
-      "sha256": "575f414eedcec08863215a03ac4d6e5b6e31b42a4336f8d3dcd1cf6f3bdb89e4",
+      "bytes": 73103,
+      "sha256": "bb7940d359c99353b5cd3a51d042d5e4bbd8152c192cac7fce14e77272da8b22",
       "mode": 420
     },
     {
@@ -1164,8 +1164,8 @@
     },
     {
       "path": "tests/test_store_packaging.py",
-      "bytes": 75269,
-      "sha256": "b054f9855f86f9c02d03ff1d5bf78085e3e0ec2a5f07eb5862b013b0b1ca2ff6",
+      "bytes": 80740,
+      "sha256": "1277cbad1b51deddfbe8b3656d1d81695810f4302b7128540eeafef1d30f80dc",
       "mode": 420
     },
     {

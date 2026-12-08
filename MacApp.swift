@@ -1200,17 +1200,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         }
         do {
             let bookmark = try selected.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess], includingResourceValuesForKeys: nil, relativeTo: nil)
+            // A failed replacement must leave the saved grant and its active
+            // scope intact. Direct builds can also use ordinary picker URLs.
+            let activated = selected.startAccessingSecurityScopedResource()
+            guard activated || !runtime.sandboxed else { throw CocoaError(.fileReadNoPermission) }
             defaults.set(bookmark, forKey: key)
             if key == "claudeDesktopSessionsBookmarkV2" { defaults.removeObject(forKey: "claudeSourceBookmark") }
-            if let provider {
+            if let provider, activated {
                 if let previous = sourceURLs[provider] {
                     previous.stopAccessingSecurityScopedResource()
                     accessURLs.removeAll { $0 == previous }
                 }
-                if validSourceGrant(selected, provider: provider) && selected.startAccessingSecurityScopedResource() {
-                    accessURLs.append(selected)
-                    sourceURLs[provider] = selected
-                }
+                accessURLs.append(selected)
+                sourceURLs[provider] = selected
             }
             sourceAccessChanged = true
         } catch {

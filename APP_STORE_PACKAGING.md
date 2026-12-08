@@ -1,4 +1,8 @@
-# Current Store engineering status, November 12, 2026
+# Store engineering status, December 8, 2026
+
+The December 8 packaging changes recheck the pinned provisioning profile's expiration after native validation and package verification. A profile that expires during the build cannot receive a successful package-check receipt. This does not create a profile or establish TestFlight eligibility. No matching Agent Board profile was found in the local profile caches, and the export classification is still unanswered.
+
+## Last Apple observation, November 12, 2026
 
 Full build 68 is installed and published. Apple processed the profile-free Store build 70 with warning ITMS-90889. Build 70 is selected in the version 0.2.5 draft with Missing Compliance. The app remains Prepare for Submission with manual release selected; the selection, description and reviewer notes were saved and verified after reload. TestFlight requires a fresh provisioned build. The owner-approved Store product covers Codex and Claude Code using local records. Regular chats, Claude cloud projects and account usage remain in the separate full GitHub version; account-feature parity is not required for the Store product. Earlier build 25/27/29 observations below are historical.
 

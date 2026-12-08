@@ -651,6 +651,91 @@ class StoreProfileSnapshotTests(unittest.TestCase):
                 patch("subprocess.run", side_effect=AssertionError("No real CMS, compiler, or signer")):
             return build_store.read_profile(self.external, self.config)
 
+    def test_embedded_profile_expiry_uses_current_time_and_timezone(self):
+        profile = self.read()
+        app = self.root / "ExpiryFixture.app"
+        embedded = app / "Contents/embedded.provisionprofile"
+        embedded.parent.mkdir(parents=True)
+        embedded.write_bytes(profile["data"])
+        expires = datetime.fromisoformat(profile["expires_utc"])
+        profile["expires_utc"] = expires.astimezone(timezone(timedelta(hours=-5))).isoformat()
+
+        class Clock(datetime):
+            current = expires - timedelta(microseconds=1)
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current.astimezone(tz) if tz else cls.current.replace(tzinfo=None)
+
+        with patch("build_store.datetime", Clock):
+            build_store.validate_embedded_profile(app, self.config, profile)
+            for current in (expires, expires + timedelta(seconds=1)):
+                Clock.current = current
+                with self.subTest(current=current), self.assertRaisesRegex(ValueError, "expired"):
+                    build_store.validate_embedded_profile(app, self.config, profile)
+            Clock.current = expires - timedelta(seconds=1)
+            for invalid in (expires.replace(tzinfo=None).isoformat(), "not-a-date", None):
+                with self.subTest(expiration=invalid), self.assertRaisesRegex(ValueError, "expiration"):
+                    build_store.validate_embedded_profile(app, self.config, {**profile, "expires_utc": invalid})
+        self.assertEqual(embedded.read_bytes(), self.original)
+
+    def test_profile_expiring_during_build_or_package_check_cannot_get_success_receipt(self):
+        profile = self.read()
+        expires = datetime.fromisoformat(profile["expires_utc"])
+        args = type("Arguments", (), {"distribution": True, "preview": False, "profile_free": False,
+                                      "app_signing_identity": "Apple Distribution: Fixture",
+                                      "installer_signing_identity": "3rd Party Mac Developer Installer: Fixture",
+                                      "provisioning_profile": self.external})()
+
+        class Clock(datetime):
+            current = expires - timedelta(seconds=1)
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current.astimezone(tz) if tz else cls.current.replace(tzinfo=None)
+
+        for stage in ("build", "package-check"):
+            with self.subTest(stage=stage):
+                output = self.root / ("expiry-" + stage)
+                app = self.root / (stage + ".app")
+                embedded = app / "Contents/embedded.provisionprofile"
+                embedded.parent.mkdir(parents=True)
+                Clock.current = expires - timedelta(seconds=1)
+
+                def fixture_build(identity, **kwargs):
+                    embedded.write_bytes(kwargs["provisioning_profile_bytes"])
+                    if stage == "build":
+                        Clock.current = expires
+                    return app
+
+                def bundle_check(bundle, config, pinned):
+                    build_store.validate_embedded_profile(bundle, config, pinned)
+                    return {}
+
+                def package_command(arguments):
+                    self.assertEqual(arguments[:2], ["/usr/bin/productbuild", "--component"])
+                    Path(arguments[-1]).write_bytes(b"disposable package")
+
+                def package_check(*arguments):
+                    Clock.current = expires
+                    return {}
+
+                with patch("build_store.datetime", Clock), \
+                        patch("build_store.parse_arguments", return_value=(args, self.config, output)), \
+                        patch("build_store.read_profile", return_value=profile), \
+                        patch("build_store.source_hashes", return_value={}), \
+                        patch("build_store.build_app", side_effect=fixture_build), \
+                        patch("build_store.validate_store_bundle", side_effect=bundle_check), \
+                        patch("build_store.checked", side_effect=package_command), \
+                        patch("build_store.verify_package", side_effect=package_check), \
+                        patch("build_store.validate_no_quarantine"), \
+                        patch("subprocess.run", side_effect=AssertionError("No real build, signing or account access")), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaisesRegex(ValueError, "expired"):
+                        build_store.main()
+                self.assertFalse((output / "STORE-PACKAGE-CHECKS.json").exists())
+                self.assertEqual(embedded.read_bytes(), self.original)
+
     def test_profile_replaced_after_preflight_cannot_change_validated_or_embedded_input(self):
         snapshots = []
 
@@ -847,6 +932,15 @@ class StoreProfileSnapshotTests(unittest.TestCase):
         identifiers = {app: self.config.bundle_id, main: self.config.bundle_id,
                        app / HELPER: self.config.helper_id, helper: self.config.helper_id, library: "library"}
         corrupt_during_verification = []
+        expire_during_verification = []
+        expires = datetime.fromisoformat(profile["expires_utc"])
+
+        class Clock(datetime):
+            current = expires - timedelta(seconds=1)
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current.astimezone(tz) if tz else cls.current.replace(tzinfo=None)
 
         def public_signature_tools(arguments):
             path = Path(arguments[-1])
@@ -855,6 +949,8 @@ class StoreProfileSnapshotTests(unittest.TestCase):
                 Path(str(prefix) + "0").write_bytes(certificates[path])
                 if corrupt_during_verification and path == helper:
                     embedded.write_bytes(self.replacement)
+                if expire_during_verification and path == library:
+                    Clock.current = expires
             return subprocess.CompletedProcess(arguments, 0, "", "Identifier=" + identifiers[path] +
                 "\nTeamIdentifier=ABCDEFGHIJ\nAuthority=Apple Distribution: Fixture\n")
 
@@ -880,6 +976,10 @@ class StoreProfileSnapshotTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not authorized by the supplied profile"):
                 validate_store_bundle(app, self.config, profile)
             certificates[main] = b"public certificate A"
+            expire_during_verification.append(True)
+            with patch("build_store.datetime", Clock), self.assertRaisesRegex(ValueError, "expired"):
+                validate_store_bundle(app, self.config, profile)
+            expire_during_verification.clear()
             corrupt_during_verification.append(True)
             with self.assertRaisesRegex(ValueError, "validated snapshot"):
                 validate_store_bundle(app, self.config, profile)

@@ -1,4 +1,10 @@
-# Current Store engineering status, November 12, 2026
+# Store engineering status, December 8, 2026
+
+The pre-change source backup was downloaded from GitHub and verified against all 203 working source files. The unchanged baseline passed all 745 tests. Subsequent changes require their own frozen-source test and package results; the earlier counts do not validate them.
+
+No matching Agent Board distribution profile was found in the local profile caches. The Apple Developer page currently requires sign-in, and no approved export classification is recorded. The final profile-backed TestFlight installation, provider workflows, resource observations, accessibility and minimum-OS gates below remain open until measured on that candidate. Local previews do not close those gates.
+
+## Last Apple observation, November 12, 2026
 
 Full build 68 is installed and published with a completed one-hour resource measurement. Store build 70 was uploaded and processed. Its profile-free package received ITMS-90889, which makes it unavailable for TestFlight. Build 70 is selected in the version 0.2.5 draft with Missing Compliance. The app remains Prepare for Submission with manual release selected. The selection, description and reviewer notes were saved and verified after reload. Export classification remains open. Store preview 69 provides supporting sample, persistence, recovery and privacy workflow evidence. Earlier build 25/27/29 observations below are historical.
 

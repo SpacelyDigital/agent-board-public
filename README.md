@@ -1,15 +1,15 @@
 # Agent Board
 
-## Downloads and backups
+## Editions and downloads
 
-| Edition | Features | Latest package backup |
+| Edition | Features | Download status |
 | --- | --- | --- |
-| Full Mac edition | Codex, Claude Code, regular chats, Claude projects and account usage | [Full build 72 preview](https://github.com/SpacelyDigital/agent-board-public/releases/tag/full-0.2.5-build72-backup) |
-| Mac App Store edition | Local Codex and Claude Code sessions | [Store build 72 preview and uploaded build 70](https://github.com/SpacelyDigital/agent-board-public/releases/tag/store-0.2.5-build72-backup) |
+| Full Mac edition | Codex, Claude Code, regular chats, Claude projects and account usage | [Signed and notarized build 68](https://github.com/SpacelyDigital/agent-board-public/releases/tag/engineering-0.2.5-build68) |
+| Mac App Store edition | Local Codex and Claude Code sessions | [Store engineering backups](https://github.com/SpacelyDigital/agent-board-public/releases/tag/store-0.2.5-build72-backup); not released on the Store |
 
-The [December 6 source backup](https://github.com/SpacelyDigital/agent-board-public/releases/tag/source-backup-2026-12-06) contains the current source for both editions. Its runtime matches build 72. It includes the later edition documentation and related test updates. All 745 tests passed for that source snapshot.
+The [December 8 source backup](https://github.com/SpacelyDigital/agent-board-public/releases/tag/source-backup-2026-12-08) contains the engineering changes for both editions. The [previous backup](https://github.com/SpacelyDigital/agent-board-public/releases/tag/source-backup-2026-12-06) was downloaded and verified against all 203 working source files before those changes. Package previews and source backups are labeled separately from the signed download. The Apple draft status below was last checked on November 12, not December 8.
 
-The [current signed and notarized full download](https://github.com/SpacelyDigital/agent-board-public/releases/latest) is build 68. Build 72 packages are engineering previews. The Store draft observations below were last verified on November 12.
+The December 8 changes keep active Claude Code histories from being crowded out by older histories, preserve working folder access when a replacement grant fails, and reject provisioning profiles that expire during a build. TestFlight and final Store acceptance still require the remaining checks in [APP_STORE_READINESS.md](APP_STORE_READINESS.md).
 
 The full GitHub direct-download version monitors Codex and Claude Code locally and offers optional account connections for regular ChatGPT and Claude chats, Claude projects and usage. The owner-approved Mac App Store version covers Codex and Claude Code only, using local records and no account readers. Approval of that Store scope does not authorize App Review submission or release. Store packaging and submission readiness are tracked in [APP_STORE_READINESS.md](APP_STORE_READINESS.md); older Store build records are historical.
 
@@ -18,13 +18,13 @@ chats. It shows which chats are working, waiting for your input or
 have a reply ready. Open returns to the original chat. Reviewed moves an item
 into dashboard history until new activity without changing the source chat.
 
-## Current direct build, November 12, 2026
+## Signed direct build and last Apple observation
 
 The current full Mac and GitHub release is 0.2.5 build 68, using the app identifier
 `local.agentboard.display`. Store build 70 is selected in the version 0.2.5 draft
-with Missing Compliance. The app remains Prepare for Submission with manual
-release selected, verified after reload. It has not been submitted for App
-Review or released. The full release's
+with Missing Compliance at the November 12 readback. That draft was Prepare for
+Submission with manual release selected, verified after reload. It had not been
+submitted for App Review or released. The full release's
 `BUILD-RECEIPT.json` records its exact version, build, signing, notarization and
 validation results. `SOURCE-MANIFEST.json` identifies the reviewed source files.
 It is not an App Store release.
@@ -100,7 +100,7 @@ account restores their status without changing review history.
 
 This shipping-status snapshot ends on November 6, 2026 at 06:17 UTC.
 
-The current shipping preparation is **0.2.5 build 27**, using the registered App
+The shipping preparation at that checkpoint was **0.2.5 build 27**, using the registered App
 ID `com.spacelydigital.agentboard` and explicit US-only optional support. Both
 application and installer signing completed, and the builder’s exact-package
 checks passed. Independent verification of the exact signed app and installer

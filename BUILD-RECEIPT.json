@@ -1,37 +1,49 @@
 {
-  "backup_date": "2026-12-06",
+  "backup_date": "2026-12-08",
   "product": "Agent Board",
-  "kind": "repository source with edition guide",
+  "kind": "tested source backup for full and coding-only Store editions",
   "source_files": 203,
-  "source_manifest_sha256": "6460e7f48e35b07ea032f593f8f0ee97c2a132b7a47ff57ed590a90690f1a409",
-  "changes_since_build72": [
-    "APP_STORE_PACKAGING.md",
-    "APP_STORE_READINESS.md",
-    "DISTRIBUTION.md",
-    "README.md",
-    "store-listing/APP_STORE_METADATA.md",
-    "store-listing/README.md",
-    "store-listing/REVIEW_NOTES.md",
-    "tests/test_store_privacy.py"
-  ],
-  "runtime_changed_since_build72": false,
-  "automated_tests": {
-    "count": 745,
-    "result": "passed",
-    "scope": "exact tagged source snapshot before repository-only edition guide addition"
-  },
-  "latest_built_snapshot": {
+  "source_manifest_sha256": "23954e7a562e171fa1c0d2bdc82c91ef52a46fca0ba8ab2425dbe358063262b2",
+  "pre_change_backup": "source-backup-2026-12-06",
+  "local_preview": {
     "version": "0.2.5",
-    "build": 72,
-    "status": "engineering preview"
+    "build": 74,
+    "full_compiled": true,
+    "store_compiled": true,
+    "signatures": "ad-hoc previews; not a signed release or TestFlight upload"
   },
-  "edition_backups": {
-    "full": "https://github.com/SpacelyDigital/agent-board-public/releases/tag/full-0.2.5-build72-backup",
-    "codex_claude_code": "https://github.com/SpacelyDigital/agent-board-public/releases/tag/store-0.2.5-build72-backup"
+  "changes": [
+    "Prioritize verified active Claude Code histories while retaining bounded progress for cold histories, including recently restored files.",
+    "Keep existing folder access and its saved bookmark if replacement activation fails.",
+    "Reject pinned provisioning profiles that expire during compilation or final package verification.",
+    "Keep current edition and Apple-state documentation distinct from historical observations."
+  ],
+  "validation": {
+    "unit_tests": 753,
+    "unit_result": "passed",
+    "full_packaged_collector_checks": 38,
+    "idle_fixture": {
+      "seconds": 120.006,
+      "disk_bytes_written": 376832,
+      "bytes_per_second": 3140.11,
+      "budget_bytes_per_second": 10240,
+      "passed": true,
+      "scope": "disposable idle fixture, including final checkpoint"
+    },
+    "store_package": "independent payload, sandbox, module/asset exclusion and binary checks passed",
+    "native": "optimized Store/direct compiles and folder-access fault fixtures passed; interactive workflow pending"
   },
-  "signed_download": "https://github.com/SpacelyDigital/agent-board-public/releases/tag/engineering-0.2.5-build68",
-  "executable_build_created_for_this_backup": false,
-  "source_backup_tag": "source-backup-2026-12-06",
-  "source_backup_commit": "18d1d14d67f77ed5f7cf2b83ac610d6b96703bc2",
-  "source_backup_manifest_sha256": "e008787a06267e6d31e192737a3eaa56e9e9caa71c3eb8898c2a7e48d73a8d8a"
+  "release_state": {
+    "signed_full_download": "engineering-0.2.5-build68",
+    "store_last_observed_build": 70,
+    "store_observation_date": "2026-11-12",
+    "apple_changed_for_this_backup": false,
+    "production_install_changed": false
+  },
+  "limitations": [
+    "Source backup; local preview binaries are not attached or promoted as production downloads.",
+    "TestFlight requires a matching profile and resolved export-compliance classification.",
+    "Final native user workflows, live provider handoffs, final macOS13 and accessibility checks remain unverified.",
+    "Idle-fixture result does not establish installed Store one-hour or 24-hour resource acceptance."
+  ]
 }
