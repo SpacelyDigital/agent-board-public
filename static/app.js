@@ -50,6 +50,7 @@
   let savedPages = [null];
   let savedNext = null;
   let savedRevision = 0;
+  let savedLiveKeys = new Set();
   let historyCursors = [null];
   let cardSequence = 0;
   let renameKey = null;
@@ -603,7 +604,14 @@
       savedArchive.dataset.version = signature;
       savedArchive.hidden = !savedCount && !savedArchive.open;
       setText(elements["saved-count"], savedCount);
-      if (savedArchive.open && archiveChanged) loadSaved();
+      if (archiveChanged) savedLiveKeys = new Set(liveKeys);
+      if (savedArchive.open && archiveChanged) {
+        // Retire only rows that just became live while the archive refreshes.
+        for (const entry of Array.from(elements["saved-list"].children)) {
+          if (savedLiveKeys.has(entry.dataset.savedKey)) entry.remove();
+        }
+        loadSaved();
+      }
     }
     renderBackground();
     const retained = new Set([...sessions, ...history, ...(state.background || [])].map(session => session.key));
@@ -807,7 +815,10 @@
       if (revision !== savedRevision || !archive.open) return;
       const fragment = document.createDocumentFragment();
       for (const row of result.rows) {
+        const key = row.provider + ":" + row.id;
+        if (savedLiveKeys.has(key)) continue;
         const li = make("li");
+        li.dataset.savedKey = key;
         const name = providerNames[row.provider] || row.provider;
         const info = [name, row.project, localTimestamp(row.updated_at), row.reviewed ? "Reviewed" : "",
           row.snoozed_until > now() ? "Snoozed until " + localTimestamp(row.snoozed_until) : ""];
@@ -831,7 +842,7 @@
         fragment.append(li);
       }
       elements["saved-list"].replaceChildren(fragment);
-      setText(elements["saved-message"], result.rows.length ? "" : "There are no saved conversations on this page.");
+      setText(elements["saved-message"], elements["saved-list"].childElementCount ? "" : "There are no saved conversations on this page.");
       savedNext = result.next;
       elements["saved-pages"].hidden = !savedNext && savedPages.length < 2;
       elements["saved-older"].disabled = !savedNext;
