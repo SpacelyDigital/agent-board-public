@@ -1239,7 +1239,50 @@ Build a dashboard showing aircraft near the TV.
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["background_reason"], "not_a_desktop_code_session")
 
-    def test_desktop_nested_or_late_titles_do_not_replace_safe_fallback(self):
+    def test_desktop_metadata_field_order_and_size_do_not_hide_sessions(self):
+        self.write(self.prompt(), self.assistant())
+        path = self.desktop_metadata()
+        ids = {"sessionId": "local_123", "cliSessionId": "session-1", "title": "Desktop title"}
+        nested = {"title": "Wrong title", "remoteControlSpawn": {"projectThreadChild": True, "rcChild": True}}
+        for payload in (
+            {"settings": {"image": "x" * 20000, **nested}, **ids},
+            {**ids, "settings": {"image": "x" * (4 * 1024 * 1024 + 12), **nested}},
+        ):
+            path.write_text(json.dumps(payload))
+            for _ in range(20):
+                items, _ = self.source.scan(self.now, self.now - 86400)
+                if items:
+                    break
+            self.assertEqual([(item["status"], item["title"]) for item in items], [("ready", "Desktop title")])
+            self.assertEqual(self.source.background_reasons, {})
+            with patch("claude_source._DesktopMetadataRead.advance", side_effect=AssertionError("unchanged reread")):
+                self.assertEqual(self.scan()["status"], "ready")
+
+    def test_partial_or_invalid_desktop_metadata_never_grants_identity(self):
+        self.write(self.prompt(), self.assistant())
+        path = self.desktop_metadata()
+        good = path.read_bytes()
+        partial = good[:-1] + b',"isArchived":true}'
+        path.write_bytes(partial)  # Duplicate top-level flag is ambiguous.
+        self.assertEqual(self.source.scan(self.now, self.now - 86400)[0], [])
+        with patch("claude_source._DesktopMetadataRead.advance", side_effect=AssertionError("invalid reread")):
+            self.assertEqual(self.source.scan(self.now, self.now - 86400)[0], [])
+        path.write_bytes(good)
+        self.assertEqual(self.scan()["status"], "ready")
+        changed = json.loads(good)
+        changed["settings"] = "x" * 100000
+        changed["isArchived"] = True
+        path.write_text(json.dumps(changed))
+        with patch("claude_source.DESKTOP_METADATA_POLL_BYTES", 1000):
+            self.assertEqual(self.source.scan(self.now, self.now - 86400)[0], [])
+            self.assertEqual(self.source._desktop_read.offset, 1000)
+            # Replace while the previous revision is still being parsed.
+            path.write_bytes(good)
+            item = self.scan()
+            self.assertEqual(item["status"], "ready")
+            self.assertEqual(self.source.background_reasons, {})
+
+    def test_desktop_late_top_level_title_wins_and_placeholder_uses_fallback(self):
         self.write(self.prompt(), self.assistant())
         self.registry(name="Known CLI title", status="idle")
         desktop = self.root / "desktop"
@@ -1248,7 +1291,7 @@ Build a dashboard showing aircraft near the TV.
         path.write_text(json.dumps({"cliSessionId": "session-1", "snapshot": {
             "title": "Nested unrelated title", "large": "x" * 50000}, "title": "Beyond bounded header"}))
         self.source.desktop_root = desktop
-        self.assertEqual(self.scan()["title"], "Known CLI title")
+        self.assertEqual(self.scan()["title"], "Beyond bounded header")
         path.write_text(json.dumps({"cliSessionId": "session-1",
                                     "title": "Remote Control session (from a project)"}))
         self.assertEqual(self.scan()["title"], "Known CLI title")

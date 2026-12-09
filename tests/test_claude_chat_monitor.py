@@ -178,6 +178,26 @@ class ClaudeChatMonitorTests(unittest.TestCase):
         self.scan(4)
         self.assertFalse(self.source.needs_input(ident))
 
+    def test_verified_catalog_allows_only_fresh_desktop_work_after_rate_limit(self):
+        desktop = DesktopReader()
+        self.source.desktop_source = desktop
+        self.set_row()
+        self.set_row(CHAT_B)
+        self.scan()
+        old = deepcopy(self.reader.snapshot["conversations"])
+        old[CHAT_B].update(live_status="running", needs_input=True)
+        now = self.now + 90
+        self.reader.snapshot.update(available=False, fresh=False, catalog_verified=True,
+                                    catalog_verified_at=now, conversations={}, catalog=old)
+        desktop.observed_at, desktop.chats = now, {CHAT_A: ("Title", "cooking")}
+        health = self.source.scan(self.store, now)
+        self.assertTrue(health["available"] and health["coverage_limited"])
+        self.assertEqual(self.item()["status"], "cooking")
+        self.assertIsNone(self.item(CHAT_B))
+        self.reader.snapshot.update(catalog_verified=False, account_scope=None, catalog={})
+        self.assertFalse(self.source.scan(self.store, now + 1)["available"])
+        self.assertFalse(self.source.cooking or self.source.open_chats(now + 1))
+
     def test_exact_desktop_work_is_discovered_between_cloud_reads_and_idle_does_not_complete_it(self):
         desktop = DesktopReader()
         self.source.desktop_source = desktop

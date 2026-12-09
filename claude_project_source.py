@@ -24,7 +24,7 @@ from urllib.parse import urlencode
 
 from claude_source import _literal_preview, _short, _timestamp
 from usage_source import (CLAUDE_DESKTOP, UsageUnavailable, _active_claude_org,
-                          _decrypt_chromium, _keychain_password)
+                          _decrypt_chromium, _keychain_password, account_file_revision)
 from process_reader import OutputLimitExceeded, read_process
 from privacy_network import ProviderRequestError, read_provider_json
 
@@ -48,7 +48,7 @@ class ProjectUnavailable(Exception):
         self.retry_after = retry_after
 
 
-def _session_token(folder: Path, now: float) -> str:
+def _session_grant(folder: Path, now: float) -> tuple[str, str]:
     """Select the intended native grant for the active account and organization."""
     try:
         config_path = folder / "config.json"
@@ -82,7 +82,8 @@ def _session_token(folder: Path, now: float) -> str:
             if not has_session_scope:
                 raise ProjectUnavailable("Claude's current desktop sign-in does not include Code-project access. Open a Code project in Claude, then retry.")
             raise ProjectUnavailable("Claude's existing Code-session sign-in is unavailable or expired. Open Claude to refresh its own sign-in.")
-        return max(candidates, key=lambda item: item[0])[1]
+        owner = hashlib.sha256((account + "\0" + organization).encode()).hexdigest()
+        return max(candidates, key=lambda item: item[0])[1], owner
     except ProjectUnavailable:
         raise
     except UsageUnavailable as error:
@@ -91,8 +92,13 @@ def _session_token(folder: Path, now: float) -> str:
         raise ProjectUnavailable("Claude's existing Code-session sign-in could not be read.") from None
 
 
+def _session_token(folder: Path, now: float) -> str:
+    return _session_grant(folder, now)[0]
+
+
 class _Client:
-    def __init__(self, token: str):
+    def __init__(self, token: str, account_scope: str | None = None):
+        self.account_scope = account_scope
         self.token = token
         self._lock = Lock()
         self._retry_at = 0.0
@@ -415,7 +421,14 @@ def _idle_thread_completion(client: _Client, channel_id: str, root: dict) -> dic
 
 def _collect(now: float, cutoff: float, tracked_ids: set[str], previous: dict[str, dict],
              client: _Client | None = None) -> tuple[list[dict], dict]:
-    client = client or _Client(_session_token(CLAUDE_DESKTOP, now))
+    client = client or _Client(*_session_grant(CLAUDE_DESKTOP, now))
+    owner = getattr(client, "account_scope", None)
+    if owner:
+        # Only identities from this account may be used for targeted remote reads.
+        prefix = "claude:project:" + owner + ":"
+        tracked_ids = {"project:" + key[len(prefix):] for key in tracked_ids if key.startswith(prefix)}
+        if previous.get("__project_scan__", {}).get("_account_scope") != owner:
+            previous = {}
     channels = _rows(client.get("/v1/code/channels?scope=all"))
     channels = [c for c in channels if _CHANNEL.fullmatch(str(c.get("id", "")))
                 and not c.get("archived_at") and not c.get("disabled_at")]
@@ -423,6 +436,7 @@ def _collect(now: float, cutoff: float, tracked_ids: set[str], previous: dict[st
         raise ProjectUnavailable("Claude returned more project channels than this reader supports.")
     observations: list[dict] = []
     errors = []
+    failed_channels = []
     discovery_errors = []
     root_checks = {}
     timeline_cursors = {}
@@ -691,6 +705,8 @@ def _collect(now: float, cutoff: float, tracked_ids: set[str], previous: dict[st
     with ThreadPoolExecutor(max_workers=4) as pool:
         for channel, (result, failures, optional_failures, checked, cursor, deferred) in zip(channels, pool.map(read_channel, channels)):
             observations.extend(result)
+            if failures:
+                failed_channels.append(channel["id"])
             errors.extend(failures)
             discovery_errors.extend(optional_failures)
             if checked:
@@ -704,13 +720,18 @@ def _collect(now: float, cutoff: float, tracked_ids: set[str], previous: dict[st
     # new provider evidence. The source cache preserves this value unchanged.
     for observation in observations:
         observation["project_status_observed_at"] = now
-    health = {"id": "claude_projects", "name": "Claude projects", "available": not errors,
+        if owner:
+            observation["project_scope"] = owner
+    health = {"id": "claude_projects", "name": "Claude projects", "available": not errors or len(failed_channels) < len(channels),
               "detail": ("Reading project and task status from Claude." if not errors else
                          "Some Claude project statuses could not be read. " + errors[0]),
               "last_seen": max((r["updated_at"] for r in observations), default=None),
               "_root_checks": root_checks, "_timeline_cursors": timeline_cursors,
               "_deferred_thread_ids": deferred_thread_ids}
-    if not errors and (discovery_errors or timeline_cursors or deferred_thread_ids):
+    if owner:
+        health.update(_account_scope=owner, _failed_channels=failed_channels,
+                      _visible_channels=[channel["id"] for channel in channels])
+    if health["available"] and (errors or discovery_errors or timeline_cursors or deferred_thread_ids):
         health.update(coverage_limited=True, detail="Reading confirmed Claude project statuses. Some threads still need to be checked.")
     return observations, health
 
@@ -739,7 +760,9 @@ def _fetch(now: float, cutoff: float, tracked_ids: set[str], previous: dict[str,
 
 
 class ClaudeProjectSource:
-    def __init__(self):
+    def __init__(self, *, revision_reader=None):
+        self._revision_reader = revision_reader or (lambda: account_file_revision("claude"))
+        self._revision = None
         self.tracked_ids: set[str] = set()
         self._at = float("-inf")
         self._retry_at = float("-inf")
@@ -748,6 +771,14 @@ class ClaudeProjectSource:
         self._discovery: dict = {}
 
     def scan(self, now: float, cutoff: float) -> tuple[list[dict], dict]:
+        revision = self._revision_reader()
+        if self._revision != revision:
+            self._at = float("-inf")
+            self._observations = []
+            self._discovery = {}
+            self._health = {"id": "claude_projects", "name": "Claude projects", "available": False,
+                            "detail": "Waiting to verify the current Claude workspace.", "last_seen": None}
+            self._revision = revision
         elapsed = now - self._at
         # The monitor uses a monotonic start-to-start cadence. Allow clock and
         # call-site jitter at the boundary rather than skipping a whole cycle.
@@ -760,7 +791,9 @@ class ClaudeProjectSource:
             previous["__project_scan__"] = self._discovery
             try:
                 self._observations, self._health = _fetch(now, cutoff, self.tracked_ids, previous)
-                self._discovery = {key: self._health[key] for key in ("_root_checks", "_timeline_cursors")
+                if self._revision_reader() != revision or (revision is None and self._health.get("_account_scope")):
+                    raise ProjectUnavailable("Claude's workspace changed during the project check.")
+                self._discovery = {key: self._health[key] for key in ("_root_checks", "_timeline_cursors", "_account_scope")
                                    if key in self._health}
                 retry_after = self._health.get("_retry_after")
             except ProjectUnavailable as error:
@@ -771,6 +804,9 @@ class ClaudeProjectSource:
             if type(retry_after) in (int, float) and 0 < retry_after <= 86400:
                 self._retry_at = now + retry_after
             self._at = now
+        if self._health.get("available") and now - self._at > 35:
+            return [], {"id": "claude_projects", "name": "Claude projects", "available": False, "last_seen": None,
+                        "detail": "Claude project status has expired while waiting to retry."}
         return copy.deepcopy(self._observations), copy.deepcopy(self._health)
 
 
@@ -778,7 +814,7 @@ if __name__ == "__main__" and sys.argv[1:] == ["--read-projects"]:
     try:
         request = json.loads(sys.stdin.buffer.read(MAX_RESPONSE + 1))
         now = float(request["now"])
-        client = _Client(_session_token(CLAUDE_DESKTOP, now))
+        client = _Client(*_session_grant(CLAUDE_DESKTOP, now))
         observations, source = _collect(now, float(request["cutoff"]),
                                         set(request.get("tracked_ids", [])), request.get("previous", {}), client)
         if client.retry_after:

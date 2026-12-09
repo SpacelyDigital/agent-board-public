@@ -674,7 +674,7 @@ class ClaudeProjectTests(unittest.TestCase):
                     with patch("board_store.time.time", return_value=NOW - 20 if change == "post_ack_reply" else NOW):
                         store.review(before["key"], before["event_id"])
                 if change == "restored":
-                    store.restore(before["key"])
+                    store.restore(before["key"], before["event_id"])
                 elif change == "revision":
                     client.thread["reply_count"] = "6"
                 current, _ = self.collect(client, (TASK,))
@@ -698,6 +698,8 @@ class ClaudeProjectTests(unittest.TestCase):
                 store.apply([legacy], NOW)
                 before = store.get("claude:" + TASK)
                 store.review(before["key"], before["event_id"])
+                if change == "restored":
+                    store.restore(before["key"], before["event_id"])
                 # Reproduce an old aggregate-only event replacing that ID.
                 store.apply([self.legacy_ready(first[TASK], client, "resolved")], NOW + 1)
                 current = dict(first[TASK])
@@ -713,8 +715,6 @@ class ClaudeProjectTests(unittest.TestCase):
                     current["project_reply_id"] = current["_completion_reply_id"] = "cmsg_different123"
                 elif change == "aliases":
                     current["_project_id_event_aliases"] = current["_project_event_aliases"][2:4]
-                else:
-                    store.restore(before["key"])
                 store.apply([current], NOW + 2)
                 after = store.get(before["key"])
                 self.assertNotEqual(after["event_id"], before["event_id"])
@@ -1027,6 +1027,24 @@ class ClaudeProjectTests(unittest.TestCase):
                          {THREAD, second["id"]})
         self.assertTrue(all("background_reason" not in r for r in rows.values() if r.get("project_role") == "thread"))
 
+    def test_timeline_timeout_does_not_disconnect_other_project(self):
+        client = FakeClient(thread=root(thread_any_session_working=True))
+        client.account_scope = "b"*64
+        broken = dict(client.channel, id="chan_other123456", channel_session_id="cse_other123456")
+        original_get = client.get
+        def get(path):
+            if path == "/v1/code/channels?scope=all":
+                return {"data": [client.channel, broken]}
+            if path.startswith("/v1/code/channels/chan_other123456/") or path.endswith("cse_other123456"):
+                raise ProjectUnavailable("Timed out.")
+            return original_get(path)
+        client.get = get
+        rows, health = self.collect(client)
+        self.assertTrue(health["available"] and health["coverage_limited"])
+        self.assertEqual(health["_failed_channels"], [broken["id"]])
+        self.assertEqual(rows[TASK]["status"], "cooking")
+        self.assertEqual(rows[TASK]["project_scope"], "b"*64)
+
     def test_overlap_is_scoped_to_native_channel_id_not_title(self):
         client = FakeClient(thread=root(thread_any_session_working=True))
         other_channel = dict(client.channel, id="chan_other123456", channel_session_id="cse_other123456")
@@ -1104,7 +1122,7 @@ class ClaudeProjectTests(unittest.TestCase):
             self.assertTrue(manual["notification_eligible"])
             restarted.move("claude:" + IDENT, "auto")
             self.assertFalse(restarted.snapshot()["sessions"])
-            restarted.restore(task["key"])
+            restarted.restore(task["key"], task["event_id"])
             self.assertEqual([r["id"] for r in restarted.snapshot()["sessions"]], [TASK])
             self.assertFalse(restarted.get(task["key"])["notification_eligible"], "Snooze remains attached to the task revision")
 
@@ -1178,7 +1196,7 @@ class ClaudeProjectTests(unittest.TestCase):
 
     def test_status_observation_time_is_separate_from_message_time_and_not_renewed_by_cache(self):
         client = FakeClient(thread=root(thread_status="working", last_reply_at=NOW - 100))
-        source = ClaudeProjectSource()
+        source = ClaudeProjectSource(revision_reader=lambda: "fixture")
         with patch("claude_project_source._fetch", side_effect=lambda at, cutoff, tracked, previous:
                    _collect(at, cutoff, tracked, previous, client)) as fetch:
             first, _ = source.scan(NOW, NOW - 3600)
@@ -1486,7 +1504,7 @@ class ClaudeProjectTests(unittest.TestCase):
                 _Client("test-token").get(path)
 
     def test_source_caches_and_read_failure_marks_health_unavailable(self):
-        source = ClaudeProjectSource()
+        source = ClaudeProjectSource(revision_reader=lambda: "fixture")
         with patch("claude_project_source._fetch", return_value=([{ "id": IDENT}], {"available": True})) as fetch:
             first = source.scan(NOW, NOW - 3600)
             first[0].clear()

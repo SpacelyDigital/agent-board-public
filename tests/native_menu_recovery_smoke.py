@@ -123,6 +123,7 @@ __ZOOM_INITIALIZATION__
     var window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 440),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
     var collectorRetryButton: NSButton?
+    var crashRecoveryTimes: [Double] = []
     var starts = 0
     var setups = 0
     var logOpens = 0

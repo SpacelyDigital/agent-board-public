@@ -412,7 +412,7 @@ class ChatGPTMonitorTests(unittest.TestCase):
                 self.store = BoardStore(self.root / 'board.sqlite3')
                 settle()
                 self.assertFalse(self.item(CHAT_B)['notification_eligible'])
-                self.store.restore(ready['key'])
+                self.store.restore(ready['key'], ready['event_id'])
                 settle()
                 restored = self.item(CHAT_B)
                 self.assertEqual(restored['event_id'], ready['event_id'])
@@ -443,6 +443,20 @@ class ChatGPTMonitorTests(unittest.TestCase):
         self.reader.set('COMPLETE', self.now + 5)
         self.scan(5)
         self.assertEqual(self.item()['status'], 'ready')
+
+    def test_large_catalog_with_offline_account_discovery_keeps_active_chat(self):
+        with sqlite3.connect(self.path) as db:
+            db.executemany("INSERT INTO local_thread_catalog VALUES (?,?,?,?,?,?,?,?,?,?)", [
+                ("local", str(uuid.UUID(int=i+1)), "Older", self.now-5100, self.now-i-2, self.now-i-2,
+                 "chatgpt", 0, None, 1) for i in range(5000)])
+        self.reader.set("IS_STREAMING", self.now)
+        self.assertFalse(self.reader.discovery_ok)
+        health = self.scan()
+        self.assertTrue(health["available"] and health["coverage_limited"])
+        self.assertEqual(self.item()["status"], "cooking")
+        self.reader.set("COMPLETE", self.now + 2)
+        self.scan(2)
+        self.assertEqual(self.item()["status"], "ready")
 
     def test_fresh_remote_metadata_keeps_old_local_chat_inside_real_reader_limit(self):
         with sqlite3.connect(self.path) as db:
@@ -656,7 +670,7 @@ class ChatGPTMonitorTests(unittest.TestCase):
         self.assertEqual(self.item()['reviewed_event'], saved['event_id'])
         self.assertEqual(self.item()['event_id'], saved['event_id'])
         self.assertFalse(self.item()['notification_eligible'])
-        self.store.restore(saved['key'])
+        self.store.restore(saved['key'], saved['event_id'])
         self.restart_markers()
         self.scan(2)
         self.assertIsNone(self.item()['reviewed_event'])

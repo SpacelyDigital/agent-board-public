@@ -140,9 +140,14 @@ final class NativeLaunchLease {
     }
 
     #if AGENT_BOARD_DIRECT
+    private var lastPublishedChats: [[String: String]]?
+    private var lastPublishedAt: TimeInterval = 0
+
     var claudeStatusURL: URL { path.appendingPathComponent("claude-chat-status-" + instance + ".json") }
 
     func clearClaudeStatus() {
+        lastPublishedChats = nil
+        lastPublishedAt = 0
         if descriptor >= 0 {
             _ = Self.removeClaudeStatus(instance, directory: directory, path: path)
         }
@@ -153,6 +158,13 @@ final class NativeLaunchLease {
               Self.markerMatchesDescriptor(descriptor, directory: directory, name: name, path: path) else {
             throw CollectorRuntime.RuntimeError.unavailable
         }
+        // Absence and an empty set both carry no chat evidence. Drop the previous
+        // receipt once. A repeated positive observation renews before the 12s expiry.
+        if chats.isEmpty {
+            if lastPublishedChats != [] { clearClaudeStatus(); lastPublishedChats = [] }
+            return
+        }
+        if chats == lastPublishedChats, observedAt >= lastPublishedAt, observedAt - lastPublishedAt < 6 { return }
         let encoded = try JSONSerialization.data(withJSONObject: ["observed_at": observedAt, "chats": chats])
         guard encoded.count <= Self.maxChatStatusBytes else { throw CollectorRuntime.RuntimeError.unavailable }
         let target = claudeStatusURL.lastPathComponent
@@ -182,6 +194,8 @@ final class NativeLaunchLease {
         } else if errno != ENOENT || renameatx_np(directory, temporary, directory, target, UInt32(RENAME_EXCL)) != 0 {
             throw CollectorRuntime.RuntimeError.unavailable
         }
+        lastPublishedChats = chats
+        lastPublishedAt = observedAt
     }
     #endif
 

@@ -153,7 +153,8 @@ class SampleBoardTests(unittest.TestCase):
                 status, body = self.action(card, "open")
             self.assertEqual(status, 409, body)
             self.assertNotIn("native_open_url", body)
-        self.assertEqual({item["id"] for item in state["usage"]}, {"claude", "codex"})
+        self.assertEqual([item["id"] for item in state["usage"]], ["codex"])
+        self.assertNotIn("credits", state["usage"][0])
         for item in state["usage"]:
             self.assertEqual(item["source"], "sample")
             self.assertTrue(item["sample"])
@@ -185,8 +186,10 @@ class SampleBoardTests(unittest.TestCase):
         ready = self.advance("ready")
         self.assertEqual(ready["counts"]["ready"], 2)
         self.assertEqual(ready["counts"]["cooking"], 0)
+        self.assertEqual(ready["attention_count"], 2)
         for provider, card in self.cards(ready).items():
             self.assertEqual(card["key"], initial[provider]["key"])
+            self.assertTrue(card["attention_eligible"])
             self.assertFalse(card["notification_eligible"], "Synthetic samples must not send native alerts")
             self.assertTrue(card.get("preview"))
         for _ in range(3):
@@ -208,6 +211,7 @@ class SampleBoardTests(unittest.TestCase):
         self.server.monitor.scan()
         resumed = self.state()
         self.assertEqual(resumed["counts"]["ready"], 1)
+        self.assertEqual(resumed["attention_count"], 0)
         self.assertEqual(len(resumed["history"]), 1)
         restored = self.cards(resumed)
         self.assertEqual(restored["codex"]["reviewed_event"], codex["event_id"])
@@ -220,6 +224,7 @@ class SampleBoardTests(unittest.TestCase):
         self.assertEqual(self.action(restored["claude"], "snooze", {"event_id": claude["event_id"], "minutes": 0})[0], 200)
         raw = {card["provider"]: card for card in self.server.monitor.store.snapshot()["sessions"]}
         self.assertTrue(raw["claude"]["notification_eligible"])
+        self.assertEqual(self.state()["attention_count"], 1)
         self.assertFalse(self.cards(self.state())["claude"]["notification_eligible"])
 
     def test_reset_is_confined_to_sample_state_and_live_mode_does_not_seed_samples(self):

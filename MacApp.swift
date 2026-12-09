@@ -103,6 +103,8 @@ struct AttentionChat {
     let eventID: String
     let canOpen: Bool
     let eligible: Bool
+    let refreshPending: Bool
+    let attentionSince: Double?
     let reconfirmationSilent: Bool
     let snoozedUntil: Double
 
@@ -121,8 +123,10 @@ struct AttentionChat {
         self.snoozedUntil = (value["snoozed_until"] as? NSNumber)?.doubleValue ?? 0
         let background = value["scope"] as? String == "background" || value["is_background"] as? Bool == true
         let sourceUnavailable = value["source_unavailable"] as? Bool == true
-        self.eligible = !background && !sourceUnavailable && self.snoozedUntil <= now
+        self.eligible = (value["attention_eligible"] as? Bool ?? true) && !background && !sourceUnavailable && self.snoozedUntil <= now
             && (sample || (value["notification_eligible"] as? Bool ?? true))
+        self.refreshPending = value["refresh_pending"] as? Bool == true && sourceUnavailable
+        self.attentionSince = (value["attention_since"] as? NSNumber)?.doubleValue
         self.reconfirmationSilent = value["reconfirmation_silent"] as? Bool ?? false
     }
 
@@ -130,7 +134,7 @@ struct AttentionChat {
 }
 
 struct AttentionDelivery {
-    let generation: UUID
+    var generation: UUID
     let intent: UUID
     let snoozedUntil: Double
     let expiresAt: TimeInterval
@@ -257,6 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     var chats: [AttentionChat] = []
     var polling = false
     var stateGeneration = UUID()
+    var attentionBaseline: Double?
     var receivedInitialSnapshot = false
     var collectorAvailable = false
     var permission: UNAuthorizationStatus = .notDetermined
@@ -281,6 +286,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     let runtime = CollectorRuntime()
     var accessURLs: [URL] = []
     var sourceURLs: [String: URL] = [:]
+    var crashRecoveryTimes: [TimeInterval] = []
+    var recoveryWork: DispatchWorkItem?
     var startingCollector = false
     var authorizingClaude = false
     var sourceAccessChanged = false
@@ -349,7 +356,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
 
     func loadAttentionLedger() {
-        seenOrder = Array((defaults.stringArray(forKey: seenLedgerKey) ?? []).suffix(3000))
+        seenOrder = defaults.stringArray(forKey: seenLedgerKey) ?? []
         seen = Set(seenOrder)
         handledAt = defaults.dictionary(forKey: handledLedgerKey)?.reduce(into: [:]) { result, pair in
             if let value = pair.value as? NSNumber { result[pair.key] = value.doubleValue }
@@ -364,8 +371,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
     var ownedCollectorRunning: Bool { fixtureMode || runtime.process?.isRunning == true }
     var permissionAllowsNotifications: Bool { permission == .authorized || permission == .provisional }
-    var boardIsVisibleAndActive: Bool {
+    var mainWindowIsVisibleAndActive: Bool {
         NSApp.isActive && !NSApp.isHidden && window.isVisible && !window.isMiniaturized
+    }
+
+    var boardIsVisibleAndActive: Bool {
+        guard mainWindowIsVisibleAndActive, window.contentView === webView,
+              NSApp.modalWindow == nil, window.attachedSheet == nil, let url = webView.url else { return false }
+        return url.scheme == boardURL.scheme && url.host == boardURL.host && url.port == boardURL.port
+            && (url.path == "/" || url.path == "/index.html")
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -405,12 +419,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         window.setFrameAutosaveName("AgentBoardWindow")
         window.center()
         runtime.unexpectedExit = { [weak self] in
-            self?.invalidateStateRequests()
+            self?.invalidateStateRequests(preservingDeliveries: true)
             self?.collectorAvailable = false
             self?.retryTimer?.invalidate()
             self?.webView.stopLoading()
             self?.updateMenu()
-            self?.presentStartupError(CollectorRuntime.RuntimeError.unavailable)
+            self?.recoverAfterCollectorExit(CollectorRuntime.RuntimeError.unavailable)
         }
         showBoard()
         refreshPermission()
@@ -699,19 +713,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         csrfToken = state["csrf_token"] as? String
         let now = (state["now"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970
         let lastScan = (state["last_scan"] as? NSNumber)?.doubleValue ?? now
-        collectorAvailable = now - lastScan < 15
+        collectorAvailable = state["monitor_ready"] as? Bool ?? (now - lastScan < 15)
         let incoming = (state["sessions"] as? [[String: Any]] ?? []).compactMap { AttentionChat($0, now: now, sampleMode: runtime.sampleMode) }
         guard collectorAvailable else {
             // Retain the last known count without consuming attention events
             // that must still be considered when the collector recovers.
-            chats = incoming
             updateMenu()
             return
         }
+        if !receivedInitialSnapshot { attentionBaseline = now }
         let deliveryNow = notificationClock()
         let canNotify = !runtime.sampleMode && notificationsEnabled && permissionAllowsNotifications && !boardIsVisibleAndActive
         let eligibleDeliveries = incoming.reduce(into: [String: Double]()) { result, chat in
-            if chat.eligible && (!chat.reconfirmationSilent || chat.snoozedUntil > 0) {
+            if (chat.eligible || chat.refreshPending) && (!chat.reconfirmationSilent || chat.snoozedUntil > 0) {
                 result[chat.signature] = chat.snoozedUntil
             }
         }
@@ -723,11 +737,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                 && delivery.snapshotExpiresAt > now
         }
         var ledgerChanged = false
-        for chat in incoming where !chat.eventID.isEmpty {
+        for chat in incoming where !chat.eventID.isEmpty && !chat.refreshPending {
             let known = seen.contains(chat.signature)
             let reminderDue = known && chat.snoozedUntil > 0 && chat.snoozedUntil <= now
                 && (handledAt[chat.signature] ?? 0) < chat.snoozedUntil
             let newEvent = receivedInitialSnapshot && !known
+                && (chat.attentionSince.map { $0 >= (attentionBaseline ?? 0) } ?? true)
             if !known {
                 seen.insert(chat.signature)
                 seenOrder.append(chat.signature)
@@ -746,10 +761,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             }
         }
         if seenOrder.count > 3000 {
-            seenOrder = Array(seenOrder.suffix(3000))
-            seen = Set(seenOrder)
-            handledAt = handledAt.filter { seen.contains($0.key) }
-            ledgerChanged = true
+            let current = Set(incoming.map(\.signature))
+            let retired = seenOrder.filter { !current.contains($0) }
+            let expired = Set(retired.dropLast(3000))
+            if !expired.isEmpty {
+                seenOrder.removeAll { expired.contains($0) }
+                seen.subtract(expired)
+                handledAt = handledAt.filter { !expired.contains($0.key) }
+                ledgerChanged = true
+            }
         }
         if ledgerChanged {
             defaults.set(seenOrder, forKey: seenLedgerKey)
@@ -773,7 +793,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         delivery.inFlight = true
         pendingNotifications[chat.signature] = delivery
         let attempt = delivery.attempt
-        let generation = delivery.generation
         let content = UNMutableNotificationContent()
         content.title = chat.title
         content.body = chat.status == "needs_you" ? "\(chat.provider) needs your approval or input." : "\(chat.provider) has a reply ready to review."
@@ -784,8 +803,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let identifier = notificationPrefix + "." + digest
         center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil)) { [weak self] error in
             DispatchQueue.main.async {
-                guard let self, self.stateGeneration == generation,
-                      var pending = self.pendingNotifications[chat.signature], pending.attempt == attempt,
+                guard let self, var pending = self.pendingNotifications[chat.signature],
+                      pending.generation == self.stateGeneration, pending.attempt == attempt,
                       pending.intent == self.notificationIntent else { return }
                 self.lastDeliveryFailed = error != nil
                 if error != nil && pending.attempts < 3 && pending.expiresAt > self.notificationClock() {
@@ -1280,6 +1299,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         else { updateMenu() }
     }
 
+    func recoverAfterCollectorExit(_ error: Error) {
+        guard runtime.sampleMode || defaults.bool(forKey: "setupCompletedV1") else { showSetupPendingPage(); return }
+        let now = ProcessInfo.processInfo.systemUptime
+        crashRecoveryTimes.removeAll { now - $0 > 120 }
+        guard crashRecoveryTimes.count < 3 else { showCollectorFailurePage(error); return }
+        let delay = [1.0, 3.0, 10.0][crashRecoveryTimes.count]
+        crashRecoveryTimes.append(now)
+        let generation = stateGeneration
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.stateGeneration == generation, !self.startingCollector else { return }
+            self.startCollector()
+        }
+        recoveryWork?.cancel()
+        recoveryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     func startCollector() {
         guard !fixtureMode, !startingCollector else { return }
         if startupModeError != nil {
@@ -1287,7 +1323,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             if let error = startupModeError { presentStartupError(error); return }
             loadAttentionLedger()
         }
-        invalidateStateRequests()
+        let recovering = recoveryWork != nil
+        invalidateStateRequests(preservingDeliveries: recovering)
         startingCollector = true
         if !runtime.sampleMode {
             runtime.recordStartupPhase(.restoringSources)
@@ -1327,16 +1364,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                 self.boardURL = url
                 self.defaults.set(url.port, forKey: self.collectorPortKey)
                 self.installAccessScript()
-                self.receivedInitialSnapshot = false
+                if !recovering { self.receivedInitialSnapshot = false }
                 self.reload()
                 self.poll()
-            case .failure(let error): self.presentStartupError(error)
+            case .failure(let error):
+                if recovering { self.recoverAfterCollectorExit(error) }
+                else { self.presentStartupError(error) }
             }
         }
     }
 
-    func invalidateStateRequests() {
+    func invalidateStateRequests(preservingDeliveries: Bool = false) {
+        recoveryWork?.cancel()
+        recoveryWork = nil
         stateGeneration = UUID()
+        if preservingDeliveries {
+            for key in Array(pendingNotifications.keys) { pendingNotifications[key]?.generation = stateGeneration }
+        } else {
+            pendingNotifications.removeAll()
+        }
         polling = false
         csrfToken = nil
     }
@@ -1540,6 +1586,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     @objc func retryMonitoring() {
         guard !startingCollector else { return }
+        crashRecoveryTimes.removeAll()
         if startupModeError != nil { startCollector(); return }
         if !runtime.sampleMode && (runtime.needsLegacyMigration || !defaults.bool(forKey: "setupCompletedV1")) { showSetup() }
         else { startCollector() }
@@ -1582,7 +1629,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
 
     func canPresentExternalSupport() -> Bool {
-        usExternalSupportEnabled && webView != nil && isLocalAbout(webView.url) && boardIsVisibleAndActive
+        usExternalSupportEnabled && webView != nil && isLocalAbout(webView.url) && mainWindowIsVisibleAndActive
     }
 
     func renderExternalSupport(_ visible: Bool) {

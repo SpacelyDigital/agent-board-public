@@ -27,6 +27,7 @@ class FixtureProjects:
 
     def scan(self, now, cutoff):
         return [dict(self.row)], {"id": "claude_projects", "name": "Claude projects", "available": True,
+                                  "_account_scope": self.row["project_scope"], "_visible_channels": ["fixture"],
                                   "last_seen": now - 86400 * 14}
 
 
@@ -51,7 +52,8 @@ class CollectorRecoveryTests(unittest.TestCase):
         self.local = dict(provider="codex", id="local-fixture", title="Local fixture", status="ready",
                           event_id="complete", updated_at=self.at)
         self.project = dict(provider="claude", id="project:fixture", title="Project fixture", status="ready",
-                            event_id="project-complete", updated_at=self.at, source_kind="project")
+                            event_id="project-complete", updated_at=self.at, source_kind="project",
+                            project_scope="a"*64, project_channel_id="fixture")
         self.monitor.sources = [FixtureCodex(self.local)]
         self.monitor.project_source = FixtureProjects(self.project)
         self.monitor.project_health = {"id": "claude_projects", "name": "Claude projects", "available": False}
@@ -128,7 +130,7 @@ class CollectorRecoveryTests(unittest.TestCase):
         self.assertTrue(self.health()["codex"])
 
     def test_project_lookup_and_commit_failures_retry_without_fallback_writes(self):
-        for method in ("session_ids", "apply"):
+        for method in ("tracked_project_keys", "apply"):
             with self.subTest(method=method), \
                     patch.object(self.monitor.store, method, side_effect=sqlite3.OperationalError("PRIVATE")), \
                     patch.object(self.monitor.store, "mark_unavailable") as fallback, \
@@ -214,6 +216,41 @@ class CollectorRecoveryTests(unittest.TestCase):
         self.assertTrue(all(row["available"] for row in result["sources"]))
         self.assertEqual(result["history"][0]["reviewed_event"], self.saved["event_id"])
 
+    def test_delayed_neighbor_does_not_block_a_healthy_completion_or_http(self):
+        server = self.serve()
+        entered, release = threading.Event(), threading.Event()
+        class SlowClaude:
+            def scan(self, now, cutoff):
+                entered.set()
+                release.wait(4)
+                raise OSError("fictional unavailable source")
+        codex = self.monitor.sources[0]
+        self.monitor.sources.append(SlowClaude())
+        workers = dict(self.monitor.workers())
+        threads = [threading.Thread(target=workers[name], daemon=True)
+                   for name in ("local-claude", "local-codex")]
+        try:
+            threads[0].start()
+            self.assertTrue(entered.wait(1))
+            codex.row = dict(self.local, id="another-chat", event_id="new-completion")
+            threads[1].start()
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline:
+                code, state = self.get(server, "/api/state")
+                self.assertEqual(code, 200)
+                if any(item["id"] == "another-chat" and item["attention_eligible"] for item in state["sessions"]):
+                    break
+            else:
+                self.fail("The healthy source could not publish while its neighbor was stalled.")
+            self.assertTrue(state["monitor_ready"])
+        finally:
+            self.monitor.stop.set()
+            release.set()
+            for thread in threads:
+                if thread.ident is not None:
+                    thread.join(5)
+        self.assertTrue(next(row["available"] for row in self.monitor.snapshot()["sources"] if row["id"] == "codex"))
+
     def test_stalled_scan_cannot_hold_http_state_or_health_indefinitely(self):
         server = self.serve()
         entered, release = threading.Event(), threading.Event()
@@ -229,6 +266,7 @@ class CollectorRecoveryTests(unittest.TestCase):
                 started = time.monotonic()
                 code, result = self.get(server, "/api/state")
                 self.assertEqual(code, 503)
+                self.assertIn("updating", result["error"])
                 self.assertLess(time.monotonic() - started, .5)
             code, result = self.get(server, "/api/health")
             self.assertEqual(code, 200)

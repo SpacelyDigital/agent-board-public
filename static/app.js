@@ -15,7 +15,8 @@
   const elements = Object.fromEntries([
     "connection", "connection-text", "summary", "monitor-message", "action-message", "conversation-updates", "loading", "empty", "empty-samples", "sample-controls", "usage",
     "attention-section", "attention-list", "attention-count", "cooking-section", "cooking-list", "cooking-count",
-    "history", "history-count", "history-list", "sources", "last-sync", "settings-toggle", "sound-toggle", "sound-select", "sound-preview", "fullscreen-toggle",
+    "snoozed-section", "snoozed-list", "unconfirmed-section", "unconfirmed-list",
+    "history", "history-count", "history-list", "history-pages", "history-newer", "history-older", "sources", "last-sync", "settings-toggle", "sound-toggle", "sound-select", "sound-preview", "fullscreen-toggle",
     "board-tab", "background-tab", "board-panel", "background-panel", "background-list", "background-empty", "background-count",
     "appearance-menu", "layout-select", "theme-select", "mode-select", "motion-toggle", "motion-option", "active-workspace", "layout-primary", "primary-heading", "primary-card", "layout-sections", "split-queue", "split-list",
     "rename-dialog", "rename-form", "rename-input", "rename-error", "rename-cancel", "rename-save"
@@ -43,6 +44,7 @@
   let previousStatuses = new Map();
   let previousAnnouncedCounts = null;
   let polling = null;
+  let historyCursors = [null];
   let cardSequence = 0;
   let renameKey = null;
   let renameRevision = 0;
@@ -103,6 +105,15 @@
   function allSessions() { return state ? [...state.sessions, ...state.history, ...(state.background || [])] : []; }
   function findSession(key) { return allSessions().find(session => session.key === key); }
   function isSnoozed(session) { return Number(session.snoozed_until || 0) > now(); }
+  function needsAttention(session) {
+    if (!connected || !["ready", "needs_you"].includes(visibleStatus(session)) || isSnoozed(session)) return false;
+    return typeof session.attention_eligible === "boolean" ? session.attention_eligible
+      : (session.notification_eligible !== false || (state?.sample_mode === true && session.sample === true));
+  }
+  function countStatus(session) {
+    const status = visibleStatus(session);
+    return ["ready", "needs_you"].includes(status) && !needsAttention(session) ? null : status;
+  }
   function visibleStatus(session) {
     if (session.source_unavailable === true) return "disconnected";
     if (session.catalog_only === true) return "disconnected";
@@ -336,6 +347,13 @@
     elements["layout-sections"].hidden = split;
     const otherAttention = attention.filter(session => session.key !== primaryKey);
     const otherCooking = cooking.filter(session => session.key !== primaryKey);
+    const snoozed = sessions.filter(session => isSnoozed(session) && session.key !== primaryKey);
+    const unconfirmed = sessions.filter(session => visibleStatus(session) !== "cooking"
+      && !needsAttention(session) && !isSnoozed(session) && session.key !== primaryKey);
+    for (const [group, rows] of [["snoozed", snoozed], ["unconfirmed", unconfirmed]]) {
+      elements[group + "-section"].hidden = split || !rows.length;
+      reconcileList(elements[group + "-list"], split ? [] : rows, false);
+    }
     elements["attention-section"].hidden = !otherAttention.length || split;
     elements["cooking-section"].hidden = !otherCooking.length || split;
     setText(document.getElementById("attention-heading"), focus ? "Other waiting conversations" : "Needs your attention");
@@ -346,7 +364,8 @@
     const primaryContainer = elements["primary-card"];
     if (selected) {
       const status = visibleStatus(selected);
-      const heading = focus && status !== "disconnected" ? status === "cooking" ? "Cooking" : "Latest waiting conversation" : "Selected conversation";
+      const heading = focus && status === "cooking" ? "Cooking"
+        : focus && needsAttention(selected) ? "Latest waiting conversation" : "Selected conversation";
       setText(elements["primary-heading"], heading);
       const node = updateCard(selected, false);
       if (primaryContainer.firstElementChild !== node) primaryContainer.replaceChildren(node);
@@ -387,13 +406,16 @@
     const fragment = document.createDocumentFragment();
     for (const source of sources) {
       const available = connected && source.available;
-      const limited = available && source.coverage_limited === true;
+      const limited = available && (source.coverage_limited === true || source.status_available === false);
       const item = make("span", `source ${available ? "available" : "unavailable"}${limited ? " limited" : ""}`);
       item.append(make("span", "source-dot"), make("span", "source-name", source.name || source.id));
       const sourceStatus = limited ? "limited" : source.waiting_for_chat === true ? "waiting for a chat" : "connected";
       const health = !connected ? "unconfirmed" : source.sample === true ? "sample" : source.available ? sourceStatus : "unavailable";
       item.append(make("span", "source-health", health));
       item.title = source.detail || health;
+      if (connected && source.detail && (limited || !available)) {
+        item.append(make("span", "source-detail", source.detail));
+      }
       item.setAttribute("role", "group");
       item.setAttribute("aria-label", `${source.name || source.id}: ${health}${source.detail ? `. ${source.detail}` : ""}`);
       fragment.append(item);
@@ -492,7 +514,7 @@
       const retry = Number.isFinite(provider?.retry_at) && provider.retry_at > now()
         ? `Retrying in ${Math.max(1, Math.ceil((provider.retry_at - now()) / 60))}m.` : "";
       let text = "";
-      if (sample) text = "Sample usage and balance.";
+      if (sample) text = id === "codex" ? "This is a sample weekly reading." : "";
       else if (rateLimited) text = ["Usage checks are temporarily rate limited.", observed ? `Last reading ${elapsed(observed)} ago.` : "", retry].filter(Boolean).join(" ");
       else if (accessNeeded) text = ["Allow Claude account access in Settings.", observed ? `Last reading ${elapsed(observed)} ago.` : ""].filter(Boolean).join(" ");
       else if (stale && observed) text = `This reading is stale; last updated ${elapsed(observed)} ago.`;
@@ -516,6 +538,7 @@
 
   function render() {
     const sampleMode = state?.sample_mode === true;
+    elements.usage.classList.toggle("sample-usage", sampleMode);
     elements["settings-toggle"].hidden = !nativeBoard || sampleMode;
     elements.connection.className = `connection ${connected ? "live" : "offline"}`;
     setText(elements["connection-text"], connected ? sampleMode ? "Sample board" : "Monitoring locally" : attemptedConnection ? "Monitor disconnected" : "Connecting");
@@ -532,27 +555,30 @@
     if (!state) { renderBackground(); return; }
     elements.loading.hidden = true;
     const sessions = [...(state.sessions || [])].sort((a, b) => {
-      const aStatus = visibleStatus(a), bStatus = visibleStatus(b);
-      const statusOrder = (priority[aStatus] ?? 2) - (priority[bStatus] ?? 2);
+      const statusOrder = (priority[countStatus(a)] ?? 2) - (priority[countStatus(b)] ?? 2);
       if (statusOrder) return statusOrder;
       const newestFirst = Number(b.attention_since || b.updated_at || 0) - Number(a.attention_since || a.updated_at || 0);
       return newestFirst || String(a.key).localeCompare(String(b.key));
     });
-    const attention = sessions.filter(session => visibleStatus(session) !== "cooking");
+    const attention = sessions.filter(needsAttention);
     const cooking = sessions.filter(session => visibleStatus(session) === "cooking");
-    const history = [...(state.history || [])].sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0));
+    const history = state.history || [];
     elements.empty.hidden = !!sessions.length;
     const noSources = !(state.sources || []).some(source => source.available === true);
     elements["empty-samples"].hidden = !(nativeBoard && connected && noSources && !sampleMode && state.store_profile === true);
     setText(elements.empty.querySelector("h2"), !connected ? "Waiting for your monitor." : noSources ? "No sources are connected." : "Your board is clear.");
     setText(elements.empty.querySelector("p"), !connected ? "Reconnect the local monitor to confirm conversation states." : noSources ? "Check the source connections below before waiting for new activity." : "New activity in Codex or Claude will appear here.");
     for (const status of Object.keys(priority)) {
-      setText(document.getElementById(`count-${status}`), sessions.filter(session => visibleStatus(session) === status).length);
+      setText(document.getElementById(`count-${status}`), sessions.filter(session => countStatus(session) === status).length);
     }
     renderWorkspace(sessions, attention, cooking);
     reconcileList(elements["history-list"], history, true);
-    elements.history.hidden = !history.length;
-    setText(elements["history-count"], history.length);
+    const total = state.history_total ?? history.length;
+    elements.history.hidden = !total && historyCursors.length === 1;
+    setText(elements["history-count"], total);
+    elements["history-pages"].hidden = historyCursors.length <= 1 && !state.history_next;
+    elements["history-newer"].disabled = !connected || historyCursors.length <= 1;
+    elements["history-older"].disabled = !connected || !state.history_next;
     renderBackground();
     const retained = new Set([...sessions, ...history, ...(state.background || [])].map(session => session.key));
     for (const key of cards.keys()) if (!retained.has(key)) cards.delete(key);
@@ -652,7 +678,7 @@
   function announceConversationCounts() {
     if (!state || !connected) return;
     const counts = Object.fromEntries(Object.keys(priority).map(status => [status,
-      state.sessions.filter(session => visibleStatus(session) === status).length]));
+      state.sessions.filter(session => countStatus(session) === status).length]));
     const changed = Object.keys(priority).filter(status => previousAnnouncedCounts !== null
       && previousAnnouncedCounts[status] !== counts[status]);
     if (changed.length && activeTab === "board"
@@ -672,7 +698,10 @@
 
   async function refreshOnce() {
     try {
-      const next = await request("/api/state");
+      const cursor = historyCursors[historyCursors.length - 1];
+      const suffix = cursor ? "?reviewed_before=" + encodeURIComponent(JSON.stringify(cursor)) : "";
+      const next = await request("/api/state" + suffix);
+      if (cursor !== historyCursors[historyCursors.length - 1]) return;
       if (!next || !Array.isArray(next.sessions) || !Array.isArray(next.history) || !next.csrf_token) throw new Error("The monitor returned an incomplete update.");
       const nextStatuses = new Map(next.sessions.filter(session => !isSnoozed(session)).map(session => [session.key, `${session.event_id || ""}:${session.history_checking ? session.confirmed_status || session.status : session.status}`]));
       if (state && next.sessions.some(session => session.source_unavailable !== true && !session.history_checking && !session.reconfirmation_silent && session.notification_eligible !== false && !isSnoozed(session) && !pending.has(session.key) && ["ready", "needs_you"].includes(session.status) && previousStatuses.get(session.key) !== nextStatuses.get(session.key))) playAttentionSound();
@@ -696,6 +725,26 @@
       announceConversationCounts();
     }
   }
+
+  async function changeHistoryPage(older) {
+    if (!connected || (older ? !state?.history_next : historyCursors.length < 2)) return;
+    if (older) historyCursors.push(state.history_next);
+    else historyCursors.pop();
+    elements["history-newer"].disabled = elements["history-older"].disabled = true;
+    await refresh(true);
+    if (connected) {
+      const target = elements[older ? "history-newer" : "history-older"];
+      if (!target.disabled) target.focus({ preventScroll: true });
+    }
+  }
+  elements["history-newer"].addEventListener("click", () => changeHistoryPage(false));
+  elements["history-older"].addEventListener("click", () => changeHistoryPage(true));
+  elements.history.addEventListener("toggle", () => {
+    if (!elements.history.open && historyCursors.length > 1) {
+      historyCursors = [null];
+      refresh(true);
+    }
+  });
 
   async function refresh(force = false) {
     while (polling) {
@@ -759,6 +808,7 @@
         if (!native) throw new Error("Open this conversation from the Agent Board Mac app.");
         native.postMessage({ kind: "openChat", provider: result.provider, url: result.native_open_url });
       }
+      if (action === "review") historyCursors = [null];
       await refresh(true);
       succeeded = true;
     } catch (error) {
@@ -849,7 +899,7 @@
     const key = button.closest(".session").dataset.key;
     const action = button.dataset.action;
     const session = findSession(key);
-    await performAction(key, action, action === "review" ? { event_id: session?.event_id } : {});
+    await performAction(key, action, ["review", "restore"].includes(action) ? { event_id: session?.event_id } : {});
   });
 
   document.addEventListener("contextmenu", event => {

@@ -11,6 +11,7 @@ import shutil
 import subprocess
 
 from install import ROOT, build_app
+from prepare_source import source_identity, verify_app_source
 from build_support import AppConfiguration, validate_bundle
 
 
@@ -55,14 +56,17 @@ def main():
     destination = ROOT / "dist" / release_name
     if any(path.exists() or path.is_symlink() for path in (build_root, destination)):
         raise SystemExit("Use a fresh build number. A previous output has that identity.")
+    identity = source_identity(ROOT, frozen=bool(args.sign))
     if args.skip_build:
         app = ROOT / "build/Agent Board.app"
     else:
         build_root.mkdir(parents=True)
-        app = build_app(args.sign, build_root=build_root, configuration=configuration)
+        app = build_app(args.sign, build_root=build_root, configuration=configuration,
+                        source_manifest_sha256=identity["source_manifest_sha256"])
     if not app.is_dir():
         raise SystemExit("Build the app before using --skip-build.")
     info = verify_release_identity(app, configuration)
+    verify_app_source(app, identity["source_manifest_sha256"])
     run("/usr/bin/codesign", "--verify", "--deep", "--strict", "--verbose=2", app)
     if args.sign:
         signature = subprocess.run(["/usr/bin/codesign", "-d", "--verbose=4", str(app)], capture_output=True, text=True, check=True)
@@ -102,7 +106,10 @@ def main():
         run("/usr/bin/xcrun", "notarytool", "submit", dmg_path, "--keychain-profile", args.notarize_profile, "--wait")
         run("/usr/bin/xcrun", "stapler", "staple", dmg_path)
         run("/usr/bin/xcrun", "stapler", "validate", dmg_path)
+    if source_identity(ROOT, frozen=bool(args.sign)) != identity:
+        raise ValueError("Source changed during packaging. Rebuild from the intended revision.")
     manifest = {
+        **identity, "edition": "full", "channel": "direct-notarized" if args.notarize_profile else "direct-preview",
         "version": configuration.version, "build": int(configuration.build_number),
         "bundle_id": configuration.bundle_id, "architecture": platform.machine(), "minimum_macos": info["LSMinimumSystemVersion"],
         "developer_id_signed": bool(args.sign), "notarized": bool(args.notarize_profile),
@@ -115,4 +122,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, ValueError) as error:
+        raise SystemExit(str(error))

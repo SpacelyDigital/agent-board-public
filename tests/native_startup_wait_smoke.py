@@ -421,19 +421,14 @@ def helper_phase_checks(qa):
             self.sources = []
             self.store = Mock()
             events.append("monitor")
-        def scan(self):
-            assert "startup phase=initial_scan" in output.getvalue()
-            assert "server" not in events, "listener cannot precede first scan"
-            events.append("scan")
-        def run(self): pass
-        def run_usage(self): pass
-        def run_projects(self): pass
+        def workers(self):
+            assert "server" in events, "bind before starting source reads"
+            return ()
 
     class HTTP:
         server_port = 19999
         def __init__(self, *args):
-            assert events == ["monitor", "scan"]
-            assert "startup phase=initial_scan_complete" in output.getvalue()
+            assert events == ["monitor"]
             assert "startup phase=bind_listener" in output.getvalue()
             events.append("server")
         def serve_forever(self, **kwargs):
@@ -448,8 +443,8 @@ def helper_phase_checks(qa):
              patch.object(server, "NativeLaunchFiles") as files, patch.object(server.threading, "Thread"):
             server.main()
             files.return_value.cleanup.assert_called_once()
-        assert events == ["monitor", "scan", "server", "serve", "close"]
-        expected = ["prepare", "construct_readers", "initial_scan", "initial_scan_complete", "bind_listener", "ready"]
+        assert events == ["monitor", "server", "serve", "close"]
+        expected = ["prepare", "construct_readers", "bind_listener", "ready"]
         actual = [line.split("phase=", 1)[1] for line in output.getvalue().splitlines() if line.startswith("startup phase=")]
         assert actual == expected, actual
         assert str(qa) not in output.getvalue()

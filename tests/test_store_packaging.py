@@ -371,7 +371,8 @@ class StoreSigningPolicyTests(unittest.TestCase):
             with patch("build_store.parse_arguments", return_value=(args, config, output)), \
                     patch("build_store.validate_profile_free_capabilities") as capabilities, \
                     patch("build_store.read_profile", side_effect=AssertionError("No profile read in profile-free mode")), \
-                    patch("build_store.source_hashes", return_value={"fixture": "hash"}), \
+                    patch("build_store.source_identity", return_value={"source_files": 1, "source_manifest_sha256": "a" * 64}), \
+                    patch("build_store.verify_app_source"), patch("build_store.source_hashes", return_value={"fixture": "hash"}), \
                     patch("build_store.build_app", return_value=app) as build, \
                     patch("build_store.validate_store_bundle", return_value={}) as bundle_check, \
                     patch("build_store.checked", side_effect=package_command), \
@@ -381,6 +382,7 @@ class StoreSigningPolicyTests(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()):
                 build_store.main()
             report = json.loads((output / "STORE-PACKAGE-CHECKS.json").read_text())
+            self.assertEqual(report["source_manifest_sha256"], "a" * 64)
             self.assertTrue(report["upload_candidate"])
             self.assertEqual(report["build_intent"], "store-upload-candidate")
             self.assertIsNone(report["provisioning_profile"])
@@ -392,7 +394,8 @@ class StoreSigningPolicyTests(unittest.TestCase):
             self.assertEqual(report["channel"], "store-distribution")
             self.assertEqual(report["provisioning_mode"], "profile-free-unrestricted")
             capabilities.assert_called_once_with()
-            build.assert_called_once_with(args.app_signing_identity, sandboxed=True, build_root=output, configuration=config)
+            build.assert_called_once_with(args.app_signing_identity, sandboxed=True, build_root=output,
+                                          configuration=config, source_manifest_sha256="a" * 64)
             bundle_check.assert_called_once_with(app, config, None)
             self.assertEqual(package_check.call_count, 1)
             self.assertEqual(quarantine_check.call_count, 2)
@@ -607,7 +610,8 @@ class StoreQuarantineTests(unittest.TestCase):
                 return {}
 
             with patch("build_store.parse_arguments", return_value=(args, config, output)), \
-                    patch("build_store.source_hashes", return_value={}), patch("build_store.build_app", return_value=app), \
+                    patch("build_store.source_identity", return_value={"source_files": 1, "source_manifest_sha256": "a" * 64}), \
+                    patch("build_store.verify_app_source"), patch("build_store.source_hashes", return_value={}), patch("build_store.build_app", return_value=app), \
                     patch("build_store.validate_store_bundle", return_value={}), \
                     patch("build_store.checked", side_effect=productbuild), \
                     patch("build_store.verify_package", side_effect=late_attribute), \
@@ -723,7 +727,8 @@ class StoreProfileSnapshotTests(unittest.TestCase):
                 with patch("build_store.datetime", Clock), \
                         patch("build_store.parse_arguments", return_value=(args, self.config, output)), \
                         patch("build_store.read_profile", return_value=profile), \
-                        patch("build_store.source_hashes", return_value={}), \
+                        patch("build_store.source_identity", return_value={"source_files": 1, "source_manifest_sha256": "a" * 64}), \
+                        patch("build_store.verify_app_source"), patch("build_store.source_hashes", return_value={}), \
                         patch("build_store.build_app", side_effect=fixture_build), \
                         patch("build_store.validate_store_bundle", side_effect=bundle_check), \
                         patch("build_store.checked", side_effect=package_command), \
@@ -875,7 +880,8 @@ class StoreProfileSnapshotTests(unittest.TestCase):
             return {"native_signer_certificate_sha256": {"Contents/MacOS/AgentBoard": "a" * 64}}
 
         with patch("build_store.parse_arguments", return_value=(args, self.config, output)), \
-                patch("build_store.source_hashes", return_value={}), patch("build_store.checked", side_effect=tools), \
+                patch("build_store.source_identity", return_value={"source_files": 1, "source_manifest_sha256": "a" * 64}), \
+                patch("build_store.verify_app_source"), patch("build_store.source_hashes", return_value={}), patch("build_store.checked", side_effect=tools), \
                 patch("build_store.build_app", side_effect=fixture_build), \
                 patch("build_store.validate_store_bundle", side_effect=verify_profile), \
                 patch("build_store.verify_package", return_value={}), patch("build_store.validate_no_quarantine"), \

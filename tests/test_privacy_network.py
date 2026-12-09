@@ -263,7 +263,7 @@ extendedKeyUsage=serverAuth
         type(self).body = json.dumps({"five_hour": {"utilization": 21, "resets_at": 1800000000},
                                     "seven_day": {"utilization": 9, "resets_at": 1800100000},
                                     "private_account": "must-not-escape"}).encode()
-        with self.transport(), patch("usage_source._claude_token", return_value="fixture-only-bearer"):
+        with self.transport(), patch("usage_source._claude_usage_grant", return_value=("fixture-only-bearer", "a"*64)):
             windows = usage._fetch_claude_in_process(1799999999)
             self.assertEqual([row["remaining_percent"] for row in windows], [79, 91])
             self.assertNotIn("must-not-escape", json.dumps(windows))

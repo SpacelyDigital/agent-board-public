@@ -148,12 +148,28 @@ def main():
             check('actual browser production request helper + Review/Restore/About workflow',True)
             state=wait_state(base,token,lambda state:any(row['key']=='codex:release-qa-chat' for row in state['history']))
             check('provider fixture unchanged by dashboard actions',hashlib.sha256(log.read_bytes()).hexdigest()==snapshot)
-            stop();process=start()
+            stop()
+            # Seed only the stopped test store. The next launch serves these
+            # older reviewed rows through the same collector and UI as the app.
+            sys.path.insert(0, str(ROOT))
+            from board_store import BoardStore
+            from unittest.mock import patch
+            store = BoardStore(data / 'board.sqlite3')
+            try:
+                store.apply([dict(provider='codex', id=f'archived-{i:03d}', title=f'Archived fixture {i}',
+                                  status='ready', event_id='reply', updated_at=now+1) for i in range(102)])
+                with patch('board_store.time.time', return_value=now-60):
+                    for i in range(102):
+                        item = store.get(f'codex:archived-{i:03d}')
+                        store.review(item['key'], item['event_id'])
+            finally:
+                store.close()
+            process=start()
             state=wait_state(base,token,lambda state:any(row['key']=='codex:release-qa-chat' for row in state['history']))
             check('Reviewed persists across packaged collector restart',True)
             env['BOARD_QA_PHASE']='restart'
             subprocess.run(['node',str(ROOT/'tests/packaged_workflow_smoke.cjs')],env=env,check=True)
-            check('actual browser restores Reviewed after collector restart',True)
+            check('browser pages through 103 reviews, restores an older chat and returns to newer reviews after restart',True)
         report={'collector':str(args.collector) if args.collector else 'source server.py','base':base,'isolated_home':str(home),'passed':checks,'count':len(checks),'unverified':['native permission dialogs and notification delivery','native first-open setup controls','launch-at-login integration','actual provider reads and Keychain approval','quarantined Gatekeeper launch on clean Mac']}
         (run/'result.json').write_text(json.dumps(report,indent=2))
         print(json.dumps({'passed':len(checks),'report':str(run/'result.json')},indent=2))

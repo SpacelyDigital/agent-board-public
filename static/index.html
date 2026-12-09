@@ -139,12 +139,24 @@
           <div class="section-heading"><h2 id="attention-heading">Needs your attention</h2><span id="attention-count" class="section-count"></span></div>
           <div id="attention-list" class="session-list"></div>
         </section>
+        <section id="snoozed-section" class="session-section" aria-labelledby="snoozed-heading" hidden>
+          <div class="section-heading"><h2 id="snoozed-heading">Snoozed</h2></div>
+          <div id="snoozed-list" class="session-list"></div>
+        </section>
+        <section id="unconfirmed-section" class="session-section" aria-labelledby="unconfirmed-heading" hidden>
+          <div class="section-heading"><h2 id="unconfirmed-heading">Unconfirmed</h2></div>
+          <div id="unconfirmed-list" class="session-list"></div>
+        </section>
           </div>
         </div>
 
         <details id="history" class="history" hidden>
           <summary><span>Reviewed</span><span id="history-count" class="history-count">0</span><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="m5.5 3 5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></summary>
           <div id="history-list" class="session-list history-list"></div>
+          <nav id="history-pages" aria-label="Reviewed history pages" hidden>
+            <button id="history-newer" class="quiet-button" type="button">Newer reviews</button>
+            <button id="history-older" class="quiet-button" type="button">Older reviews</button>
+          </nav>
         </details>
         </div>
 

@@ -343,9 +343,11 @@ class ClaudeChatAccountReader:
                 self._revision = revision
                 self._generation += 1
                 self._at = None
+                self._scope = None
                 self._conversations = {}
                 self._error = None
-                self._next_at = float("-inf")
+                if not self._rate_floor:
+                    self._next_at = float("-inf")
                 self._failures = 0
             if revision is None:
                 self._error = "authentication"
@@ -362,7 +364,14 @@ class ClaudeChatAccountReader:
                     self._next_at = now + max(30.0, self._rate_floor)
             fresh = bool(not self._closed and revision is not None and self._at is not None
                          and 0 <= now - self._at <= FRESH_SECONDS)
+            # A throttled reader can still use this same-account catalog to
+            # identify a fresh Desktop signal. Its cloud activity flags expire
+            # independently and are never renewed by a local identity check.
+            catalog_current = bool(not self._closed and revision is not None and self._at is not None
+                                   and 0 <= now - self._at <= min(86400, max(FRESH_SECONDS, self._rate_floor + FRESH_SECONDS)))
             return {"available": fresh, "fresh": fresh, "observed_at": self._at,
+                    "catalog_verified": catalog_current, "catalog_verified_at": now if catalog_current else None,
+                    "catalog": copy.deepcopy(self._conversations) if catalog_current and not fresh else {},
                     "account_scope": self._scope, "conversations": copy.deepcopy(self._conversations) if fresh else {},
                     "error_code": self._error, "retry_at": self._next_at if math.isfinite(self._next_at) and self._next_at > now else None}
 

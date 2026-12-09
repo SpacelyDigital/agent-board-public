@@ -471,7 +471,17 @@ class CachedReaderTests(unittest.TestCase):
         self.assertEqual(reader._next_at, self.now + 600)
         self.assertTrue(reader.scan(self.now)["fresh"])
         self.now += 16
-        self.assertFalse(reader.scan(self.now)["fresh"])
+        waiting = reader.scan(self.now)
+        self.assertFalse(waiting["fresh"])
+        self.assertTrue(waiting["catalog_verified"])
+        self.assertIn(CHAT, waiting["catalog"])
+        self.revision = None
+        self.assertFalse(reader.scan(self.now)["catalog_verified"])
+        self.revision = "other"
+        switched = reader.scan(self.now)
+        self.assertFalse(switched["catalog"] or switched["conversations"])
+        self.assertEqual(switched["retry_at"], self.now + 584)
+
 
     def test_auth_failures_invalidate_fresh_cache_without_retry_loop(self):
         responses = iter([snapshot(), {"error_code": "authentication"}])

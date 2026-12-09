@@ -161,24 +161,26 @@ class SandboxGrantHealthTests(unittest.TestCase):
             {"provider": "claude", "id": "local-fixture", "status": "ready", "event_id": "local-reply",
              "updated_at": now, "source_kind": "local"},
             {"provider": "claude", "id": "project:fixture", "status": "ready", "event_id": "project-reply",
-             "updated_at": now, "source_kind": "project"},
+             "updated_at": now, "source_kind": "project", "project_scope": "a"*64, "project_channel_id": "fixture"},
             {"provider": "claude", "id": "project:legacy-fixture", "status": "ready", "event_id": "legacy-reply",
              "updated_at": now},
         ], now)
         with monitor.lock:
             monitor.health = [{"id": "claude", "available": False, "detail": "Local sessions are unavailable."}]
+            monitor.project_scope = "a"*64
+            monitor.project_channels = {"fixture"}
             monitor.project_health = {"id": "claude_projects", "available": True, "detail": "Project fixture connected."}
         cards = {item["id"]: item for item in monitor.snapshot()["sessions"]}
         self.assertTrue(cards["local-fixture"]["source_unavailable"])
         self.assertFalse(cards["project:fixture"]["source_unavailable"])
-        self.assertFalse(cards["project:legacy-fixture"]["source_unavailable"])
+        self.assertNotIn("project:legacy-fixture", cards)
         with monitor.lock:
             monitor.health[0]["available"] = True
             monitor.project_health.update(available=False, detail="Project access is unavailable.")
         cards = {item["id"]: item for item in monitor.snapshot()["sessions"]}
         self.assertFalse(cards["local-fixture"]["source_unavailable"])
         self.assertTrue(cards["project:fixture"]["source_unavailable"])
-        self.assertTrue(cards["project:legacy-fixture"]["source_unavailable"])
+        self.assertNotIn("project:legacy-fixture", cards)
         self.assertEqual(cards["project:fixture"]["source_unavailable_detail"], "Project access is unavailable.")
 
 

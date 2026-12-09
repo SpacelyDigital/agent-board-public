@@ -23,7 +23,7 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from local_quota import ClaudeLocalQuota, STALE_SECONDS, parse_codex_observation
 
@@ -90,6 +90,10 @@ class _UnselectedSource:
         self.provider = provider
 
 
+class SnapshotBusy(OSError):
+    """A state publication is still in progress."""
+
+
 class Monitor:
     def __init__(self, data_dir, codex_root=None, claude_root=None, interval=2, usage_enabled=False, projects_enabled=False,
                  claude_desktop_root=None, sandbox=False, source_grants=None, store_profile=False, sample_mode=False,
@@ -153,6 +157,8 @@ class Monitor:
                          allow_commands=False, confine_paths=True) if sandbox else ClaudeSource(claude_root)]
         self.interval = interval
         self.health = []
+        self.source_completed = {}
+        self.desktop_views = {}
         self.lock = threading.RLock()
         # This lock never covers storage or provider reads, so a stalled scan
         # cannot also prevent the HTTP endpoint from reporting stale health.
@@ -163,6 +169,10 @@ class Monitor:
         self.last_scan = None
         self.token = secrets.token_urlsafe(32)
         self.project_source = ClaudeProjectSource() if not sandbox and projects_enabled and codex_root is None and claude_root is None else None
+        self.project_scope = None
+        self.project_failed_channels = set()
+        self.project_confirmed = set()
+        self.project_channels = set()
         self.project_health = ({"id": "claude_projects", "name": "Claude projects", "available": False,
                                 "detail": "Claude project status is connecting.", "last_seen": None}
                                if self.project_source else None)
@@ -186,14 +196,11 @@ class Monitor:
                 self.advance_samples("reset")
             self.scan()
             sample_now = time.time()
-            self.usage = [{"id": provider, "name": name, "source": "sample", "sample": True,
-                           "available": True, "updated_at": None, "stale": False, "loading": False,
-                           "error": "Sample values, not your account usage.",
-                           "windows": [{"id": "weekly", "remaining_percent": percent, "reset_at": sample_now + reset}],
-                           "credits": {"amount": balance, "unit": unit}}
-                          for provider, name, percent, reset, balance, unit in (
-                              ("claude", "Claude", 91, 172800, 25, "USD"),
-                              ("codex", "Codex", 64, 259200, 240, "credits"))]
+            self.usage = [
+                {"id": "codex", "name": "Codex", "source": "sample", "sample": True,
+                 "available": True, "updated_at": None, "stale": False, "loading": False,
+                 "windows": [{"id": "weekly", "remaining_percent": 64, "reset_at": sample_now + 259200}]}
+            ]
 
     def advance_samples(self, action):
         """Change only the two built-in examples in the isolated sample store."""
@@ -264,15 +271,18 @@ class Monitor:
                 local.extend({"id": source.source_id, "name": source.name + " chats", "last_seen": None}
                              for source in self.desktop_chat_sources.values())
             for item in local:
-                item.update(available=False, detail="Conversation status is not refreshing. Its last saved state is unconfirmed.")
+                item.update(available=False, refresh_pending=item.get("available") is True, detail="Conversation status is not refreshing. Its last saved state is unconfirmed.")
+        for item in local:
+            completed = self.source_completed.get(item["id"])
+            if completed is not None and time.monotonic() - completed > max(STATUS_HEARTBEAT_SECONDS, self.interval * 3):
+                item.update(available=False, refresh_pending=item.get("refresh_pending", item.get("available") is True), detail="This source has not finished a recent check.")
         project = copy.deepcopy(self.project_health)
         if project and not fresh["projects"]:
             project.update(available=False, detail="Claude project status is not refreshing. Its last saved state is unconfirmed.")
         return local + ([project] if project else [])
 
     def scan(self):
-        # Also protects the initial scan, which runs before the HTTP listener
-        # and retry workers exist. Recovery must not require another DB write.
+        # Synchronous pass for samples and explicit callers. Production sources have independent workers.
         try:
             self._scan()
         except Exception:
@@ -282,91 +292,123 @@ class Monitor:
             self._refresh_result("status", True)
 
     def _scan(self):
-        with self.lock:
-            if self.sample_mode:
-                self.last_scan = time.time()
-                self.health = [{"id": "samples", "name": "Sample data", "available": True, "sample": True,
-                                "detail": "Sample data only. Real provider folders and accounts are not accessed.",
-                                "last_seen": self.last_scan}]
-                return
-            health = []
-            scan_failed = False
-            local_codex_readings = []
-            now = time.time()
-            for source in self.sources:
-                if isinstance(source, _UnselectedSource):
-                    provider = source.provider
-                    detail = ("Choose the Codex folder in Setup and Permissions to connect this source."
-                              if provider == "codex" else
-                              "Choose both Claude folders in Setup and Permissions to connect this source.")
+        if self.sample_mode:
+            with self.lock:
+                self._sample_health()
+            return
+        for source in self.sources:
+            self._refresh_source(source)
+        for source in self.desktop_chat_sources.values():
+            self._refresh_source(source, desktop=True)
+
+    def _sample_health(self):
+        self.last_scan = time.time()
+        self.health = [{"id": "samples", "name": "Sample data", "available": True, "sample": True,
+                        "detail": "Sample data only. Real provider folders and accounts are not accessed.",
+                        "last_seen": self.last_scan}]
+
+    def _publish_health(self, status, successful):
+        ident = status["id"]
+        for index, previous in enumerate(self.health):
+            if previous["id"] == ident:
+                self.health[index] = status
+                break
+        else:
+            self.health.append(status)
+        self.source_completed[ident] = time.monotonic()
+        if successful:
+            self.last_scan = time.time()
+
+    def _refresh_source(self, source, desktop=False):
+        provider = source.provider if desktop or isinstance(source, _UnselectedSource) else (
+            "codex" if isinstance(source, CodexSource) else "claude")
+        ident = source.source_id if desktop else provider
+        name = source.name + " chats" if desktop else ("Codex" if provider == "codex" else "Claude Code")
+        try:
+            if desktop:
+                status = source.scan(self.store, time.time())
+                # The reader owns its mutable working set. Serve the last completed
+                # view while it performs the next catalog query or account check.
+                view = copy.copy(source)
+                view.cooking = dict(source.cooking)
+                if hasattr(source, "latest_metadata"):
+                    # Source adapters replace normalized row dictionaries on refresh.
+                    view.latest_metadata = dict(source.latest_metadata)
+                if hasattr(source, "idle"):
+                    view.idle = dict(source.idle)
+                with self.lock:
+                    self.desktop_views[provider] = view
+                    self._publish_health(status, True)
+            elif isinstance(source, _UnselectedSource):
+                detail = ("Choose the Codex folder in Setup and Permissions to connect this source."
+                          if provider == "codex" else
+                          "Choose both Claude folders in Setup and Permissions to connect this source.")
+                with self.lock:
                     self.store.mark_unavailable(provider, detail, source_kind="local" if provider == "claude" else None)
-                    health.append({"id": provider, "name": "Codex" if provider == "codex" else "Claude Code",
-                                   "available": False, "detail": detail, "last_seen": None})
+                    self._publish_health({"id": ident, "name": name, "available": False,
+                                          "detail": detail, "last_seen": None}, True)
+                if self.sandbox and provider == "codex":
+                    self.refresh_local_usage([], time.time())
+            else:
+                self._scan_local_source(source, provider)
+        except Exception:
+            self._warn("%s source scan failed; retrying without recording source contents.", ident)
+            with self.lock:
+                if desktop:
+                    self.desktop_views.pop(provider, None)
+                previous = next((item for item in self.health if item["id"] == ident), {})
+                self._publish_health({"id": ident, "name": name, "available": False,
+                                      "detail": "Session data could not be read. Retrying automatically.",
+                                      "last_seen": previous.get("last_seen")}, False)
+
+    def _scan_local_source(self, source, provider):
+        now = time.time()
+        local_codex_readings = []
+        source.revision_lookup = lambda ident, provider=provider: self.store.transcript_revision(ident, provider)
+        if provider == "claude":
+            source.tracked_ids = {ident for ident in self.store.session_ids("claude")
+                                  if not ident.startswith(("project:", DESKTOP_CHAT_ID_PREFIX))}
+        observations, status = source.scan(now, self.store.activated_at)
+        if self.sandbox and provider == "codex":
+            for observation in observations:
+                if observation.get("history_checking") is True:
                     continue
-                provider = "codex" if isinstance(source, CodexSource) else "claude"
-                try:
-                    source.revision_lookup = lambda ident, provider=provider: self.store.transcript_revision(ident, provider)
-                    if provider == "claude":
-                        source.tracked_ids = {ident for ident in self.store.session_ids("claude")
-                                              if not ident.startswith(("project:", DESKTOP_CHAT_ID_PREFIX))}
-                    observations, status = source.scan(now, self.store.activated_at)
-                    if self.sandbox and provider == "codex":
-                        for observation in observations:
-                            if observation.get("history_checking") is True:
-                                continue
-                            reading = parse_codex_observation(observation.get("local_rate_limits"),
-                                                              observation.get("local_rate_limits_at"), now=now)
-                            if reading is not None:
-                                local_codex_readings.append(reading)
-                    self.store.set_background_sessions(provider, getattr(source, "background_reasons", {}), now)
-                    self.store.apply(observations, now)
-                    status = dict(status)
-                    status.setdefault("id", provider)
-                    status.setdefault("name", "Codex" if provider == "codex" else "Claude Code")
-                    status.setdefault("last_seen", now)
-                    if not status.get("available"):
-                        self.store.mark_unavailable(provider, "The source is unavailable. Its last working state is unconfirmed.", source_kind="local" if provider == "claude" else None)
-                    else:
-                        present_keys = set()
-                        normalized_rows = [(observation, self.store.normalize(observation, now))
-                                           for observation in observations]
-                        saved_rows = self.store.get_many(normalized["key"] for _, normalized in normalized_rows
-                                                         if normalized is not None)
-                        for observation, normalized in normalized_rows:
-                            checking = observation.get("history_checking") is True
-                            if observation.get("metadata_only") is True and not checking:
-                                continue
-                            if normalized is not None:
-                                stored = saved_rows.get(normalized["key"])
-                                if (stored and normalized["updated_at"] < stored["updated_at"] and not checking
-                                        and not (observation.get("confirmed_live") is True
-                                                 and normalized["status"] == stored["status"])):
-                                    continue
-                                present_keys.add(normalized["key"])
-                        self.store.mark_unavailable(provider,
-                            "This conversation was not found in the latest source scan. Its last working state is unconfirmed.",
-                            present_keys=present_keys, source_kind="local" if provider == "claude" else None)
-                    health.append(status)
-                except Exception:
-                    # Provider exceptions can contain paths, chat text or token
-                    # values. Keep diagnostics local and free of their contents.
-                    scan_failed = True
-                    self._warn("%s source scan failed; retrying without recording source contents.", provider)
-                    health.append({"id": provider, "name": "Codex" if provider == "codex" else "Claude Code", "available": False,
-                                   "detail": "Local session data could not be read. Retrying automatically.", "last_seen": self.last_scan})
-            for source in self.desktop_chat_sources.values():
-                try:
-                    health.append(source.scan(self.store, time.time()))
-                except Exception:
-                    scan_failed = True
-                    self._warn("Regular chat refresh failed; retrying without recording source contents.")
-                    health.append({"id": source.source_id, "name": source.name + " chats", "available": False,
-                                   "detail": "Chat status could not be refreshed. Retrying automatically.", "last_seen": self.last_scan})
-            self.health = health
-            if not scan_failed:
-                self.last_scan = time.time()
-            if self.sandbox:
-                self.refresh_local_usage(local_codex_readings, now)
+                reading = parse_codex_observation(observation.get("local_rate_limits"),
+                                                  observation.get("local_rate_limits_at"), now=now)
+                if reading is not None:
+                    local_codex_readings.append(reading)
+        with self.lock:
+            self.store.set_background_sessions(provider, getattr(source, "background_reasons", {}), now)
+            self.store.apply(observations, now)
+            status = dict(status)
+            status.setdefault("id", provider)
+            status.setdefault("name", "Codex" if provider == "codex" else "Claude Code")
+            status.setdefault("last_seen", now)
+            if not status.get("available"):
+                self.store.mark_unavailable(provider, "The source is unavailable. Its last working state is unconfirmed.", source_kind="local" if provider == "claude" else None)
+            else:
+                present_keys = set()
+                normalized_rows = [(observation, self.store.normalize(observation, now))
+                                   for observation in observations]
+                saved_rows = self.store.get_many(normalized["key"] for _, normalized in normalized_rows
+                                                 if normalized is not None)
+                for observation, normalized in normalized_rows:
+                    checking = observation.get("history_checking") is True
+                    if observation.get("metadata_only") is True and not checking:
+                        continue
+                    if normalized is not None:
+                        stored = saved_rows.get(normalized["key"])
+                        if (stored and normalized["updated_at"] < stored["updated_at"] and not checking
+                                and not (observation.get("confirmed_live") is True
+                                         and normalized["status"] == stored["status"])):
+                            continue
+                        present_keys.add(normalized["key"])
+                self.store.mark_unavailable(provider,
+                    "This conversation was not found in the latest source scan. Its last working state is unconfirmed.",
+                    present_keys=present_keys, source_kind="local" if provider == "claude" else None)
+            self._publish_health(status, True)
+        if self.sandbox and provider == "codex":
+            self.refresh_local_usage(local_codex_readings, now)
 
     def refresh_local_usage(self, readings, now):
         """Expose provider observations already on this Mac, without account access."""
@@ -406,6 +448,26 @@ class Monitor:
                 self._warn("Conversation collector interrupted; retrying without recording source contents.")
             self.stop.wait(self.interval)
 
+    def workers(self):
+        from functools import partial
+        if self.sample_mode:
+            yield "sample-collector", self.run
+        else:
+            for source in self.sources:
+                ident = source.provider if isinstance(source, _UnselectedSource) else ("codex" if isinstance(source, CodexSource) else "claude")
+                yield "local-" + ident, partial(self.run_source, source, False)
+            for provider, source in self.desktop_chat_sources.items():
+                yield "chat-" + provider, partial(self.run_source, source, True)
+        yield "usage-collector", self.run_usage
+        yield "claude-project-collector", self.run_projects
+
+    def run_source(self, source, desktop):
+        while not self.stop.is_set():
+            started = time.monotonic()
+            self._refresh_source(source, desktop)
+            self._refresh_result("status", True)
+            self.stop.wait(max(0, self.interval - (time.monotonic() - started)))
+
     def run_usage(self):
         if self.usage_source is None:
             return
@@ -417,13 +479,12 @@ class Monitor:
                 with self.usage_lock:
                     self.usage = copy.deepcopy(result)
             except Exception:
-                self._warn("Usage refresh failed; retaining explicitly stale values until retry.")
+                self._warn("Usage refresh failed; clearing readings until retry.")
                 with self.usage_lock:
                     for item in self.usage:
-                        item.update(available=False, loading=False,
-                                    stale=bool(item.get("updated_at")), error="Usage could not be refreshed.")
-                        if "credits" in item:
-                            item["credits"]["stale"] = True
+                        item.update(available=False, loading=False, windows=[], updated_at=None,
+                                    stale=False, error="Usage could not be refreshed.")
+                        item.pop("credits", None)
             self.stop.wait(60)
 
     def scan_projects(self):
@@ -441,21 +502,38 @@ class Monitor:
         # Cloud account reads never hold the lock used by local status and UI
         # actions. The result is applied atomically after its bounded request.
         with self.lock:
-            self.project_source.tracked_ids = {ident for ident in self.store.session_ids("claude") if ident.startswith("project:")}
+            self.project_source.tracked_ids = self.store.tracked_project_keys()
         now = time.time()
         observations, health = self.project_source.scan(now, self.store.activated_at)
+        scope = health.pop("_account_scope", None)
+        if not isinstance(scope, str) or not re.fullmatch(r"[0-9a-f]{64}", scope):
+            scope = None
+        observations = [row for row in observations if scope and row.get("project_scope") == scope]
+        failed_channels = set(health.pop("_failed_channels", ()))
+        channels = set(health.pop("_visible_channels", ()))
         deferred = health.pop("_deferred_thread_ids", [])
         for field in ("_root_checks", "_timeline_cursors", "_retry_after"):
             health.pop(field, None)
         with self.lock:
             received_at = time.time()
             self.store.apply(observations, received_at)
-            present = {row["provider"] + ":" + row["id"] for row in observations if self.store.normalize(row, received_at) is not None}
-            present.update("claude:" + ident for ident in deferred if ident in self.project_source.tracked_ids)
-            # A partial response can still confirm its successful rows. Missing
-            # working rows become uncertain without changing completed replies.
-            self.store.mark_unavailable("claude", "The project's working state could not be confirmed in the latest check.",
-                                        present_keys=present, source_kind="project")
+            present = {normalized["key"] for row in observations
+                       if (normalized := self.store.normalize(row, received_at)) is not None}
+            prefix = "claude:project:" + scope + ":" if scope else "claude:project:"
+            for ident in deferred:
+                if isinstance(ident, str) and ident.startswith("project:"):
+                    key = prefix + ident[len("project:"):]
+                    if key in self.project_source.tracked_ids:
+                        present.add(key)
+            if scope:
+                self.store.mark_unavailable("claude", "The project's working state could not be confirmed in the latest check.",
+                                            present_keys=present, source_kind="project", project_scope=scope)
+            self.project_scope = scope
+            self.project_channels = channels
+            self.project_failed_channels = failed_channels
+            self.project_confirmed = {row["id"] for row in observations
+                                      if row.get("metadata_only") is not True and
+                                      0 <= received_at - row.get("project_status_observed_at", 0) <= 35}
             self.project_health = health
 
     def run_projects(self):
@@ -472,13 +550,16 @@ class Monitor:
             # not add another full polling interval to the visible state lag.
             self.stop.wait(max(0, 15 - (time.monotonic() - started)))
 
-    def snapshot(self):
+    def snapshot(self, reviewed_before=None):
         if not self.lock.acquire(timeout=SNAPSHOT_LOCK_TIMEOUT):
-            raise OSError("The local collector is still refreshing.")
+            raise SnapshotBusy("The local collector is still refreshing.")
         try:
-            snapshot = self.store.snapshot(hidden_desktop_providers=self.hidden_desktop_providers)
+            snapshot = self.store.snapshot(hidden_desktop_providers=self.hidden_desktop_providers,
+                                           project_scope=self.project_scope, reviewed_before=reviewed_before)
             now = time.time()
-            for provider, source in self.desktop_chat_sources.items():
+            desktop_scopes = {provider: source.ownership_scope() for provider, source in self.desktop_views.items()
+                              if hasattr(source, "ownership_scope")}
+            for provider, source in self.desktop_views.items():
                 idle = source.open_chats(now)
                 saved = self.store.session_ids(provider, candidates=idle)
                 snapshot["background"].extend(item for ident, item in idle.items() if ident not in saved)
@@ -491,19 +572,26 @@ class Monitor:
                                      "source_unavailable_detail": "", "notification_eligible": False})
                         continue
                     source_id = item["provider"]
-                    desktop_chat = (self.desktop_chat_sources.get(source_id)
-                                    if item.get("source_kind") == "desktop_chat" else None)
-                    if desktop_chat is not None:
-                        source_id = desktop_chat.source_id
+                    desktop_chat = self.desktop_views.get(source_id) if item.get("source_kind") == "desktop_chat" else None
+                    if item.get("source_kind") == "desktop_chat" and source_id in self.desktop_chat_sources:
+                        source_id = self.desktop_chat_sources[source_id].source_id
                     elif source_id == "claude" and (item.get("source_kind") == "project"
                                                    or item["id"].startswith("project:")):
                         source_id = "claude_projects"
                     health = source_health.get(source_id)
                     unavailable = health is None or health.get("available") is not True
                     detail = health.get("detail") if health else None
+                    if health is None or health.get("refresh_pending"):
+                        item["refresh_pending"] = True
+                    if (source_id == "claude_projects" and self.project_scope and
+                            (item.get("project_channel_id") not in self.project_channels or
+                             (item.get("project_channel_id") in self.project_failed_channels and
+                              item["id"] not in self.project_confirmed))):
+                        unavailable = True
+                        detail = "This project could not be confirmed in the latest check."
                     owns_saved_event = getattr(desktop_chat, "owns_saved_event", None)
                     if (callable(owns_saved_event) and not item.get("catalog_only")
-                            and not owns_saved_event(item)):
+                            and not owns_saved_event(item, desktop_scopes.get(item["provider"]))):
                         unavailable = True
                         detail = "This saved chat belongs to a different or unconfirmed sign-in."
                         item["notification_eligible"] = False
@@ -522,7 +610,15 @@ class Monitor:
                         " ".join(detail.split())[:240] if isinstance(detail, str) and detail.strip()
                         else "The source is unavailable. This is its last saved state."
                     ) if unavailable else ""
+            # Both clients count the same actionable events. Sample replies can
+            # be reviewed in the window, but never deliver real notifications.
+            for item in snapshot["sessions"]:
+                item["attention_eligible"] = bool(
+                    item["status"] in ("ready", "needs_you") and not item.get("source_unavailable")
+                    and item.get("snoozed_until", 0) <= now and (self.sample_mode or item.get("notification_eligible")))
+            snapshot["attention_count"] = sum(item["attention_eligible"] for item in snapshot["sessions"])
             snapshot.update({"sources": sources, "now": now, "last_scan": self.last_scan,
+                             "monitor_ready": any(src.get("available") is True for src in sources) or (self.last_scan is not None and self.refresh_health()["status"]),
                              "csrf_token": self.token, "poll_interval": self.interval, "sample_mode": self.sample_mode,
                              "store_profile": self.store_profile})
             with self.usage_lock:
@@ -540,7 +636,7 @@ class Monitor:
     def open_desktop_chat(self, key):
         with self.lock:
             provider, _, ident = key.partition(":")
-            source = self.desktop_chat_sources.get(provider)
+            source = self.desktop_views.get(provider)
             return source.open_chats(time.time()).get(ident) if source is not None else None
 
 
@@ -689,7 +785,23 @@ class Handler(BaseHTTPRequestHandler):
                                       "last_scan": self.monitor.last_scan, "collectors": self.monitor.refresh_health()})
         if path == "/api/state":
             try:
+                query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                if "reviewed_before" in query:
+                    values = query["reviewed_before"]
+                    if len(values) != 1 or len(values[0]) > 2048:
+                        raise ValueError()
+                    cursor = json.loads(values[0])
+                    if (not isinstance(cursor, list) or len(cursor) != 2
+                            or not BoardStore._finite_number(cursor[0]) or not 0 <= cursor[0] < 253402300800
+                            or not isinstance(cursor[1], str) or not 1 <= len(cursor[1]) <= 512
+                            or any(0xd800 <= ord(c) <= 0xdfff for c in cursor[1])):
+                        raise ValueError()
+                    return self.respond(200, self.monitor.snapshot(reviewed_before=cursor))
                 return self.respond(200, self.monitor.snapshot())
+            except (ValueError, RecursionError):
+                return self.respond(400, {"error": "That history page could not be opened."})
+            except SnapshotBusy:
+                return self.respond(503, {"error": "The board is updating. Please retry shortly."})
             except (sqlite3.DatabaseError, OSError):
                 return self.respond(503, {"error": "Local board storage is unavailable. Retry, or quit and reopen Agent Board."})
         if self.monitor.store_profile and path in ("/icons/claude.svg", "/icons/codex.svg"):
@@ -806,12 +918,16 @@ class Handler(BaseHTTPRequestHandler):
             provider, _, ident = key.partition(":")
             if provider in self.monitor.hidden_desktop_providers and ident.startswith(DESKTOP_CHAT_ID_PREFIX):
                 raise KeyError(key)
+            if provider == "claude" and ident.startswith("project:"):
+                owner = getattr(self.monitor, "project_scope", None)
+                if not owner or not ident.startswith("project:" + owner + ":"):
+                    raise KeyError(key)
             # Storage compares the displayed event atomically. Provider scans
             # run separately, so a slow source cannot hold a user's action open.
             if action == "review":
                 self.monitor.store.review(key, body.get("event_id"))
             elif action == "restore":
-                self.monitor.store.restore(key)
+                self.monitor.store.restore(key, body.get("event_id"))
             elif action == "rename":
                 self.monitor.store.rename(key, body.get("title"))
             elif action == "move":
@@ -1366,11 +1482,6 @@ def main():
                           claude_chat_source=claude_chat_source, chatgpt_chat_source=chatgpt_chat_source)
         if stopping.is_set():
             return
-        LOG.info("startup phase=initial_scan")
-        monitor.scan()
-        LOG.info("startup phase=initial_scan_complete")
-        if stopping.is_set():
-            return
         try:
             LOG.info("startup phase=bind_listener")
             server = BoardHTTPServer(("127.0.0.1", args.port), Handler)
@@ -1380,8 +1491,7 @@ def main():
         server.monitor = monitor
         server.access_token = access_token
         server.instance_id = args.instance_id
-        for name, target in (("status-collector", monitor.run), ("usage-collector", monitor.run_usage),
-                             ("claude-project-collector", monitor.run_projects)):
+        for name, target in monitor.workers():
             if stopping.is_set():
                 return
             worker = threading.Thread(target=target, daemon=True, name=name)

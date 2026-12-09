@@ -1,35 +1,19 @@
 # Agent Board
 
-## Editions and downloads
+Agent Board shows which coding chats are working, waiting for input or ready to review. Open returns to the original chat. Reviewed keeps a local history and leaves the source chat intact.
 
-| Edition | Features | Download status |
+## Editions and release status
+
+| Edition | Features | Availability on December 9, 2026 |
 | --- | --- | --- |
-| Full Mac edition | Codex, Claude Code, regular chats, Claude projects and account usage | [Signed and notarized build 68](https://github.com/SpacelyDigital/agent-board-public/releases/tag/engineering-0.2.5-build68) |
-| Mac App Store edition | Local Codex and Claude Code sessions | [Store engineering backups](https://github.com/SpacelyDigital/agent-board-public/releases/tag/store-0.2.5-build72-backup); not released on the Store |
+| Full Mac edition | Local Codex and Claude Code sessions, with optional regular chats, Claude projects and account usage | [Stable signed download, build 68](https://github.com/SpacelyDigital/agent-board-public/releases/tag/engineering-0.2.5-build68). [Signed rollback backup, build 83](https://github.com/SpacelyDigital/agent-board-public/releases/tag/full-0.2.5-build83-backup). |
+| Mac App Store edition | Local Codex and Claude Code sessions from selected folders | [Store engineering backups](https://github.com/SpacelyDigital/agent-board-public/releases/tag/store-0.2.5-build72-backup). The November 12, 2026 readback of the version 0.2.5 draft showed build 70, Missing Compliance, and Prepare for Submission with manual release selected. |
 
-The [December 8 source backup](https://github.com/SpacelyDigital/agent-board-public/releases/tag/source-backup-2026-12-08) contains the engineering changes for both editions. The [previous backup](https://github.com/SpacelyDigital/agent-board-public/releases/tag/source-backup-2026-12-06) was downloaded and verified against all 203 working source files before those changes. Package previews and source backups are labeled separately from the signed download. The Apple draft status below was last checked on November 12, not December 8.
+The build 83 backup contains the signed and notarized full-edition ZIP and DMG, a separate source archive, a receipt and checksums. It preserves the version that preceded the current fixes. The latest engineering changes cover both editions. Their remaining release checks include a clean signed upgrade and rollback, minimum-supported macOS, accessibility, and sustained resource measurements. The Store edition also needs a matching distribution profile, an owner-approved export classification and a TestFlight installation. [App Store readiness](APP_STORE_READINESS.md)
 
-The December 8 changes keep active Claude Code histories from being crowded out by older histories, preserve working folder access when a replacement grant fails, and reject provisioning profiles that expire during a build. TestFlight and final Store acceptance still require the remaining checks in [APP_STORE_READINESS.md](APP_STORE_READINESS.md).
+To verify an exported source snapshot, run `python3 prepare_source.py --verify .` from its root. This checks the source file list, sizes, SHA-256 digests, executable modes, and the digest in `BUILD-RECEIPT.json`. New edition-specific package receipts and the signed app’s `AgentBoardSourceManifestSHA256` Info.plist key identify their source manifest. Earlier releases retain the evidence supplied with those releases.
 
-The [folder access follow-up](https://github.com/SpacelyDigital/agent-board-public/releases/tag/source-backup-2026-12-08-grants) also releases temporary picker access after each selection and verifies the saved read-only bookmark before replacing a working grant.
-
-The full GitHub direct-download version monitors Codex and Claude Code locally and offers optional account connections for regular ChatGPT and Claude chats, Claude projects and usage. The owner-approved Mac App Store version covers Codex and Claude Code only, using local records and no account readers. Approval of that Store scope does not authorize App Review submission or release. Store packaging and submission readiness are tracked in [APP_STORE_READINESS.md](APP_STORE_READINESS.md); older Store build records are historical.
-
-Agent Board is a local Mac dashboard for Codex, ChatGPT, Claude Code and Claude
-chats. It shows which chats are working, waiting for your input or
-have a reply ready. Open returns to the original chat. Reviewed moves an item
-into dashboard history until new activity without changing the source chat.
-
-## Signed direct build and last Apple observation
-
-The current full Mac and GitHub release is 0.2.5 build 68, using the app identifier
-`local.agentboard.display`. Store build 70 is selected in the version 0.2.5 draft
-with Missing Compliance at the November 12 readback. That draft was Prepare for
-Submission with manual release selected, verified after reload. It had not been
-submitted for App Review or released. The full release's
-`BUILD-RECEIPT.json` records its exact version, build, signing, notarization and
-validation results. `SOURCE-MANIFEST.json` identifies the reviewed source files.
-It is not an App Store release.
+## Monitoring
 
 The board reuses its database connection and skips unchanged writes. Codex index
 reads also reuse a validated connection; when a read-only folder cannot support

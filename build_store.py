@@ -19,6 +19,7 @@ from build_support import (AppConfiguration, ROOT, STORE_EXCLUDED_MODULES, runti
                            SANDBOX_HELPER_ENTITLEMENTS as HELPER_ENTITLEMENTS,
                            validate_profile_free_capabilities, runtime_asset_content)
 from install import ALERT_SOUND_IDS, RUNTIME_FILES, build_app
+from prepare_source import source_identity, verify_app_source
 
 
 HELPER = Path("Contents/Helpers/AgentBoardCollector.app")
@@ -529,11 +530,13 @@ def main():
     if args.distribution and args.profile_free:
         validate_profile_free_capabilities()
     profile = read_profile(args.provisioning_profile, configuration) if args.distribution and args.provisioning_profile else None
+    identity = source_identity(ROOT, frozen=args.distribution)
     source = source_hashes()
     output.mkdir(parents=True, exist_ok=False)
     profile_arguments = {"provisioning_profile_bytes": validated_profile_bytes(profile)} if profile else {}
     app = build_app(args.app_signing_identity, sandboxed=True, build_root=output, configuration=configuration,
-                    **profile_arguments)
+                    source_manifest_sha256=identity["source_manifest_sha256"], **profile_arguments)
+    verify_app_source(app, identity["source_manifest_sha256"])
     proof = validate_store_bundle(app, configuration, profile)
     if source_hashes() != source:
         raise ValueError("Source files changed during the build; preserve this partial checkpoint and rebuild into a new directory.")
@@ -546,7 +549,7 @@ def main():
     package_proof = verify_package(package, app, configuration)
     validate_no_quarantine(app)
     validate_no_quarantine(package)
-    report = {"version": configuration.version, "build": configuration.build_number,
+    report = {**identity, "edition": "coding-only", "version": configuration.version, "build": configuration.build_number,
               "bundle_id": configuration.bundle_id, "channel": configuration.signing_channel,
               "store_support_strategy": configuration.store_support_strategy,
               "provisioning_mode": "profile-free-unrestricted" if args.profile_free else "supplied-profile" if args.provisioning_profile else "preview",
@@ -578,6 +581,8 @@ def main():
     if profile:
         # Signing and exact package validation can outlast the initial profile check.
         validate_embedded_profile(app, configuration, profile)
+    if source_identity(ROOT, frozen=args.distribution) != identity:
+        raise ValueError("Source changed during packaging. Rebuild from the intended revision.")
     (output / "STORE-PACKAGE-CHECKS.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
 

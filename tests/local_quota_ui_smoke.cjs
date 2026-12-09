@@ -160,11 +160,12 @@ async function main() {
     assert.equal(await page.locator('#usage').getAttribute('aria-label'), 'Local usage');
 
     sampleMode = true;
-    await phase([provider('claude', [], {credits: {amount: 25, unit: 'USD'}}),
-      codex({amount: 240, unit: 'credits'})]);
-    await claudeCredits.locator('.usage-value').filter({hasText: '$25'}).waitFor();
-    assert.equal(await claudeNote.textContent(), 'Sample usage and balance.');
-    assert.equal(await codexCredits.locator('.usage-value').textContent(), '240');
+    await phase([provider('codex', [{id: 'weekly', remaining_percent: 74}])]);
+    await page.locator('#usage-codex-weekly .usage-value').filter({hasText: '74% remaining'}).waitFor();
+    assert.equal(await weekly.isVisible(), false);
+    assert.equal(await claudeCredits.isVisible(), false);
+    assert.equal(await codexCredits.isVisible(), false);
+    assert.equal(await codexNote.innerText(), 'This is a sample weekly reading.');
     assert.equal(await page.getByRole('link', {name: /credit balance/}).count(), 0);
     for (const width of [270, 390, 1080]) {
       await page.setViewportSize({width, height: 800});

@@ -120,6 +120,7 @@ class ClaudeChatConversationSource:
         self._partial_status = False
         self.available = False
         self.observed_at = None
+        self._catalog_checked_at = None
         self.cooking = {}
         self.latest_metadata = {}
         self._closed = False
@@ -238,9 +239,12 @@ class ClaudeChatConversationSource:
         try:
             observed = snapshot.get("observed_at")
             scope = snapshot.get("account_scope")
-            rows = snapshot.get("conversations")
-            if (snapshot.get("available") is not True or snapshot.get("fresh") is not True
-                    or _timestamp(observed, now) is None or not 0 <= now - observed <= 15
+            cloud_fresh = (snapshot.get("available") is True and snapshot.get("fresh") is True
+                           and _timestamp(observed, now) is not None and 0 <= now - observed <= 15)
+            catalog_only = (not cloud_fresh and snapshot.get("catalog_verified") is True
+                            and snapshot.get("catalog_verified_at") == now)
+            rows = snapshot.get("catalog" if catalog_only else "conversations")
+            if (not (cloud_fresh or catalog_only) or _timestamp(observed, now) is None
                     or not isinstance(scope, str) or not ACCOUNT_SCOPE.fullmatch(scope)
                     or not isinstance(rows, dict) or len(rows) > MAX_CHATS):
                 return self.health()
@@ -260,18 +264,23 @@ class ClaudeChatConversationSource:
                 self.latest_metadata = {}
             metadata = {item["id"]: item for ident, row in rows.items()
                         if (item := self._metadata(ident, row, now)) is not None}
+            if catalog_only:
+                for item in metadata.values():
+                    item.update(live_status="unavailable", status_omitted=True, needs_input=False,
+                                needs_input_kind=None, live_started_at=None)
+            self._catalog_checked_at = now if catalog_only else observed
             if self._processed_at is not None and observed < self._processed_at:
                 return self.health()
             self.latest_metadata = metadata
             self.observed_at = observed
-            self._partial_status = any(item["status_omitted"] for item in metadata.values())
+            self._partial_status = catalog_only or any(item["status_omitted"] for item in metadata.values())
             desktop_activity = self._desktop_activity(metadata, now)
             desktop_work = {ident: stamp for ident, stamp in desktop_activity.items()
                             if ident not in self._desktop_settled and not metadata[ident]["needs_input"]
                             and metadata[ident]["live_status"] != "running"
                             and not (metadata[ident]["leaf"] and metadata[ident]["settled_at"] is not None
                                      and metadata[ident]["settled_at"] >= stamp)}
-            same_cloud_snapshot = observed == self._processed_at
+            same_cloud_snapshot = catalog_only or observed == self._processed_at
             current_cooking = {}
             for item in metadata.values():
                 if (item["live_status"] == "running" or item["id"] in desktop_work) and not item["needs_input"]:
@@ -413,9 +422,10 @@ class ClaudeChatConversationSource:
             self._transient_error = "reader"
         return self.health()
 
-    def owns_saved_event(self, item):
-        """Preserve saved replies without assigning them to another sign-in."""
-        scope = self._state.get("account_scope") if self._state is not None else None
+    def ownership_scope(self):
+        return self._state.get("account_scope") if self.available and self._state is not None else None
+
+    def owns_saved_event(self, item, scope):
         ident = item.get("id")
         turn = item.get("turn_id")
         if (not isinstance(scope, str) or not ACCOUNT_SCOPE.fullmatch(scope)
@@ -432,7 +442,7 @@ class ClaudeChatConversationSource:
         return self.available and self.latest_metadata.get(ident, {}).get("needs_input") is True
 
     def open_chats(self, now):
-        if (not self.available or self.observed_at is None or not 0 <= now - self.observed_at <= 15):
+        if (not self.available or self._catalog_checked_at is None or not 0 <= now - self._catalog_checked_at <= 15):
             return {}
         return {ident: {**self._fields(item), "open_only": True, "catalog_only": True,
                        "status": "disconnected", "updated_at": item["updated_at"], "notification_eligible": False,

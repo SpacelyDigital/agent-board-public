@@ -17,7 +17,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from usage_source import (UsageSource, UsageUnavailable, parse_codex_usage, parse_claude_usage,
-                          _claude_token, _copy_keychain_item, fetch_codex_usage, fetch_claude_usage, _fetch_claude_in_process)
+                          _claude_usage_grant, _copy_keychain_item, fetch_codex_usage, fetch_claude_usage, _fetch_claude_in_process)
 from privacy_network import ProviderRequestError
 from local_quota import parse_codex_observation
 
@@ -174,9 +174,9 @@ process.stdout.write(JSON.stringify({percentages: values.map(value => percentFor
             nonlocal attempts
             attempts += 1
             if attempts > 1:
-                raise UsageUnavailable("Provider is unavailable.")
-            return [{"id": "weekly", "label": "Weekly", "remaining_percent": 7, "reset_at": self.now + 1000}]
-        source = UsageSource({"claude": fetch, "codex": lambda: []})
+                raise UsageUnavailable("Provider is unavailable.", code="temporarily_unavailable", account_scope="a"*64)
+            return {"_account_scope": "a"*64, "windows": [{"id": "weekly", "label": "Weekly", "remaining_percent": 7, "reset_at": self.now + 1000}]}
+        source = UsageSource({"claude": fetch, "codex": lambda: []}, revision_reader=lambda _: "account-a")
         initial = source.scan(self.now)
         self.assertFalse(initial[0]["stale"])
         self.assertFalse(initial[1]["available"])
@@ -188,6 +188,48 @@ process.stdout.write(JSON.stringify({percentages: values.map(value => percentFor
         self.assertEqual(failed["windows"][0]["remaining_percent"], 7)
         self.assertEqual(failed["error"], "Provider is unavailable.")
 
+    def test_cached_readings_are_hidden_on_account_rotation_revocation_and_unknown_owner(self):
+        for provider in ("codex", "claude"):
+            with self.subTest(provider=provider):
+                owners = {"codex": "one", "claude": "one"}
+                values = iter([{"_account_scope": "a"*64, "windows": [], "credits": {"amount": 940, "unit": "credits"}},
+                               UsageUnavailable("Temporarily limited.", code="rate_limited", retry_after=600, account_scope="a"*64),
+                               {"_account_scope": "a"*64, "windows": [], "credits": {"amount": 4, "unit": "credits"}},
+                               UsageUnavailable("Sign-in failed.", code="authentication")])
+                def fetch():
+                    value = next(values)
+                    if isinstance(value, Exception): raise value
+                    return value
+                second = "claude" if provider == "codex" else "codex"
+                source = UsageSource({provider: fetch, second: lambda: []}, revision_reader=owners.get)
+                read = lambda offset: next(r for r in source.scan(self.now + offset) if r["id"] == provider)
+                self.assertEqual(read(0)["credits"]["amount"], 940)
+                self.assertTrue(read(60)["stale"])
+                owners[provider] = None
+                self.assertNotIn("credits", read(61))
+                owners[provider] = "two"
+                self.assertFalse(read(62)["available"])
+                self.assertEqual(read(660)["credits"]["amount"], 4)
+                revoked = read(1260)
+                self.assertFalse(revoked["available"])
+                self.assertNotIn("credits", revoked)
+                self.assertNotIn("credits", read(10000))
+
+    def test_transient_usage_error_for_other_or_unknown_scope_discards_same_revision_cache(self):
+        reading = {"_account_scope": "a"*64, "windows": [],
+                   "credits": {"amount": 79, "unit": "credits"}}
+        for owner in (None, "b"*64):
+            outcomes = iter((reading, UsageUnavailable("Limited.", code="rate_limited", account_scope=owner)))
+            def fetch():
+                result = next(outcomes)
+                if isinstance(result, Exception): raise result
+                return result
+            source = UsageSource({"claude": fetch, "codex": lambda: []}, revision_reader=lambda _: "unchanged")
+            self.assertNotIn("_account_scope", source.scan(self.now)[0])
+            failed = source.scan(self.now + 60)[0]
+            self.assertFalse(failed["available"])
+            self.assertNotIn("credits", failed)
+
     def test_unexpected_exception_is_sanitized(self):
         def fetch():
             raise RuntimeError("Bearer secret-token-from-provider")
@@ -197,18 +239,18 @@ process.stdout.write(JSON.stringify({percentages: values.map(value => percentFor
         self.assertFalse(rows[0]["available"])
 
     def test_rate_limit_retry_after_survives_helper_and_backoff_recovers(self):
-        with patch('usage_source._claude_token', return_value='fixture'), patch('usage_source.read_provider_json',
+        with patch('usage_source._claude_usage_grant', return_value=('fixture', 'a'*64)), patch('usage_source.read_provider_json',
                 side_effect=ProviderRequestError('http', 429, retry_after=900)):
             with self.assertRaises(UsageUnavailable) as raised:
                 _fetch_claude_in_process(self.now)
         error = raised.exception
-        helper_error = {'error': str(error), 'error_code': error.code, 'retry_after': error.retry_after}
+        helper_error = {'error': str(error), 'error_code': error.code, 'retry_after': error.retry_after, '_account_scope': error.account_scope}
         with patch('usage_source.read_process', return_value=SimpleNamespace(stdout=json.dumps(helper_error))):
             with self.assertRaises(UsageUnavailable) as raised:
                 fetch_claude_usage()
         self.assertEqual(raised.exception.code, 'rate_limited')
         self.assertEqual(raised.exception.retry_after, 900)
-        reading = {'windows': [{'id': 'weekly', 'remaining_percent': 30, 'reset_at': self.now + 86400}],
+        reading = {'_account_scope': 'a'*64, 'windows': [{'id': 'weekly', 'remaining_percent': 30, 'reset_at': self.now + 86400}],
                    'credits': {'status': 'disabled', 'unit': 'USD'}}
         outcomes = iter([reading, raised.exception, UsageUnavailable('Limited.', code='rate_limited'), reading, reading])
         calls = []
@@ -217,7 +259,7 @@ process.stdout.write(JSON.stringify({percentages: values.map(value => percentFor
             result = next(outcomes)
             if isinstance(result, Exception): raise result
             return result
-        source = UsageSource({'claude': fetch, 'codex': lambda: []})
+        source = UsageSource({'claude': fetch, 'codex': lambda: []}, revision_reader=lambda _: "account-a")
         source.scan(self.now)
         limited = source.scan(self.now + 60)[0]
         self.assertEqual(limited['retry_at'], self.now + 960)
@@ -294,17 +336,17 @@ process.stdout.write(JSON.stringify({percentages: values.map(value => percentFor
         self.assertEqual(restarted._next_attempts["claude"], self.now + 60)
 
     def test_healthy_learned_schedule_preserves_age_without_premature_staleness(self):
-        reading = {"windows": [{"id": "weekly", "remaining_percent": 30, "reset_at": self.now + 86400}],
+        reading = {"_account_scope": "a"*64, "windows": [{"id": "weekly", "remaining_percent": 30, "reset_at": self.now + 86400}],
                    "credits": {"status": "disabled", "unit": "USD"}}
         outcomes = iter([UsageUnavailable("Limited.", code="rate_limited", retry_after=900), reading,
-                         UsageUnavailable("Unavailable.")])
+                         UsageUnavailable("Unavailable.", code="temporarily_unavailable", account_scope="a"*64)])
         attempts = []
         def fetch():
             attempts.append(True)
             value = next(outcomes)
             if isinstance(value, Exception): raise value
             return value
-        source = UsageSource({"claude": fetch, "codex": lambda: reading})
+        source = UsageSource({"claude": fetch, "codex": lambda: reading}, revision_reader=lambda _: "account-a")
         source.scan(self.now)
         recovered, codex = source.scan(self.now + 900)
         self.assertEqual(recovered["next_refresh_at"], self.now + 1800)
@@ -409,7 +451,8 @@ assert.equal(node('claude-weekly').classes.has('stale'),true);
 context.connected=false; render(); assert.equal(node('claude-weekly').classes.has('stale'),true);
 context.connected=true; clock=2500; render(healthy,true);
 assert.equal(node('claude-weekly').classes.has('stale'),false);
-assert.equal(node('usage-claude-note').textContent,'Sample usage and balance.');
+assert.equal(node('usage-claude-note').textContent,'');
+assert.equal(node('usage-codex-note').textContent,'This is a sample weekly reading.');
 process.stdout.write('PASS');
 """
         result = subprocess.run([shutil.which("node"), "-e", program,
@@ -471,18 +514,18 @@ process.stdout.write('PASS');
         self.assertEqual(row["windows"][0]["remaining_percent"], 0)
 
     def test_credit_only_observation_remains_separate_from_weekly_usage(self):
-        first_reading = iter([{"windows": [], "credits": {"amount": 0, "unit": "credits"}}])
+        first_reading = iter([{"_account_scope": "a"*64, "windows": [], "credits": {"amount": 0, "unit": "credits"}}])
 
         def codex():
             reading = next(first_reading, None)
             if reading is None:
-                raise UsageUnavailable("Provider is unavailable.")
+                raise UsageUnavailable("Provider is unavailable.", code="temporarily_unavailable", account_scope="a"*64)
             return reading
 
         source = UsageSource({"codex": codex, "claude": lambda: [
             {"id": "five_hour", "remaining_percent": 0, "reset_at": self.now - 1},
             {"id": "weekly", "remaining_percent": 7, "reset_at": self.now + 1000},
-        ]})
+        ]}, revision_reader=lambda _: "account-a")
         claude, codex_first = source.scan(self.now)
         self.assertEqual([window["id"] for window in claude["windows"]], ["weekly"])
         self.assertFalse(claude["stale"])
@@ -492,7 +535,7 @@ process.stdout.write('PASS');
         self.assertEqual(failed["credits"], {**codex_first["credits"], "stale": True})
 
     def test_redirects_are_rejected_before_forwarding_bearer(self):
-        with patch("usage_source._claude_token", return_value="fixture"), \
+        with patch("usage_source._claude_usage_grant", return_value=("fixture", "a"*64)), \
                 patch("usage_source.read_provider_json", side_effect=ProviderRequestError("redirect")):
             with self.assertRaisesRegex(UsageUnavailable, "redirected"):
                 _fetch_claude_in_process(self.now)
@@ -559,9 +602,9 @@ process.stdout.write('PASS');
             }
             (folder / "config.json").write_text(json.dumps({"lastKnownAccountUuid": "active-account", "oauth:tokenCacheV2": base64.b64encode(b"encrypted-fixture").decode()}))
             with patch("usage_source._keychain_password", return_value=b"fixture"), patch("usage_source._decrypt_chromium", side_effect=lambda raw, password: json.dumps(cache).encode()), patch("usage_source._active_claude_org", return_value="active-org"):
-                self.assertEqual(_claude_token(folder, self.now), "right-token")
+                self.assertEqual(_claude_usage_grant(folder, self.now)[0], "right-token")
                 with self.assertRaises(UsageUnavailable):
-                    _claude_token(folder, self.now + 4000)
+                    _claude_usage_grant(folder, self.now + 4000)
 
     def test_codex_cold_start_budget_is_independent_of_claude_http_timeout(self):
         with tempfile.TemporaryDirectory() as directory:

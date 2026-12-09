@@ -40,6 +40,7 @@ final class Model: NSObject {
     var seen: Set<String> = []
     var seenOrder: [String] = []
     var handledAt: [String: Double] = [:]
+    var attentionBaseline: Double?
     var receivedInitialSnapshot = false
     let defaults = Defaults()
     let runtime = Runtime()
@@ -74,6 +75,34 @@ func row(_ event: String, silent: Bool = false, status: String = "ready", snooze
      "event_id":event,"can_open":true,"notification_eligible":true,
      "reconfirmation_silent":silent,"snoozed_until":snooze]
 }
+let partial = Model()
+partial.applySnapshot(snapshot([], now:50))
+var delayed = row("sibling-ready")
+delayed["source_unavailable"] = true
+delayed["refresh_pending"] = true
+delayed["attention_since"] = 52
+partial.applySnapshot(snapshot([delayed], now:53))
+delayed["source_unavailable"] = false
+partial.applySnapshot(snapshot([delayed], now:54))
+var coldRow = row("quiet-old-source")
+coldRow["attention_since"] = 40
+partial.applySnapshot(snapshot([delayed, coldRow], now:55))
+var stopped = snapshot([], now:60)
+stopped["monitor_ready"] = false
+partial.applySnapshot(stopped)
+check(partial.alerts == ["sibling-ready"] && partial.chats.filter { $0.eligible }.count == 2,
+      "delayed healthy source alerts once, older replies stay quiet and stalled collector retains the last count")
+let crowded = Model()
+let backlog = (0..<3100).map { row("old-\($0)") }
+for _ in 0..<3 { crowded.applySnapshot(snapshot(backlog)) }
+check(crowded.alerts.isEmpty && crowded.seen.count == 3100, "current backlog never replays after pruning")
+var healthy = snapshot(backlog + [row("healthy-sibling")], now:100)
+healthy["last_scan"] = 1
+healthy["monitor_ready"] = true
+crowded.applySnapshot(healthy)
+check(crowded.alerts == ["healthy-sibling"], "fresh verified sibling alerts exactly once")
+crowded.applySnapshot(healthy)
+check(crowded.alerts.count == 1, "unchanged healthy backlog stays quiet")
 let model = Model()
 model.applySnapshot(snapshot([]))
 model.applySnapshot(snapshot([row("new-1")]))

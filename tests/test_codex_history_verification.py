@@ -218,6 +218,101 @@ class CodexHistoryVerificationTests(unittest.TestCase):
         self.assertEqual(finished["status"], "ready")
         self.assertTrue(finished["history_verified"])
 
+    def test_five_growing_histories_keep_independent_turns_until_their_own_transition(self):
+        padding = {"type": "turn_context", "payload": {"padding": "x" * 32000}}
+        step = {"type": "response_item", "timestamp": self.now,
+                "payload": {"type": "function_call_output", "call_id": "step", "output": "ok"}}
+        def append(path, *records):
+            with path.open("ab") as stream:
+                for record in records:
+                    stream.write(json.dumps(record).encode() + b"\n")
+
+        chats = {self.identifier: self.path}
+        for i in range(4):
+            ident = "concurrent-" + str(i)
+            path = self.path.with_name("rollout-" + ident + ".jsonl")
+            chats[ident] = path
+            with sqlite3.connect(self.database) as database:
+                database.execute("INSERT INTO threads VALUES (?,?,?,?)", (ident, str(path), int(self.now), ident))
+            append(path, {"type": "session_meta", "payload": {"id": ident, "thread_source": "user"}})
+        for ident, path in chats.items():
+            append(path, padding, self.event("task_started", ident), padding)
+
+        def statuses():
+            observations, _ = self.source.scan(self.now + 2, self.now - 3600)
+            self.assertEqual(len(observations), len(chats))
+            return {item["id"]: item["status"] for item in observations}
+
+        done, stopped, replaced, *active = chats
+        with patch("claude_source.TRANSCRIPT_POLL_BYTES", 128):
+            for _ in range(6):
+                for path in chats.values():
+                    append(path, step)
+                self.assertEqual(statuses(), dict.fromkeys(chats, "cooking"))
+            append(chats[done], self.event("task_complete", done, timestamp=self.now + 1))
+            append(chats[stopped], self.event("turn_aborted", stopped, timestamp=self.now + 1))
+            chats[replaced].write_text(json.dumps({"type": "session_meta", "payload": {
+                "id": "other-thread", "thread_source": "user"}}) + "\n")
+            for _ in range(4):
+                for ident in active:
+                    append(chats[ident], step)
+                state = statuses()
+                self.assertEqual([state[ident] for ident in active], ["cooking", "cooking"])
+                self.assertNotEqual(state[done], "cooking")
+                self.assertEqual([state[stopped], state[replaced]], ["disconnected", "disconnected"])
+        for _ in range(20):
+            state = statuses()
+            if state[done] == "ready":
+                break
+        self.assertEqual(state[done], "ready")
+        self.assertEqual([state[ident] for ident in active], ["cooking", "cooking"])
+        self.assertEqual([state[stopped], state[replaced]], ["disconnected", "disconnected"])
+
+    def test_append_racing_history_and_suffix_checks_preserves_the_actual_turn(self):
+        from claude_source import _TranscriptCursor
+        from codex_source import _live_suffix
+
+        self.append(self.event("task_started"))
+        original_advance = _TranscriptCursor.advance
+        step = {"type": "turn_context", "payload": {"step": "progress"}}
+        def append_during_history(cursor, *args):
+            self.append(step)
+            return original_advance(cursor, *args)
+
+        with patch("claude_source.TRANSCRIPT_POLL_BYTES", 16):
+            with patch.object(_TranscriptCursor, "advance", append_during_history):
+                self.assertTrue(self.scan()["codex_live_turn"])
+
+            def racing_suffix(event):
+                def verify(*args):
+                    if verifier.call_count == 1:
+                        self.append(event)
+                    return _live_suffix(*args)
+                return verify
+            for event, working in [(step, True), (self.event("task_complete"), False)]:
+                with patch("codex_source._live_suffix", side_effect=racing_suffix(event)) as verifier:
+                    self.assertEqual(bool(self.scan().get("codex_live_turn")), working)
+                    self.assertEqual(verifier.call_count, 2)
+
+    def test_deferred_live_check_expires_and_never_confirms_replaced_or_terminal_work(self):
+        from codex_source import _LiveBudget
+        self.append(self.event("task_started"))
+        ident, source = self.identifier, self.source
+        with patch("claude_source.TRANSCRIPT_POLL_BYTES", 16):
+            self.assertTrue(self.scan()["codex_live_turn"])
+            anchor = source._live_receipts[self.path]
+            self.append({"type": "turn_context", "payload": {"step": 2}})
+            def read(budget):
+                state, _, _ = source._read(self.path, identifier=ident, live_budget=budget)
+                return state
+            self.assertTrue(read(_LiveBudget(0)).live_check_deferred)
+            anchor.checked_at -= 30
+            self.assertFalse(read(_LiveBudget(0)).live_suffix)
+            self.assertTrue(self.scan()["codex_live_turn"])
+            self.append(self.event("task_complete"))
+            self.assertFalse(self.scan().get("codex_live_turn"))
+            self.assertFalse(read(_LiveBudget(0)).live_suffix)
+
     def test_live_suffix_rejects_partial_wrong_identity_or_rewritten_current_turn(self):
         self.ready()
         self.append(self.event("task_started", "live"))
@@ -277,9 +372,12 @@ class CodexHistoryVerificationTests(unittest.TestCase):
         copy = self.path.with_name("rollout-old-copy.jsonl")
         copy.write_bytes(self.path.read_bytes())
         self.path.unlink()
-        observation = self.scan()
-        self.assertEqual(observation["status"], "disconnected")
-        self.assertIn("could not be read", observation["detail"])
+        observations, health = self.source.scan(self.now, self.now - 3600)
+        self.assertTrue(health["available"])
+        self.assertTrue(health["coverage_limited"])
+        self.assertEqual(len(observations), 1)
+        self.assertEqual(observations[0]["status"], "disconnected")
+        self.assertIn("could not be read", observations[0]["detail"])
 
     def test_missing_canonical_metadata_cannot_certify_an_indexed_chat(self):
         self.path.write_text(json.dumps(self.event("task_complete")) + "\n")

@@ -19,7 +19,7 @@ const fs = require('fs');
 const vm = require('vm');
 const source = fs.readFileSync(process.argv[1], 'utf8');
 const begin = source.indexOf('  function captureConversationFocus() {');
-const end = source.indexOf('  async function refresh(force', begin);
+const end = source.indexOf('  async function changeHistoryPage(', begin);
 if (begin < 0 || end < 0) throw Error('Refresh function not found');
 function block(from, until) {
   const start = source.indexOf(from), stop = source.indexOf(until, start);
@@ -36,7 +36,7 @@ const updates = {_text:''};
 Object.defineProperty(updates, 'textContent', {
   get(){return this._text;}, set(value){this._text=value;announcements.push(value);}
 });
-const context = {state:null, previousStatuses:new Map(), previousAnnouncedCounts:null,
+const context = {state:null, historyCursors:[null], connected:true, previousStatuses:new Map(), previousAnnouncedCounts:null,
   pending:new Map(), activeTab:'board', elements:{'rename-dialog':{open:false},'conversation-updates':updates},
   request:async()=>response, isSnoozed:session=>Boolean(session.snoozed),
   playAttentionSound:()=>sounds++, render:()=>{},
@@ -44,7 +44,7 @@ const context = {state:null, previousStatuses:new Map(), previousAnnouncedCounts
 vm.createContext(context);
 vm.runInContext(labels + '\n' + priority + '\n'
   + block('  function setText(', '  function make(')
-  + block('  function visibleStatus(', '  function makeCard(')
+  + block('  function needsAttention(', '  function makeCard(')
   + source.slice(begin,end),context);
 const base = {key:'claude:fixture',status:'ready',event_id:'complete-1',notification_eligible:true};
 async function step(session) {
@@ -68,7 +68,7 @@ async function step(session) {
  await step({...base,event_id:'complete-2',snoozed:true});
  await step({...base,event_id:'complete-2'});
  if(sounds!==2) throw Error('Snooze reminder did not sound');
- if(announcements.length!==3) throw Error('Metadata/snooze changes replayed aggregate counts');
+ if(announcements.length!==5) throw Error('Snooze or expiry failed to update actionable counts');
  process.stdout.write(JSON.stringify({sounds,announcements:announcements.length,passed:true}));
 })().catch(error=>{process.stderr.write(error.stack);process.exitCode=1;});
 """
@@ -77,4 +77,4 @@ async function step(session) {
                 text=True, capture_output=True, timeout=10,
                 env={"HOME": home, "PATH": os.defpath, "LANG": "en_US.UTF-8"})
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), {"sounds": 2, "announcements": 3, "passed": True})
+        self.assertEqual(json.loads(result.stdout), {"sounds": 2, "announcements": 5, "passed": True})

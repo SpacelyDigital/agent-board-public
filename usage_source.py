@@ -16,6 +16,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 import selectors
 import shutil
@@ -42,9 +43,12 @@ _KEYCHAIN_INTERACTION_LOCK = threading.Lock()
 class UsageUnavailable(Exception):
     """A safe, actionable error string that contains no credentials or responses."""
 
-    def __init__(self, message: str, *, code: str | None = None, retry_after: float | None = None):
+    def __init__(self, message: str, *, code: str | None = None, retry_after: float | None = None,
+                 account_scope: str | None = None):
         super().__init__(message)
-        self.code = code if isinstance(code, str) and code in {"claude_account_access_required", "rate_limited"} else None
+        self.code = code if isinstance(code, str) and code in {"claude_account_access_required", "rate_limited", "authentication", "temporarily_unavailable"} else None
+        self.account_scope = (account_scope if isinstance(account_scope, str)
+                              and re.fullmatch(r"[0-9a-f]{64}", account_scope) else None)
         self.retry_after = (float(retry_after) if type(retry_after) in (int, float)
                             and 0 <= retry_after <= 86400 and math.isfinite(retry_after) else None)
 
@@ -345,7 +349,7 @@ def _active_claude_org(folder: Path, password: bytes) -> str:
     return values.pop()
 
 
-def _claude_token(folder: Path, now: float) -> str:
+def _claude_usage_grant(folder: Path, now: float) -> tuple[str, str]:
     try:
         config_path = folder / "config.json"
         if config_path.stat().st_size > 4 * 1024 * 1024:
@@ -375,7 +379,8 @@ def _claude_token(folder: Path, now: float) -> str:
                 candidates.append(("user:profile" in scope.split(), expires, entry["token"]))
         if not candidates:
             raise UsageUnavailable("Claude's active desktop credential has expired or is unavailable. Open Claude to refresh its own sign-in.")
-        return max(candidates, key=lambda entry: entry[:2])[2]
+        account_scope = hashlib.sha256((active + "\0" + org).encode()).hexdigest()
+        return max(candidates, key=lambda entry: entry[:2])[2], account_scope
     except UsageUnavailable:
         raise
     except (OSError, ValueError, TypeError, AttributeError, UnicodeError, RecursionError):
@@ -383,25 +388,29 @@ def _claude_token(folder: Path, now: float) -> str:
 
 
 def _fetch_claude_in_process(now: float, folder: Path = CLAUDE_DESKTOP, *, include_credits: bool = False) -> list[dict[str, Any]] | dict[str, Any]:
-    token = _claude_token(folder, now)
+    token, scope = _claude_usage_grant(folder, now)
     try:
         value = read_provider_json(CLAUDE_ENDPOINT, token, purpose="usage",
                                    timeout=REQUEST_TIMEOUT, max_bytes=1024 * 1024)
-        return parse_claude_usage(value, include_credits=include_credits)
+        reading = parse_claude_usage(value, include_credits=include_credits)
+        if include_credits:
+            return {**(reading if isinstance(reading, dict) else {"windows": reading}), "_account_scope": scope}
+        return reading
     except UsageUnavailable:
         raise
     except ProviderRequestError as error:
         if error.reason == "redirect":
             raise UsageUnavailable("The Claude usage endpoint unexpectedly redirected the request.") from None
         if error.status in (401, 403):
-            raise UsageUnavailable("Claude did not accept its existing desktop sign-in for account usage. Open Claude to check its sign-in.") from None
+            raise UsageUnavailable("Claude did not accept its existing desktop sign-in for account usage. Open Claude to check its sign-in.", code="authentication") from None
         if error.status == 429:
-            raise UsageUnavailable("Usage checks are temporarily rate limited.", code="rate_limited",
+            raise UsageUnavailable("Usage checks are temporarily rate limited.", code="rate_limited", account_scope=scope,
                                    retry_after=error.retry_after) from None
         if error.status is not None:
             raise UsageUnavailable(f"Claude account usage is unavailable (HTTP {error.status}).",
-                                   retry_after=error.retry_after) from None
-        raise UsageUnavailable("The Claude account usage read failed or timed out.") from None
+                                   code="temporarily_unavailable" if error.status >= 500 else None,
+                                   account_scope=scope, retry_after=error.retry_after) from None
+        raise UsageUnavailable("The Claude account usage read failed or timed out.", code="temporarily_unavailable", account_scope=scope) from None
 
 
 def fetch_claude_usage() -> list[dict[str, Any]] | dict[str, Any]:
@@ -424,7 +433,8 @@ def fetch_claude_usage() -> list[dict[str, Any]] | dict[str, Any]:
         if not isinstance(value, dict):
             raise ValueError
         if value.get("error"):
-            raise UsageUnavailable(str(value["error"]), code=value.get("error_code"), retry_after=value.get("retry_after"))
+            raise UsageUnavailable(str(value["error"]), code=value.get("error_code"), retry_after=value.get("retry_after"),
+                                   account_scope=value.get("_account_scope"))
         windows = value.get("windows")
         credits = value.get("credits")
         credits_disabled = credits == {"status": "disabled", "unit": "USD"}
@@ -440,18 +450,50 @@ def fetch_claude_usage() -> list[dict[str, Any]] | dict[str, Any]:
                 raise ValueError
             normalized.append({"id": row["id"], "label": "5-hour" if row["id"] == "five_hour" else "Weekly",
                                "remaining_percent": remaining, "reset_at": reset})
-        return {"windows": normalized, "credits": {"status": "disabled", "unit": "USD"}} if credits_disabled else normalized
+        reading = {"windows": normalized}
+        if credits_disabled:
+            reading["credits"] = {"status": "disabled", "unit": "USD"}
+        scope = value.get("_account_scope")
+        if isinstance(scope, str) and re.fullmatch(r"[0-9a-f]{64}", scope):
+            reading["_account_scope"] = scope
+        return normalized if len(reading) == 1 else reading
     except UsageUnavailable:
         raise
     except (ValueError, UnicodeError, RecursionError):
         raise UsageUnavailable("The Claude account usage reader did not return a usable result.") from None
 
 
+def account_file_revision(provider: str):
+    """Invalidate cached usage when local account files change. Read metadata only."""
+    if provider == "codex":
+        paths = (Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "auth.json",)
+    else:
+        paths = (CLAUDE_DESKTOP / "config.json", CLAUDE_DESKTOP / "Cookies", CLAUDE_DESKTOP / "Cookies-wal")
+    revision = []
+    for path in paths:
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            if path.name == "Cookies-wal":
+                revision.append(None)
+                continue
+            return None
+        except OSError:
+            return None
+        revision.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    return tuple(revision)
+
+
 class UsageSource:
     """Retain each provider's learned polling pace without losing usage history."""
 
-    def __init__(self, fetchers: dict[str, Callable[[], list[dict[str, Any]] | dict[str, Any]]] | None = None):
+    def __init__(self, fetchers: dict[str, Callable[[], list[dict[str, Any]] | dict[str, Any]]] | None = None,
+                 *, revision_reader=None):
         self._fetchers = fetchers or {"codex": lambda: fetch_codex_usage(include_credits=True), "claude": fetch_claude_usage}
+        self._revision_reader = revision_reader or (account_file_revision if fetchers is None else lambda provider: None)
+        self._require_revision = fetchers is None or revision_reader is not None
+        self._revisions = {}
+        self._owners = {}
         self._cache: dict[str, dict[str, Any]] = {}
         self._attempts: dict[str, float] = {}
         self._next_attempts: dict[str, float] = {}
@@ -462,17 +504,33 @@ class UsageSource:
         entries = []
         for ident, name in (("claude", "Claude"), ("codex", "Codex")):
             cached = self._cache.get(ident)
+            revision = self._revision_reader(ident)
+            if cached and self._revisions.get(ident) != revision:
+                # Drop the old account's numbers immediately, including while
+                # waiting out a provider Retry-After.
+                cached = {"id": ident, "name": name, "available": False, "updated_at": None, "stale": False,
+                          "error": "Waiting for usage from the current sign-in.", "error_code": None,
+                          "windows": [], "loading": False, "retry_at": self._next_attempts.get(ident)}
+                self._cache[ident] = cached
+                self._owners.pop(ident, None)
+            self._revisions[ident] = revision
             last_attempt = self._attempts.get(ident)
             if last_attempt is None or now >= self._next_attempts.get(ident, 0) or now < last_attempt:
                 self._attempts[ident] = now
                 try:
                     result = self._fetchers[ident]()
+                    if revision is None and self._require_revision:
+                        raise UsageUnavailable("The current account could not be confirmed.", code="authentication")
+                    if self._revision_reader(ident) != revision:
+                        raise UsageUnavailable("The sign-in changed during the usage check.", code="authentication")
                     windows = result["windows"] if isinstance(result, dict) else result
                     credits = result.get("credits") if isinstance(result, dict) else None
                     windows = [window for window in windows if window.get("id") == "weekly"]
                     if not windows and credits is None:
                         raise UsageUnavailable("Weekly account usage is currently unavailable.")
                     cached = {"id": ident, "name": name, "available": True, "updated_at": now, "stale": False, "error": None, "error_code": None, "retry_at": None, "windows": windows, "loading": False}
+                    scope = result.get("_account_scope") if isinstance(result, dict) else None
+                    self._owners[ident] = scope if isinstance(scope, str) and re.fullmatch(r"[0-9a-f]{64}", scope) else None
                     self._failures[ident] = 0
                     self._next_attempts[ident] = now + self._refresh_floors.get(ident, REFRESH_SECONDS)
                     # A successful reader following a learned slower schedule
@@ -503,7 +561,11 @@ class UsageSource:
                     if code == "rate_limited":
                         self._refresh_floors[ident] = delay
                     self._next_attempts[ident] = now + delay
-                    if cached and cached.get("available"):
+                    if (cached and cached.get("available") and revision is not None
+                            and isinstance(error, UsageUnavailable) and error.account_scope is not None
+                            and error.account_scope == self._owners.get(ident)
+                            and code in {"rate_limited", "temporarily_unavailable"}
+                            and self._revision_reader(ident) == revision):
                         cached = {**cached, "stale": True, "error": message, "error_code": code}
                     else:
                         cached = {"id": ident, "name": name, "available": False, "updated_at": None, "stale": False, "error": message, "error_code": code, "windows": [], "loading": False}
@@ -530,6 +592,7 @@ if __name__ == "__main__" and sys.argv[1:] == ["--read-claude-usage"]:
     try:
         print(json.dumps(_fetch_claude_in_process(time.time(), include_credits=True)))
     except UsageUnavailable as error:
-        print(json.dumps({"error": str(error), "error_code": error.code, "retry_after": error.retry_after}))
+        print(json.dumps({"error": str(error), "error_code": error.code, "retry_after": error.retry_after,
+                          "_account_scope": error.account_scope}))
     except Exception:
         print(json.dumps({"error": "Claude account usage could not be read."}))

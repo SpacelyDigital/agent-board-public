@@ -63,7 +63,7 @@ class DesktopIdentityMigrationTests(unittest.TestCase):
             # back into duplicate cards. Their raw rows remain recoverable.
             for ident in windows:
                 repaired.move("chatgpt:" + ident, "board")
-                repaired.restore("chatgpt:" + ident)
+                repaired.restore("chatgpt:" + ident, repaired.get("chatgpt:" + ident)["event_id"])
             for group in ("sessions", "history", "background"):
                 self.assertTrue(all(not item.get("legacy_identity_unverified")
                                     for item in repaired.snapshot()[group]))

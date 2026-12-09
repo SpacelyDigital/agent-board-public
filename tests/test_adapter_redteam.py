@@ -18,7 +18,7 @@ from claude_source import ClaudeSource, _prompt_caption, _task_caption, _timesta
 from codex_source import CodexSource, _FileState, _timestamp as codex_timestamp
 from claude_project_source import _collect, _session_token, ProjectUnavailable
 from process_reader import OutputLimitExceeded, read_process
-from usage_source import _claude_token, parse_claude_usage, parse_codex_usage, UsageUnavailable
+from usage_source import _claude_usage_grant, parse_claude_usage, parse_codex_usage, UsageUnavailable
 
 NOW = 1_800_000_000.0
 
@@ -185,7 +185,7 @@ class AdapterRedteamTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "config.json").write_text(json.dumps({"lastKnownAccountUuid": "active", "oauth:tokenCacheV2": base64.b64encode(b"fixture").decode()}))
-            for module, function, scope, exception in (("usage_source", _claude_token, "user:profile", UsageUnavailable),
+            for module, function, scope, exception in (("usage_source", _claude_usage_grant, "user:profile", UsageUnavailable),
                                                        ("claude_project_source", _session_token, "user:sessions:claude_code", ProjectUnavailable)):
                 for token, expiry in (("fixture\r\nX-Secret: escaped", NOW * 1000 + 10000), ("fixture", math.inf), ("", NOW * 1000 + 10000)):
                     cache = {"acct:active|client:organization:https://api.anthropic.com:" + scope: {"token": token, "expiresAt": expiry}}

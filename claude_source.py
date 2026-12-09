@@ -31,8 +31,11 @@ TAIL_BYTES = 4 * 1024 * 1024
 INFERRED_ACTIVE_SECONDS = 180
 REGISTRY_FRESH_SECONDS = 300
 CLI_POLL_SECONDS = 5
-DESKTOP_HEADER_BYTES = 16 * 1024
-DESKTOP_METADATA_BYTES = 4 * 1024 * 1024
+DESKTOP_METADATA_POLL_BYTES = 4 * 1024 * 1024
+DESKTOP_METADATA_SECONDS = .055
+_DESKTOP_FIELDS = {"sessionId": True, "cliSessionId": True, "title": "text", "cwd": True,
+                   "createdAt": True, "isArchived": True,
+                   "remoteControlSpawn": {"projectThreadChild": True, "rcChild": True}}
 PROMPT_HEADER_BYTES = 512 * 1024
 TRANSCRIPT_READ_CHUNK = 256 * 1024
 TRANSCRIPT_POLL_BYTES = 128 * 1024 * 1024
@@ -1157,6 +1160,59 @@ class _TranscriptCursor:
             return self.snapshot(True, "Local chat history could not be read. Retrying before confirming its status.")
 
 
+class _DesktopMetadataRead:
+    """Read one file revision across polls, retaining only the local mapping."""
+
+    def __init__(self, path, signature):
+        self.path = path
+        self.signature = signature
+        self.offset = 0
+        self.record = _ProjectedJSONRecord(_DESKTOP_FIELDS)
+
+    def advance(self, budget):
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(self.path, flags), "rb", buffering=0) as stream:
+            if _TranscriptCursor.signature(os.fstat(stream.fileno())) != self.signature:
+                raise OSError("Desktop metadata changed before the read")
+            stream.seek(self.offset)
+            while self.offset < self.signature[2] and budget.available:
+                chunk = stream.read(min(TRANSCRIPT_READ_CHUNK, budget.remaining,
+                                        self.signature[2] - self.offset))
+                if not chunk:
+                    raise OSError("Desktop metadata was truncated")
+                budget.remaining -= len(chunk)
+                consumed = self.record.feed(chunk, budget.deadline)
+                self.offset += consumed
+                if consumed < len(chunk):
+                    break
+            if (_TranscriptCursor.signature(os.fstat(stream.fileno())) != self.signature
+                    or _TranscriptCursor.signature(self.path.lstat()) != self.signature):
+                raise OSError("Desktop metadata changed during the read")
+        if self.offset < self.signature[2]:
+            return None
+        data = self.record.finish()
+        if not isinstance(data, dict):
+            raise ValueError("Invalid Desktop metadata")
+        fields = {}
+        for key, limit in (("sessionId", 160), ("cliSessionId", 200), ("title", 160), ("cwd", 2048)):
+            value = data.get(key)
+            if not isinstance(value, str):
+                continue
+            if key in ("sessionId", "cliSessionId"):
+                if value and len(value) <= limit and not any(ord(c) < 32 or 0xd800 <= ord(c) <= 0xdfff for c in value):
+                    fields[key] = value
+            else:
+                fields[key] = _short(value, limit)
+        if type(data.get("createdAt")) in (int, float):
+            fields["createdAt"] = data["createdAt"]
+        spawn = data.get("remoteControlSpawn")
+        spawn = spawn if isinstance(spawn, dict) else {}
+        fields.update(isArchived=data.get("isArchived") is True,
+                      projectThreadChild=spawn.get("projectThreadChild") is True,
+                      rcChild=spawn.get("rcChild") is True, _classification_checked=True)
+        return fields
+
+
 class ClaudeSource:
     def __init__(self, root: Path | None = None, desktop_root: Path | None = None,
                  allow_commands: bool = True, confine_paths: bool = False,
@@ -1183,7 +1239,8 @@ class ClaudeSource:
         self._tails: dict[Path, _TranscriptCursor] = {}
         self._scan_rotation = 0
         self._cursor_tick = 0
-        self._desktop_headers: dict[Path, tuple[tuple[int, int], dict]] = {}
+        self._desktop_headers: dict[Path, tuple[tuple[int, ...], dict]] = {}
+        self._desktop_read: _DesktopMetadataRead | None = None
         # The board supplies its own already tracked IDs. This is a metadata
         # refresh allowlist, not permission to import every saved conversation.
         self.tracked_ids: set[str] = set()
@@ -1192,13 +1249,7 @@ class ClaudeSource:
         self.revision_lookup = None
 
     def _desktop_sessions(self, wanted_ids: set[str] | None = None) -> dict[str, dict]:
-        """Index bounded Desktop headers, then verify flags for relevant sessions.
-
-        Every header is indexed so an older tracked mapping cannot disappear
-        behind a recent-files cap. Only relevant metadata objects are decoded in
-        full, with a separate size bound, to read top-level project-child flags.
-        No conversation transcript is read by this method.
-        """
+        """Index exact Desktop mapping fields with bounded work across polls."""
         self._desktop_index_complete = False
         if not self.desktop_root:
             return {}
@@ -1210,7 +1261,7 @@ class ClaudeSource:
                 return {}
         elif not self.desktop_root.is_dir():
             return {}
-        sessions: dict[str, dict] = {}
+        sessions = {}
         complete = True
         try:
             candidates = []
@@ -1240,83 +1291,59 @@ class ClaudeSource:
             paths = [path for _, path in sorted(candidates, key=lambda item: item[0], reverse=True)]
         except OSError:
             return sessions
-        decoder = json.JSONDecoder()
+        budget = _TranscriptBudget()
+        budget.remaining = DESKTOP_METADATA_POLL_BYTES
+        budget.deadline = time.monotonic() + DESKTOP_METADATA_SECONDS
+        present = set(paths)
+        self._desktop_headers = {path: value for path, value in self._desktop_headers.items() if path in present}
+        if self._desktop_read and self._desktop_read.path not in present:
+            self._desktop_read = None
+        if self._desktop_read:
+            paths.remove(self._desktop_read.path)
+            paths.insert(0, self._desktop_read.path)
         for path in paths:
             try:
                 if self.confine_paths:
                     from source_access import require_source_path
                     require_source_path(path, self.desktop_scope_root)
-                info = path.stat()
+                info = path.lstat()
                 if not stat.S_ISREG(info.st_mode):
                     complete = False
                     continue
-                signature = (info.st_mtime_ns, info.st_size)
+                signature = _TranscriptCursor.signature(info)
                 cached = self._desktop_headers.get(path)
                 if cached and cached[0] == signature:
                     fields = cached[1]
                 else:
-                    with path.open("rb") as stream:
-                        header = stream.read(DESKTOP_HEADER_BYTES).decode("utf-8", errors="replace")
-                    fields = {}
-                    seen = set()
-                    index = len(header) - len(header.lstrip())
-                    if header[index:index + 1] == "{":
-                        index += 1
-                        while index < len(header):
-                            index += len(header[index:]) - len(header[index:].lstrip())
-                            key, index = decoder.raw_decode(header, index)
-                            index += len(header[index:]) - len(header[index:].lstrip())
-                            if header[index:index + 1] != ":":
-                                break
-                            index += 1
-                            index += len(header[index:]) - len(header[index:].lstrip())
-                            value, index = decoder.raw_decode(header, index)
-                            seen.add(key)
-                            if key in ("sessionId", "cliSessionId", "title") and isinstance(value, str):
-                                fields[key] = _short(value, 160)
-                            elif key == "cwd" and isinstance(value, str):
-                                fields[key] = _short(value, 2048)
-                            elif key == "isArchived" and isinstance(value, bool):
-                                fields[key] = value
-                            elif key == "createdAt" and isinstance(value, (int, float)) and not isinstance(value, bool):
-                                fields[key] = value
-                            if {"sessionId", "cliSessionId", "title"} <= seen:
-                                fields["_header_complete"] = True
-                                break
-                            index += len(header[index:]) - len(header[index:].lstrip())
-                            if header[index:index + 1] != ",":
-                                break
-                            index += 1
+                    if not budget.available or (self._desktop_read and self._desktop_read.path != path):
+                        complete = False
+                        continue
+                    if self._desktop_read is None or self._desktop_read.signature != signature:
+                        self._desktop_read = _DesktopMetadataRead(path, signature)
+                    try:
+                        fields = self._desktop_read.advance(budget)
+                    except (ValueError, UnicodeError, RecursionError):
+                        # A malformed or structurally unsupported revision is
+                        # retried only when its file changes. OS errors can retry.
+                        fields = {}
+                    if fields is None:
+                        complete = False
+                        continue
+                    self._desktop_read = None
                     self._desktop_headers[path] = (signature, fields)
-                if not fields.get("_header_complete"):
+                if not fields.get("sessionId") or not fields.get("cliSessionId"):
                     complete = False
-                if fields.get("cliSessionId"):
-                    if (wanted_ids is None or fields["cliSessionId"] in wanted_ids) and not fields.get("_classification_checked"):
-                        # Flags live after large tool configuration snapshots.
-                        # Decode the actual top-level object, not a regex match
-                        # that could accidentally classify nested user content.
-                        try:
-                            with path.open("rb") as stream:
-                                raw = stream.read(DESKTOP_METADATA_BYTES + 1)
-                            if len(raw) > DESKTOP_METADATA_BYTES:
-                                raise ValueError("Desktop metadata exceeds the read bound")
-                            metadata = json.loads(raw)
-                            if not isinstance(metadata, dict) or metadata.get("cliSessionId") != fields["cliSessionId"]:
-                                raise ValueError("Desktop identity changed while reading")
-                            spawn = metadata.get("remoteControlSpawn")
-                            spawn = spawn if isinstance(spawn, dict) else {}
-                            fields["projectThreadChild"] = spawn.get("projectThreadChild") is True
-                            fields["rcChild"] = spawn.get("rcChild")
-                            fields["isArchived"] = metadata.get("isArchived") is True
-                            fields["_classification_checked"] = True
-                        except (OSError, ValueError, UnicodeDecodeError, RecursionError):
-                            fields["_classification_checked"] = False
-                    sessions.setdefault(fields["cliSessionId"], fields)
+                if fields.get("cliSessionId") and (wanted_ids is None or fields["cliSessionId"] in wanted_ids):
+                    ident = fields["cliSessionId"]
+                    rank = (info.st_mtime_ns, str(path))
+                    if ident not in sessions or rank > sessions[ident][0]:
+                        sessions[ident] = (rank, fields)
             except (OSError, ValueError, TypeError, RecursionError):
+                if self._desktop_read and self._desktop_read.path == path:
+                    self._desktop_read = None
                 complete = False
-                continue
         self._desktop_index_complete = complete
-        return sessions
+        return {ident: entry[1] for ident, entry in sessions.items()}
 
     def _live_sessions(self, now: float) -> tuple[dict[str, dict], bool]:
         if not self.command:

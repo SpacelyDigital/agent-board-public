@@ -29,6 +29,14 @@ const fs = require('node:fs');
     const card = page.locator(`article[data-key="${key}"]`);
     if (phase === 'restart') {
       await page.locator('#history > summary').click();
+      assert.equal(await page.locator('#history-count').innerText(), '103');
+      assert.equal(await page.locator('#history-list article').count(), 100);
+      await page.getByRole('button', {name: 'Older reviews'}).click();
+      const older = page.locator('article[data-key="codex:archived-000"]');
+      await older.locator('[data-action="restore"]').click();
+      await older.locator('[data-action="review"]').waitFor();
+      assert.equal(await page.locator('#history-count').innerText(), '102');
+      await page.getByRole('button', {name: 'Newer reviews'}).click();
       await card.locator('[data-action="restore"]').waitFor();
       await card.locator('[data-action="restore"]').click();
       await card.locator('[data-action="review"]').waitFor();

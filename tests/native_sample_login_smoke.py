@@ -220,7 +220,7 @@ def main():
     source = (ROOT / "MacApp.swift").read_text()
     login = source[source.index("protocol AgentBoardLoginService"):source.index("struct AttentionChat")]
     ledgers = source[source.index("    var sampleModeSelected:"):source.index("    var notificationsEnabled:")]
-    methods = "\n\n".join(method(source, name) for name in ("invalidateStateRequests", "setBoardMode", "startCollector", "poll"))
+    methods = "\n\n".join(method(source, name) for name in ("invalidateStateRequests", "recoverAfterCollectorExit", "setBoardMode", "startCollector", "poll"))
     usage = method(source, "connectClaudeUsage").split("\n    #endif", 1)[0].replace("NSAlert()", "UsageAlert()")
     usage = usage.replace("NSPasteboard.general", "UsagePasteboard.general").replace("NSWorkspace.shared", "UsageWorkspace.shared")
     setup = method(source, "showSetup")
@@ -427,6 +427,12 @@ final class Model: NSObject {
     var stateGeneration = UUID()
     var polling = false
     var csrfToken: String? = "old-token"
+    var pendingNotifications: [String: DummyDelivery] = [:]
+    struct DummyDelivery { var generation: UUID }
+    var recoveryWork: DispatchWorkItem?
+    var crashRecoveryTimes: [TimeInterval] = []
+    func showSetupPendingPage() { setups += 1 }
+    func showCollectorFailurePage(_ error: Error) { errors += 1 }
     var notificationIntent = UUID()
     var requestingPermission = false
     var receivedInitialSnapshot = true
@@ -469,6 +475,20 @@ __USAGE__
 }
 let app = NSApplication.shared
 app.setActivationPolicy(.prohibited)
+let repair = Model()
+repair.defaults.values["setupCompletedV1"] = true
+let failed = NSError(domain: "fixture", code: 1)
+repair.recoverAfterCollectorExit(failed)
+check(repair.runtime.starts == 0 && repair.crashRecoveryTimes.count == 1, "unexpected exit backs off")
+RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.25))
+check(repair.runtime.starts == 1 && repair.receivedInitialSnapshot, "automatic retry starts the collector and retains the notification baseline")
+repair.recoverAfterCollectorExit(failed)
+repair.invalidateStateRequests()
+RunLoop.main.run(until: Date(timeIntervalSinceNow: 3.1))
+check(repair.runtime.starts == 1, "explicit invalidation cancels a scheduled retry")
+repair.crashRecoveryTimes = Array(repeating: ProcessInfo.processInfo.systemUptime, count: 3)
+repair.recoverAfterCollectorExit(failed)
+check(repair.errors == 1 && repair.runtime.starts == 1, "repeated failures offer recovery without a restart loop")
 let model = Model()
 let plugin = model.runtime.executable.deletingLastPathComponent().deletingLastPathComponent()
     .appendingPathComponent("Resources/integrations/claude-local-usage", isDirectory: true)

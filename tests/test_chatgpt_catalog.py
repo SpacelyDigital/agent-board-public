@@ -126,7 +126,27 @@ class ChatGPTCatalogTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.source.recent_chats(5000)
         with patch("chatgpt_source.MAX_ROWS", 1):
-            self.assertFalse(self.source.scan(NOW, NOW - 3600)[1]["available"])
+            health = self.source.scan(NOW, NOW - 3600)[1]
+            self.assertTrue(health["available"])
+            self.assertTrue(health["coverage_limited"])
+            self.assertEqual(len(self.source.latest_metadata), 1)
+
+    def test_catalog_with_5001_rows_reads_newest_and_rotates_older_ids(self):
+        ids = ["00000000-0000-4000-8000-%012d" % i for i in range(5001)]
+        with sqlite3.connect(self.path) as db:
+            db.executemany("INSERT INTO local_thread_catalog VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                           [("local", ident, "Chat", NOW-10000, NOW-i, NOW-i, "chatgpt", 0, None, 1, None)
+                            for i, ident in enumerate(ids)])
+        first_rows, health = self.source.scan(NOW, 0)
+        first = set(self.source.latest_metadata)
+        self.assertEqual(first_rows, [])
+        self.assertTrue(health["available"] and health["coverage_limited"])
+        self.assertEqual(len(first), 5000)
+        self.source.priority_ids = {ids[3000]}
+        self.source.scan(NOW+2, 0)
+        second = set(self.source.latest_metadata)
+        self.assertTrue({"desktop_chat:" + ids[i] for i in (0, 3000, 5000)} <= second)
+        self.assertEqual(len(first | second), 5001)
 
 
 if __name__ == "__main__":

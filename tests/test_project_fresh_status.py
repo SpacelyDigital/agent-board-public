@@ -93,25 +93,61 @@ class FreshProjectStatusTests(unittest.TestCase):
                 self.assertEqual(calls, ["scan"])
                 self.assertAlmostEqual(monitor.stop.delay, expected)
 
+    def test_workspace_switch_signout_and_same_native_thread_keep_reviews_private(self):
+        monitor = Monitor(Path(self.temp.name) / "monitor", codex_root=Path(self.temp.name) / "codex",
+                          claude_root=Path(self.temp.name) / "claude")
+        self.addCleanup(monitor.store.close)
+        def scan(scope, title=None):
+            def poll(now, cutoff):
+                if scope is None:
+                    return [], {"id": "claude_projects", "available": False}
+                rows = [] if title is None else [dict(self.row("ready", "same-reply", now),
+                    project_scope=scope, title=title, project_channel_id="fixture", project_status_observed_at=now)]
+                return rows, {"id": "claude_projects", "available": True, "_account_scope": scope,
+                              "_visible_channels": ["fixture"] if title else []}
+            monitor.project_source = SimpleNamespace(scan=poll)
+            monitor.scan_projects()
+            return monitor.snapshot()
+        owner_a, owner_b = "a"*64, "b"*64
+        first = scan(owner_a, "First workspace")["sessions"][0]
+        self.assertTrue(first["notification_eligible"])
+        monitor.store.review(first["key"], first["event_id"])
+        monitor.store.rename(first["key"], "Private title")
+        empty = scan(owner_b)
+        self.assertFalse(empty["history"] or empty["sessions"])
+        second = scan(owner_b, "Second workspace")["sessions"][0]
+        self.assertTrue(second["notification_eligible"])
+        self.assertNotEqual(second["key"], first["key"])
+        self.assertEqual(second["title"], "Second workspace")
+        signed_out = scan(None)
+        self.assertFalse(signed_out["sessions"] or signed_out["history"])
+        restored = scan(owner_a, "First workspace")
+        self.assertFalse(restored["sessions"])
+        self.assertEqual(restored["history"][0]["title"], "Private title")
+        self.assertEqual(restored["history"][0]["reviewed_event"], first["event_id"])
+
     def test_deferred_exact_checks_preserve_work_without_publishing_discovery_state(self):
-        deferred = self.row("cooking", "deferred", self.at)
+        scope = "a"*64
+        prefix = "claude:project:" + scope + ":"
+        deferred = self.row("cooking", "deferred", self.at, project_scope=scope)
         absent = dict(deferred, id="project:fixture:thread:absent", event_id="absent")
         self.store.apply([deferred, absent], self.at)
-        before = self.store.get("claude:" + deferred["id"])
+        before = self.store.get(prefix + deferred["id"].removeprefix("project:"))
         monitor = object.__new__(Monitor)
         monitor.lock = threading.RLock()
         monitor.store = self.store
         monitor.project_source = SimpleNamespace(scan=lambda now, cutoff: ([], {
             "id": "claude_projects", "available": True, "coverage_limited": True,
+            "_account_scope": scope, "_visible_channels": ["fixture"],
             "_deferred_thread_ids": [deferred["id"]], "_root_checks": {"private": {}},
             "_timeline_cursors": {"private": "cursor"}, "_retry_after": 60,
         }))
         monitor._scan_projects()
-        kept = self.store.get("claude:" + deferred["id"])
+        kept = self.store.get(prefix + deferred["id"].removeprefix("project:"))
         self.assertEqual(kept["status"], "cooking")
         self.assertEqual(kept["event_id"], before["event_id"])
         self.assertEqual(kept["observed_at"], self.at)
-        self.assertEqual(self.store.get("claude:" + absent["id"])["status"], "disconnected")
+        self.assertEqual(self.store.get(prefix + absent["id"].removeprefix("project:"))["status"], "disconnected")
         self.assertEqual(monitor.project_health, {"id": "claude_projects", "available": True,
                                                   "coverage_limited": True})
 

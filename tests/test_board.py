@@ -35,7 +35,7 @@ class BoardWorkflowTests(unittest.TestCase):
         self.assertEqual(len(restart.snapshot()["history"]), 1)
         restart.apply([self.observation("ready", "turn-1-complete", self.at + 2)])
         self.assertFalse(restart.snapshot()["sessions"], "Polling must not resurrect an acknowledged reply")
-        restart.restore(ready["key"])
+        restart.restore(ready["key"], ready["event_id"])
         self.assertEqual(len(restart.snapshot()["sessions"]), 1)
         restart.review(ready["key"], ready["event_id"])
         restart.apply([self.observation("cooking", "turn-2-start", self.at + 3)])
@@ -461,20 +461,20 @@ class BoardWorkflowTests(unittest.TestCase):
         self.assertNotIn("project:parent", local.observed_tracked)
 
     def test_partial_project_read_keeps_confirmed_rows_and_unconfirms_only_missing_work(self):
-        valid = dict(self.observation("cooking", "working", ident="project:valid"), provider="claude", source_kind="project")
+        valid = dict(self.observation("cooking", "working", ident="project:valid"), provider="claude", source_kind="project", project_scope="a"*64)
         missing = dict(valid, id="project:missing")
         local = dict(self.observation("needs_you", "local-prompt", ident="local"), provider="claude")
 
         class PartialProjects:
             def scan(self, now, cutoff):
-                return [valid], {"id": "claude_projects", "available": False}
+                return [valid], {"id": "claude_projects", "available": False, "_account_scope": "a"*64}
 
         monitor = Monitor(self.path.parent, codex_root=self.path.parent / "codex", claude_root=self.path.parent / "claude")
         monitor.store.apply([valid, missing, local])
         monitor.project_source = PartialProjects()
         monitor.scan_projects()
-        self.assertEqual(monitor.store.get("claude:project:valid")["status"], "cooking")
-        self.assertEqual(monitor.store.get("claude:project:missing")["status"], "disconnected")
+        self.assertEqual(monitor.store.get("claude:project:" + "a"*64 + ":valid")["status"], "cooking")
+        self.assertEqual(monitor.store.get("claude:project:" + "a"*64 + ":missing")["status"], "disconnected")
         self.assertEqual(monitor.store.get("claude:local")["status"], "needs_you")
 
     def test_same_raw_event_with_new_status_has_a_different_review_revision(self):

@@ -27,7 +27,7 @@ async function main() {
     notification_eligible: true});
   const state = () => ({now: at, csrf_token: 'disposable-csrf', history: [], background: [], usage: [],
     recovery_notice: 'Disposable source update ' + phaseID,
-    sources: [{id: 'fixture', name: 'Disposable source', available: !revoked}],
+    sources: [{id: 'fixture', name: 'Disposable source', available: !revoked, detail: revoked ? 'Reconnect the fixture in Settings.' : ''}],
     sessions: [session('lost-ready', 'ready', revoked), session('lost-question', 'needs_you', revoked),
       session('lost-cooking', 'cooking', revoked), session('live-ready', 'ready', false)]});
   const server = http.createServer((request, response) => {
@@ -92,6 +92,9 @@ async function main() {
     await phase(true);
     await page.locator('#count-disconnected').filter({hasText: /^3$/}).waitFor();
     assert.equal(await page.locator('#count-ready').innerText(), '1');
+    assert.equal(await page.locator('#attention-count').innerText(), '1');
+    assert.equal(await page.locator('#unconfirmed-list article').count(), 3);
+    assert.equal(await page.locator('.source-detail').innerText(), 'Reconnect the fixture in Settings.');
     assert.equal(await page.locator('#count-needs_you').innerText(), '0');
     assert.equal(await page.locator('#count-cooking').innerText(), '0');
     assert.equal(await page.locator('#cooking-section').isVisible(), false);

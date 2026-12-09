@@ -13,6 +13,7 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlencode
 
 from server import BoardHTTPServer, Handler, Monitor, read_access_token
 
@@ -196,6 +197,53 @@ class LocalHTTPSecurityTests(unittest.TestCase):
         self.assertEqual(self.monitor.store.get(old["key"])["status"], "cooking")
         self.assertEqual(self.monitor.store.snapshot()["counts"]["cooking"], 1)
 
+    def test_paged_reviews_keep_tied_timestamps_and_reject_stale_restores(self):
+        store = self.monitor.store
+        stamp = store.activated_at + 1
+        store.apply([{"provider": "codex", "id": f"old-{i:03d}", "title": f"Old reply {i}",
+                      "status": "ready", "event_id": "completed", "updated_at": stamp}
+                     for i in range(103)])
+        with patch("board_store.time.time", return_value=stamp):
+            for i in range(103):
+                row = store.get(f"codex:old-{i:03d}")
+                store.review(row["key"], row["event_id"])
+        code, _, body = self.request()
+        self.assertEqual(code, 200)
+        first = json.loads(body)
+        self.assertEqual(first["history_total"], 103)
+        self.assertEqual(len(first["history"]), 100)
+        self.assertEqual(first["history"][0]["key"], "codex:old-102")
+        # Review time wins even when the conversation itself has the oldest activity.
+        oldest = store.get("codex:old-000")
+        store.restore(oldest["key"], oldest["event_id"])
+        with patch("board_store.time.time", return_value=stamp+2):
+            store.review(oldest["key"], oldest["event_id"])
+        bumped = json.loads(self.request()[2])
+        self.assertEqual(bumped["history"][0]["key"], oldest["key"])
+        with patch("board_store.time.time", return_value=stamp):
+            store.review(oldest["key"], oldest["event_id"])
+        cursor = urlencode({"reviewed_before": json.dumps(first["history_next"])})
+        code, _, body = self.request(path="/api/state?" + cursor)
+        self.assertEqual(code, 200)
+        older = json.loads(body)
+        self.assertEqual(older["history_total"], 103)
+        self.assertIsNone(older["history_next"])
+        self.assertEqual([row["key"] for row in older["history"]],
+                         ["codex:old-002", "codex:old-001", "codex:old-000"])
+        row = older["history"][-1]
+        store.apply([dict(provider="codex", id="old-000", title="New reply",
+                          status="ready", event_id="second", updated_at=stamp + 1)])
+        current = store.get(row["key"])
+        store.review(current["key"], current["event_id"])
+        url = "/api/sessions/codex:old-000/restore"
+        for body in ({}, {"event_id": row["event_id"]}):
+            self.assertEqual(self.request("POST", url, body)[0], 409)
+        self.assertEqual(store.get(row["key"])["reviewed_event"], current["event_id"])
+        self.assertEqual(self.request("POST", url, {"event_id": current["event_id"]})[0], 200)
+        self.assertEqual(json.loads(self.request()[2])["history_total"], 102)
+        for cursor in ("null", "false", "[]", '[18446744073709551616,"key"]', '[-1,"valid-key"]', '[1,7]', '[false,"valid-key"]'):
+            self.assertEqual(self.request(path="/api/state?" + urlencode({"reviewed_before": cursor}))[0], 400)
+
     def test_review_and_snooze_do_not_wait_for_a_slow_source_scan(self):
         entered = threading.Event()
         release = threading.Event()
@@ -263,7 +311,7 @@ class LocalHTTPSecurityTests(unittest.TestCase):
                 action = rng.choice(("rename", "restore", "move", "review", "snooze", "read"))
                 current = self.monitor.store.get("codex:thread-1")
                 body = {"rename": {"title": f"User {index} edit {number}"},
-                        "restore": {}, "move": {"placement": rng.choice(("board", "background", "auto"))},
+                        "restore": {"event_id": current["event_id"]}, "move": {"placement": rng.choice(("board", "background", "auto"))},
                         "review": {"event_id": current["event_id"]},
                         "snooze": {"event_id": current["event_id"], "minutes": 10}}.get(action)
                 status = self.request() [0] if action == "read" else self.request("POST", f"/api/sessions/codex:thread-1/{action}", body)[0]

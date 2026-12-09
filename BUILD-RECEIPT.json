@@ -1,26 +1,6 @@
 {
   "product": "Agent Board",
-  "date": "2026-12-08",
-  "kind": "source backup for the full and coding-only Store editions",
-  "source_files": 203,
-  "source_manifest_sha256": "3b4edcb2c3da64041ad44eabdcc7c1f3a143d6bb789dbf0ecd6fb2f9dff8d60d",
-  "previous_backup": "source-backup-2026-12-08",
-  "changes": [
-    "Balance the temporary scope from the Store folder picker. Validate and activate the separately resolved read-only bookmark before replacing saved access.",
-    "Repair the native navigation test and cover eleven WebKit usage-link policy cases."
-  ],
-  "validation": {
-    "automated_tests_passed": 753,
-    "native_scope_transaction_fixture": "passed for Store and direct profiles",
-    "web_kit_navigation_cases_passed": 11,
-    "local_preview_builds": {
-      "version": "0.2.5",
-      "build": 76,
-      "full": "passed",
-      "store": "passed"
-    }
-  },
-  "live_desktop_workflow": "The separate build 74 fixture started and reached Setup. Desktop control stalled while inspecting the app. Interactive folder selection and restart remain unverified.",
-  "signed_full_download": "engineering-0.2.5-build68",
-  "store_release": "TestFlight provisioning and export classification remain pending."
+  "kind": "source snapshot",
+  "source_files": 207,
+  "source_manifest_sha256": "6da4ec3eeb4afb9805ab53d364a35bb7d38ecf523e7c7fbd24071a7be79f1a56"
 }

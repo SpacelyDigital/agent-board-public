@@ -21,6 +21,7 @@ from chat_links import DESKTOP_CHAT_ID, DESKTOP_CHAT_ID_PREFIX
 STATUSES = {"cooking", "needs_you", "ready", "disconnected"}
 CHATGPT_WINDOW_ID = re.compile(r"window:[0-9a-f]{32}\Z")
 OBSERVATION_PERSIST_SECONDS = 60
+HISTORY_PAGE_SIZE = 100
 
 
 def valid_desktop_chat_id(provider, ident):
@@ -252,6 +253,9 @@ class BoardStore:
                     reviewed_event TEXT, reviewed_at REAL, can_open INTEGER NOT NULL,
                     extra TEXT NOT NULL DEFAULT '{}'
                 );
+                CREATE INDEX IF NOT EXISTS sessions_reviewed_order
+                ON sessions(COALESCE(reviewed_at, 0) DESC, key DESC)
+                WHERE reviewed_event = event_id;
             """)
             activated = db.execute("SELECT value FROM metadata WHERE key='activated_at'").fetchone()
             if activated is None:
@@ -527,7 +531,7 @@ class BoardStore:
                         if previous["status"] in ("ready", "needs_you"):
                             extra["history_quiet_event"] = previous["event_id"]
                             extra.setdefault("history_quiet_at", now)
-                for field in ("open_url", "open_label", "open_kind", "title_source", "open_error", "project_name", "project_channel_id", "project_role", "project_thread_id"):
+                for field in ("open_url", "open_label", "open_kind", "title_source", "open_error", "project_name", "project_channel_id", "project_role", "project_thread_id", "project_scope"):
                     if field in source_extra:
                         extra[field] = source_extra[field]
                     else:
@@ -703,8 +707,11 @@ class BoardStore:
         extra = BoardStore._normalize_extra(source)
         if unlinked:
             extra.pop("open_url", None)
+        key = source["provider"] + ":" + ident
+        if provider == "claude" and ident.startswith("project:") and extra.get("project_scope"):
+            key = "claude:project:" + extra["project_scope"] + ":" + ident[len("project:"):]
         return {
-            "key": source["provider"] + ":" + ident,
+            "key": key,
             "provider": source["provider"], "id": ident,
             "title": BoardStore._text(source.get("title") or "Untitled conversation", 500),
             "cwd": BoardStore._text(source.get("cwd") or "", 2000),
@@ -724,6 +731,9 @@ class BoardStore:
         for field in ("turn_id", "open_label", "open_kind", "open_url", "open_error", "title_source", "project_name", "project_channel_id", "project_role", "project_thread_id", "project_reply_id", "preview", "preview_kind", "source_kind", "history_checking_detail", "history_quiet_event"):
             if field in source and isinstance(source[field], str):
                 result[field] = BoardStore._text(source[field], 2400 if field == "preview" else 2000)
+        scope = source.get("project_scope")
+        if source.get("source_kind") == "project" and isinstance(scope, str) and re.fullmatch(r"[a-f0-9]{64}", scope):
+            result["project_scope"] = scope
         for field in ("last_activity_at", "preview_at", "history_quiet_at"):
             value = source.get(field)
             if BoardStore._finite_number(value):
@@ -807,37 +817,65 @@ class BoardStore:
             and item["snoozed_until"] <= (now if now is not None else time.time()))
         return item
 
-    def snapshot(self, hidden_desktop_providers=()):
-        with self.lock, self.connect() as db:
-            rows = [self._fresh_row(row) for row in db.execute("""SELECT s.*,b.reason AS background_reason FROM sessions s
-                LEFT JOIN background_sessions b ON b.key=s.key
-                ORDER BY s.updated_at DESC""").fetchall()]
-            preferences = {row["key"]: row for row in db.execute("SELECT * FROM session_preferences")}
-        active, history, background = [], [], []
+    @staticmethod
+    def _visible_session(scope, hidden_desktop_providers):
+        # This filter runs before counting or paging so hidden rows never leak
+        # through totals, cursors or an otherwise empty page.
+        parts = ["""COALESCE(CASE WHEN json_valid(s.extra) THEN
+            json_extract(s.extra, '$.legacy_identity_unverified') END, 0) <> 1"""]
+        args = []
+        if hidden_desktop_providers:
+            providers = tuple(sorted(hidden_desktop_providers))
+            slots = ",".join("?" for _ in providers)
+            parts.append(f"""(s.provider NOT IN ({slots}) OR COALESCE(
+                CASE WHEN json_valid(s.extra) THEN json_extract(s.extra, '$.source_kind') END, '') <> 'desktop_chat')""")
+            args.extend(providers)
+        if scope is not False:
+            parts.append("(s.provider <> 'claude' OR s.id NOT GLOB 'project:*' OR s.key GLOB ?)")
+            args.append("claude:project:" + scope + ":*" if isinstance(scope, str) and re.fullmatch(r"[0-9a-f]{64}", scope) else "")
+        return " AND ".join(parts), args
+
+    def _joined_item(self, row):
+        item = self._fresh_row(row)
+        preference = {field: item.pop("pref_" + field) for field in
+                      ("title_override", "placement", "snoozed_until", "snoozed_event")}
+        return self.decorate(item, {field: value for field, value in preference.items() if value is not None})
+
+    def snapshot(self, hidden_desktop_providers=(), reviewed_before=None, project_scope=False):
+        visible, args = self._visible_session(project_scope, hidden_desktop_providers)
+        columns = """s.*,b.reason AS background_reason,p.title_override AS pref_title_override,
+            p.placement AS pref_placement,p.snoozed_until AS pref_snoozed_until,p.snoozed_event AS pref_snoozed_event"""
+        tables = """ FROM sessions s LEFT JOIN background_sessions b ON b.key=s.key
+            LEFT JOIN session_preferences p ON p.key=s.key """
+        on_board = "(COALESCE(p.placement, 'auto') <> 'background' AND (p.placement IS 'board' OR b.key IS NULL))"
+        reviewed = "s.reviewed_event = s.event_id AND " + on_board
+        history_query = tables + " WHERE " + reviewed + " AND " + visible
+        with self.connect() as db:
+            # Only current and background rows are decoded on every poll.
+            current = [self._joined_item(row) for row in db.execute(
+                "SELECT " + columns + tables + " WHERE (s.reviewed_event IS NOT s.event_id OR NOT "
+                + on_board + ") AND " + visible + " ORDER BY s.updated_at DESC, s.key", args)]
+            total = db.execute("SELECT COUNT(*)" + history_query, args).fetchone()[0]
+            cursor = " AND (COALESCE(s.reviewed_at, 0),s.key) < (?,?)" if reviewed_before else ""
+            page = [self._joined_item(row) for row in db.execute(
+                "SELECT " + columns + history_query + cursor
+                + " ORDER BY COALESCE(s.reviewed_at, 0) DESC,s.key DESC LIMIT ?",
+                [*args, *(reviewed_before or ()), HISTORY_PAGE_SIZE + 1])]
+        active, background = [], []
         counts = {status: 0 for status in STATUSES}
-        for row in rows:
-            item = self.decorate(row, preferences.get(row["key"]))
-            # Unsupported window identities can refer to conversations already
-            # represented by their canonical IDs. Keep their recoverable state
-            # in SQLite without showing a second card in any conversation list.
-            if item.get("legacy_identity_unverified"):
-                continue
-            if item.get("source_kind") == "desktop_chat" and item["provider"] in hidden_desktop_providers:
-                continue
+        for item in current:
             if item.get("background_reason"):
                 background.append(item)
-                continue
-            item.pop("background_reason", None)
-            if item["reviewed_event"] == item["event_id"]:
-                history.append(item)
             else:
                 counts[item["status"]] += 1
                 active.append(item)
         priority = {"needs_you": 0, "ready": 1, "disconnected": 2, "cooking": 3}
         active.sort(key=lambda x: (priority[x["status"]], x["updated_at"], x["key"]))
-        return {"sessions": active, "history": history[:100], "background": background,
-                "counts": counts, "started_at": self.activated_at,
-                "recovery_notice": self.recovery_notice}
+        history = page[:HISTORY_PAGE_SIZE]
+        next_cursor = [history[-1]["reviewed_at"] or 0, history[-1]["key"]] if len(page) > len(history) else None
+        return {"sessions": active, "history": history, "history_total": total,
+                "history_next": next_cursor, "background": background, "counts": counts,
+                "started_at": self.activated_at, "recovery_notice": self.recovery_notice}
 
     def get(self, key):
         return self.get_many((key,)).get(key)
@@ -856,11 +894,7 @@ class BoardStore:
                     LEFT JOIN session_preferences p ON p.key=s.key WHERE s.key IN ("""
                     + ",".join("?" for _ in batch) + ")", batch)
                 for row in rows:
-                    item = self._fresh_row(row)
-                    preference = {field: item.pop("pref_" + field) for field in
-                                  ("title_override", "placement", "snoozed_until", "snoozed_event")}
-                    preference = {key: value for key, value in preference.items() if value is not None}
-                    result[item["key"]] = self.decorate(item, preference)
+                    result[row["key"]] = self._joined_item(row)
         return result
 
     def rename(self, key, title):
@@ -912,11 +946,15 @@ class BoardStore:
                 raise Conflict("This conversation changed. The board has refreshed; review the latest status.")
             db.execute("UPDATE sessions SET reviewed_event=event_id,reviewed_at=? WHERE key=?", (time.time(), key))
 
-    def restore(self, key):
+    def restore(self, key, event_id):
         with self.lock, self.connect() as db:
-            if not db.execute("SELECT 1 FROM sessions WHERE key=?", (key,)).fetchone():
+            row = db.execute("SELECT event_id, reviewed_event FROM sessions WHERE key=?", (key,)).fetchone()
+            if row is None:
                 raise KeyError(key)
-            db.execute("UPDATE sessions SET reviewed_event=NULL,reviewed_at=NULL WHERE key=?", (key,))
+            if not event_id or event_id != row["event_id"] or row["reviewed_event"] not in (None, event_id):
+                raise Conflict("This conversation changed. Choose the latest reviewed reply to restore.")
+            if row["reviewed_event"] is not None:
+                db.execute("UPDATE sessions SET reviewed_event=NULL,reviewed_at=NULL WHERE key=?", (key,))
 
     def session_ids(self, provider, candidates=None):
         if candidates is not None:
@@ -957,7 +995,11 @@ class BoardStore:
                     (reason, now if now is not None else time.time(), key))
                 existing[str(ident)] = reason
 
-    def mark_unavailable(self, provider, detail, present_keys=None, source_kind=None):
+    def tracked_project_keys(self):
+        with self.connect() as db:
+            return {row["key"] for row in db.execute("SELECT key FROM sessions WHERE provider='claude' AND id LIKE 'project:%'")}
+
+    def mark_unavailable(self, provider, detail, present_keys=None, source_kind=None, project_scope=None):
         # Keep completed replies and reviewed rows. Only unreviewed live work
         # loses confirmation; a healthy scan can limit this to missing sessions.
         present_keys = set(present_keys) if present_keys is not None else set()
@@ -971,6 +1013,8 @@ class BoardStore:
                 if self._extra(row["extra"]).get("history_checking") is True:
                     continue
                 if source_kind is not None and self._extra(row["extra"]).get("source_kind", "local") != source_kind:
+                    continue
+                if source_kind == "project" and self._extra(row["extra"]).get("project_scope") != project_scope:
                     continue
                 if row["key"] in present_keys:
                     continue

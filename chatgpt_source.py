@@ -8,6 +8,7 @@ connection. Conversation bodies, credentials and provider writes are unused.
 from __future__ import annotations
 
 from contextlib import closing
+import json
 import math
 from pathlib import Path
 import sqlite3
@@ -38,6 +39,9 @@ class ChatGPTSource:
         self.tracked_ids: set[str] = set()
         self.available = False
         self.observed_at = None
+        self.coverage_limited = False
+        self._page_after = None
+        self.priority_ids = set()
 
     def _read(self, now):
         deadline = time.monotonic() + QUERY_SECONDS
@@ -47,14 +51,30 @@ class ChatGPTSource:
             db.execute("PRAGMA query_only=ON")
             db.execute("PRAGMA trusted_schema=OFF")
             db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
-            rows = db.execute("""SELECT thread_id,display_title,source_created_at,
-                source_updated_at,chatgpt_async_status,observation_sequence
-                FROM local_thread_catalog
-                WHERE source_kind='chatgpt' AND missing_candidate=0
-                ORDER BY source_recency_at DESC,source_updated_at DESC,thread_id
-                LIMIT ?""", (MAX_ROWS + 1,)).fetchall()
-        if len(rows) > MAX_ROWS:
-            raise ValueError("The local chat catalog exceeds the supported read bound.")
+            select = """SELECT thread_id, display_title, source_created_at, source_updated_at,
+                chatgpt_async_status, observation_sequence, source_recency_at, host_id
+                FROM local_thread_catalog WHERE source_kind='chatgpt' AND missing_candidate=0"""
+            order = " ORDER BY source_recency_at DESC, source_updated_at DESC, thread_id, host_id"
+            rows = db.execute(select + order + " LIMIT ?", (MAX_ROWS + 1,)).fetchall()
+            self.coverage_limited = len(rows) > MAX_ROWS
+            if self.coverage_limited:
+                # Read the newest rows every time. Rotate the remainder so an
+                # inactive catalog cannot permanently starve an older known chat.
+                head_count = max(1, MAX_ROWS // 2)
+                head = rows[:head_count]
+                after = self._page_after or self._position(head[-1])
+                tail_count = MAX_ROWS - head_count
+                tail = db.execute(select + """
+                    AND (-COALESCE(source_recency_at,0), -COALESCE(source_updated_at,0), thread_id, host_id)
+                       > (?, ?, ?, ?)""" + order + " LIMIT ?", (*after, tail_count + 1)).fetchall()
+                self._page_after = self._position(tail[tail_count - 1]) if tail_count and len(tail) > tail_count else None
+                rows = head + tail[:tail_count]
+                pending = sorted(self.priority_ids)[:256]
+                if pending:
+                    rows += db.execute(select + " AND thread_id IN (SELECT value FROM json_each(?))"
+                                       + order + " LIMIT ?", (json.dumps(pending), 1024)).fetchall()
+            else:
+                self._page_after = None
         result = {}
         for row in rows:
             raw_id = row["thread_id"]
@@ -90,6 +110,10 @@ class ChatGPTSource:
         return result
 
     @staticmethod
+    def _position(row):
+        return (-(row["source_recency_at"] or 0), -(row["source_updated_at"] or 0), row["thread_id"], row["host_id"])
+
+    @staticmethod
     def _fields(item):
         ident = item["id"]
         return {"key": "chatgpt:" + ident, "provider": "chatgpt", "source_kind": "desktop_chat",
@@ -116,6 +140,8 @@ class ChatGPTSource:
             return observations, self.health()
         except (OSError, ValueError, TypeError, sqlite3.DatabaseError):
             self.latest_metadata.clear()
+            self._page_after = None
+            self.coverage_limited = False
             self.available = False
             return [], self.health()
 
@@ -137,6 +163,8 @@ class ChatGPTSource:
 
     def health(self):
         return {"id": self.source_id, "name": "ChatGPT chats", "available": self.available,
-                "detail": ("Reading saved ChatGPT conversations from the local catalog."
+                "coverage_limited": self.coverage_limited,
+                "detail": ("Reading the newest ChatGPT chats and checking older catalog pages." if self.coverage_limited else
+                           "Reading saved ChatGPT conversations from the local catalog."
                            if self.available else "The local ChatGPT conversation catalog could not be read."),
                 "last_seen": self.observed_at if self.available else None}

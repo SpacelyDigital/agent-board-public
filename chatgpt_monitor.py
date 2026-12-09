@@ -167,6 +167,7 @@ class ChatGPTConversationSource:
             self.cooking = {}
             return self.health()
         self.catalog.tracked_ids = store.session_ids("chatgpt")
+        self.catalog.priority_ids = {ident.removeprefix(DESKTOP_CHAT_ID_PREFIX) for ident in self.pending}
         _, catalog_health = self.catalog.scan(now, store.activated_at)
         metadata = dict(self.catalog.latest_metadata)
         # scan refreshes account identity and schedules discovery even without
@@ -359,9 +360,11 @@ class ChatGPTConversationSource:
         self.observed_at = now if self.available else self.observed_at
         return self.health()
 
-    def owns_saved_event(self, item):
-        """Fence saved lifecycle events to the currently authenticated account."""
+    def ownership_scope(self):
         scope = self.status_reader.current_account_identity()
+        return scope if scope == self.account_identity else None
+
+    def owns_saved_event(self, item, scope):
         ident = item.get("id")
         turn = item.get("turn_id")
         if (not isinstance(scope, str) or not re.fullmatch(r"[0-9a-f]{64}", scope)
@@ -398,6 +401,10 @@ class ChatGPTConversationSource:
             detail = "ChatGPT conversations could not be read. Open ChatGPT and check its existing sign-in."
         if self._checkpoint_error or self._checkpoint_unavailable:
             detail = "The local ChatGPT chat checkpoint could not be read or saved."
+        catalog_limited = getattr(self.catalog, "coverage_limited", False)
+        if catalog_limited and self.available:
+            detail += " Older catalog pages are being checked."
         return {"id": self.source_id, "name": "ChatGPT chats", "available": self.available,
+                "coverage_limited": self.available and (not self.status_available or catalog_limited),
                 "detail": detail, "last_seen": self.observed_at,
                 "status_available": self.status_available}

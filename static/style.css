@@ -164,6 +164,12 @@ html[data-provider-marks="off"] .usage-logo { display: none !important; -webkit-
 .footer { border-top: 1px solid var(--line); padding-top: 18px; display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; font-size: 11px; line-height: 1.6; color: var(--muted); }
 .sources { display: flex; flex-wrap: wrap; gap: 8px 20px; }
 .source { display: flex; align-items: baseline; gap: 6px; }
+#history-pages { display: flex; gap: 8px; margin-block: 8px; }
+#history-pages[hidden], .sample-usage [data-provider="claude"], .sample-usage .usage-credits { display: none; }
+.usage.sample-usage { grid-template-columns: minmax(0, 1fr); }
+.usage.sample-usage .usage-provider { border: 0; padding-inline: 0; }
+.source:has(.source-detail) { flex-wrap: wrap; max-width: 36rem; }
+.source-detail { flex-basis: 100%; overflow-wrap: anywhere; }
 .source-dot { width: 5px; height: 5px; align-self: center; }
 .source.available .source-dot { background: var(--green); }
 .source.unavailable .source-dot, .source.limited .source-dot { background: var(--amber); }

@@ -84,7 +84,7 @@ def copy_license_notices(resources):
 
 
 def build_app(signing_identity=None, *, sandboxed=False, build_root=None, configuration=None,
-              provisioning_profile_bytes=None):
+              provisioning_profile_bytes=None, source_manifest_sha256=None):
     encryption_metadata = configuration.encryption_metadata() if configuration else {}
     if configuration and configuration.provisioning_profile:
         if (type(provisioning_profile_bytes) is not bytes
@@ -143,6 +143,10 @@ def build_app(signing_identity=None, *, sandboxed=False, build_root=None, config
         "LSApplicationCategoryType": "public.app-category.developer-tools",
         "NSHumanReadableCopyright": "Copyright © 2026 Spacely Digital.",
     }
+    if source_manifest_sha256 is not None:
+        if len(source_manifest_sha256) != 64 or any(c not in "0123456789abcdef" for c in source_manifest_sha256):
+            raise ValueError("Invalid source manifest digest.")
+        info["AgentBoardSourceManifestSHA256"] = source_manifest_sha256
     if sandboxed:
         info.update({"CFBundleIdentifier": "local.agentboard.sandbox-proof", "CFBundleDisplayName": "Agent Board Sandbox",
                      "AgentBoardSandboxed": True})
