@@ -173,6 +173,7 @@ def main():
             env['BOARD_QA_PHASE']='restart'
             subprocess.run(['node',str(ROOT/'tests/packaged_workflow_smoke.cjs')],env=env,check=True)
             check('saved desktop archive opens on demand, filters and pages through reviewed and never-reviewed records', True)
+            check('saved live identity is removed immediately, stays absent after a stale response and returns when closed', True)
             check('browser pages through 103 reviews, restores an older chat and returns to newer reviews after restart',True)
         report={'collector':str(args.collector) if args.collector else 'source server.py','base':base,'isolated_home':str(home),'passed':checks,'count':len(checks),'unverified':['native permission dialogs and notification delivery','native first-open setup controls','launch-at-login integration','actual provider reads and Keychain approval','quarantined Gatekeeper launch on clean Mac']}
         (run/'result.json').write_text(json.dumps(report,indent=2))

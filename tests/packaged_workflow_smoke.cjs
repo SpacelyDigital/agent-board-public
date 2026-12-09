@@ -1,6 +1,49 @@
 const {webkit} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+
+// Replay a desktop observation and hold the matching archive page so both
+// endpoints can be exercised at different points in the same transition.
+async function checkSavedTransition(page, historicalPage) {
+  const [promoted, other] = historicalPage.rows;
+  const key = promoted.provider + ':' + promoted.id;
+  const saved = page.locator('#saved-list');
+  const savedTitle = title => saved.getByRole('heading', {name:title, exact:true});
+  const stateRoute = /\/api\/state(?:\?|$)/;
+  const archiveRoute = /\/api\/saved(?:\?|$)/;
+  await savedTitle(promoted.title).waitFor();
+  let reply;
+  const release = new Promise(resolve => { reply = resolve; });
+  const confirmed = other.title + ' (archive refreshed)';
+  const archiveRequest = page.waitForRequest(archiveRoute);
+  await page.route(archiveRoute, async route => {
+    await release;
+    const rows = historicalPage.rows.map(row => row === other ? {...row, title:confirmed} : row);
+    await route.fulfill({json:{...historicalPage, rows}});
+  });
+  await page.route(stateRoute, async route => {
+    const state = await (await route.fetch()).json();
+    state.sessions.push({key, id:promoted.id, provider:promoted.provider, title:promoted.title,
+      status:'cooking', visible_only:true, started_at:state.now, updated_at:state.now, notification_eligible:false});
+    state.saved_count -= 1;
+    await route.fulfill({json:state});
+  });
+  try {
+    await page.locator('#cooking-list').getByRole('heading', {name:promoted.title, exact:true}).waitFor();
+    await archiveRequest;
+    assert.equal(await savedTitle(promoted.title).count(), 0, 'live chat leaves its saved row before the archive replies');
+    assert.equal(await savedTitle(other.title).isVisible(), true, 'unrelated saved row stays visible');
+    reply();
+    await savedTitle(confirmed).waitFor();
+    assert.equal(await savedTitle(promoted.title).count(), 0, 'late archive page cannot restore the live chat');
+  } finally {
+    reply();
+    await page.unroute(stateRoute);
+    await page.unroute(archiveRoute);
+  }
+  await savedTitle(promoted.title).waitFor();
+}
+
 (async () => {
   const base = process.env.BOARD_QA_URL;
   const token = process.env.BOARD_QA_TOKEN;
@@ -36,7 +79,10 @@ const fs = require('node:fs');
       assert.equal(await page.getByText('Saved Claude thread 0', {exact:true}).count(), 0);
       await page.locator('#saved-archive > summary').click();
       await page.locator('#saved-list li').first().waitFor();
+      const claudePage = page.waitForResponse(response =>
+        new URL(response.url()).pathname === '/api/saved' && new URL(response.url()).searchParams.get('provider') === 'claude');
       await page.locator('#saved-provider').selectOption('claude');
+      await checkSavedTransition(page, await (await claudePage).json());
       await page.locator('#saved-older').click();
       await page.getByText('Saved Claude thread 0',{exact:true}).waitFor();
       assert.equal(await page.locator('#saved-list li').count(),2);
