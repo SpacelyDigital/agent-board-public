@@ -19,8 +19,9 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def record(kind, **payload):
-    return (json.dumps({"type": kind, "timestamp": time.time(), "payload": payload}) + "\n").encode()
+def record(kind, *, stamp=None, **payload):
+    return (json.dumps({"type": kind, "timestamp": time.time() if stamp is None else stamp,
+                        "payload": payload}) + "\n").encode()
 
 
 def append(path, message):
@@ -44,7 +45,9 @@ def seed(codex, size):
                 handle.write(record("session_meta", id=ident, thread_source="user", cwd="/fixture"))
                 while handle.tell() < size:
                     handle.write(block)
-                handle.write(record("event_msg", type="task_started", turn_id=ident))
+                # A real long turn can have started long before the first poll.
+                started = time.time() - 1800 if index == 4 else time.time()
+                handle.write(record("event_msg", stamp=started, type="task_started", turn_id=ident))
                 # Production turns can contain compaction records larger than
                 # one MiB and predate the most recent two MiB of tool output.
                 if index == 4:

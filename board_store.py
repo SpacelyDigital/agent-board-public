@@ -497,9 +497,10 @@ class BoardStore:
             revision = source_extra.get("history_revision")
             prior_revision = (self._read_checkpoint(previous["saved_revision"]) if previous and previous["saved_revision"]
                               else previous_extra.get("history_revision"))
-            if (source.get("codex_live_turn") is True and obs["provider"] == "codex"
-                    and obs["status"] == "cooking" and source_extra.get("turn_id")
-                    and obs["updated_at"] > 0 and not revision):
+            verified_live = (obs["provider"] == "codex" and obs["status"] == "cooking"
+                             and bool(source_extra.get("turn_id")) and obs["updated_at"] > 0
+                             and (source.get("codex_live_turn") is True or bool(revision)))
+            if verified_live and source.get("codex_live_turn") is True and not revision:
                 # A current explicit start does not replace the last fully
                 # verified history checkpoint. Keep it for replacement checks.
                 if prior_revision:
@@ -557,8 +558,17 @@ class BoardStore:
                 # time backwards. Ready and local-history reads still use
                 # the existing older-event protection below.
                 obs["updated_at"] = previous["updated_at"]
-            if previous and (source.get("metadata_only") is True
-                             or (obs["updated_at"] < previous["updated_at"] and not rebased)):
+            older = previous is not None and obs["updated_at"] < previous["updated_at"]
+            if older and verified_live and previous["status"] == "disconnected" and not previous_extra.get("turn_id"):
+                # On a fresh board the provisional row's updated_at is the
+                # file mtime. An actual turn can have started hours earlier.
+                # Match the reader's original unknown-event identity, including
+                # rows saved by prior builds. A genuine prior lifecycle retains
+                # its timestamp ordering through a later verification delay.
+                placeholder = self._event_signature("unknown:" + obs["id"], "disconnected")
+                if previous_extra.get("history_checking") is True and previous["event_id"] == placeholder:
+                    older = False
+            if previous and (source.get("metadata_only") is True or (older and not rebased)):
                 # A title or desktop-session mapping can improve while the
                 # source's lifecycle record is older than a cached state.
                 # Refresh display/navigation metadata without reverting work
@@ -722,6 +732,10 @@ class BoardStore:
         return None
 
     @staticmethod
+    def _event_signature(raw_event, status):
+        return hashlib.sha256((raw_event + ":" + status).encode("utf-8", errors="surrogatepass")).hexdigest()[:24]
+
+    @staticmethod
     def normalize(source, now):
         if not isinstance(source, dict):
             return None
@@ -753,7 +767,7 @@ class BoardStore:
         if len(raw_event) > 4096:
             return None
         # A status change is a new revision even if a source reuses its event ID.
-        event_id = hashlib.sha256((raw_event + ":" + source["status"]).encode("utf-8", errors="surrogatepass")).hexdigest()[:24]
+        event_id = BoardStore._event_signature(raw_event, source["status"])
         extra = BoardStore._normalize_extra(source)
         if unlinked:
             extra.pop("open_url", None)

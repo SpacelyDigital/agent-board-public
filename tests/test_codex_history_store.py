@@ -8,6 +8,35 @@ from board_store import BoardStore
 
 
 class CodexHistoryStoreTests(unittest.TestCase):
+    def test_newer_unknown_mtime_can_yield_to_an_older_proven_active_turn_after_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "board.sqlite3"
+            store = BoardStore(path)
+            at = store.activated_at
+            for ident in ("cold", "verified", "genuine", "unverified"):
+                placeholder = "unknown:" + ident if ident != "genuine" else "an-interrupted-turn"
+                store.apply([dict(provider="codex", id=ident, title="Fixture", status="disconnected",
+                                  history_checking=True, event_id=placeholder, updated_at=at+30)], now=at+31)
+            store.close()
+            store = BoardStore(path)
+            self.addCleanup(store.close)
+            revision = {"file_id": "a"*64, "size": 500, "sha256": "b"*64, "generation": "c"*64}
+            for ident in ("cold", "verified", "genuine", "unverified"):
+                working = dict(provider="codex", id=ident, status="cooking", title="Fixture",
+                               event_id="observed-start", turn_id="working-turn", updated_at=at-1200)
+                if ident == "verified":
+                    working.update(history_verified=True, history_revision=revision)
+                elif ident != "unverified":
+                    working["codex_live_turn"] = True
+                store.apply([working], now=at+32)
+                row = store.get("codex:"+ident)
+                expected = ident in ("cold", "verified")
+                self.assertEqual(row["status"], "cooking" if expected else "disconnected")
+                self.assertEqual(row["history_checking"], not expected)
+                self.assertFalse(row["notification_eligible"])
+                if expected:
+                    self.assertEqual(row["updated_at"], at-1200)
+
     def test_same_bytes_with_legacy_generation_change_cannot_realert_old_reply(self):
         with tempfile.TemporaryDirectory() as directory:
             store = BoardStore(Path(directory) / 'board.sqlite3')
