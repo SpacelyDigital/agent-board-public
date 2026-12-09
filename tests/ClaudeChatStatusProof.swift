@@ -3,6 +3,117 @@ import Foundation
 /// Run with ClaudeChatStatus.swift in a temporary build. Does not query any app.
 @main
 struct ClaudeChatStatusProof {
+    #if AGENT_BOARD_DIRECT
+    /// Exercise the production two-stage schedule against disposable windows, with
+    /// deterministic costs and a clock. It never enumerates running applications.
+    static func checkWindowSchedule() {
+        typealias Reading = ClaudeChatStatus.Reading
+        typealias Status = ClaudeChatStatus.Status
+        var schedule = DesktopChatAccessibilityReader.WindowSamples()
+        let keys = (0..<9).map { "window-\($0)" }
+        let ids = (1...9).map { String(format: "40000000-0000-4000-8000-%012d", $0) }
+        var route = Dictionary(uniqueKeysWithValues: zip(keys, ids))
+        var clock: TimeInterval = 100
+        var identityCost: [String: Int] = [:]
+        var activityCost: [String: Int] = [:]
+        var status: [String: Status] = [:], title: [String: String] = [:]
+        var navigated = Set<String>()
+        var checked = [String](), probed = [String]()
+        func poll(_ windows: [String], identities: Int = 40, activities: Int = 40) -> [Reading] {
+            var discovery = identities, controls = 0
+            checked.removeAll()
+            probed.removeAll()
+            return schedule.scan(windows: windows, now: { clock }, mayIdentify: { discovery > 0 },
+                identify: { window -> (String, Reading)? in
+                    checked.append(window)
+                    discovery -= identityCost[window] ?? 1
+                    return route[window].map { ($0, Reading(id: $0, title: "", status: .open)) }
+                },
+                startActivity: { controls = activities }, mayClassify: { controls > 0 },
+                classify: { window, page, identity in
+                    precondition(page == identity.id && route[window] == page)
+                    probed.append(window)
+                    controls -= activityCost[window] ?? 1
+                    if navigated.contains(window) { return nil }
+                    return Reading(id: page, title: title[window] ?? "", status: status[window] ?? .idle)
+                })
+        }
+
+        // A focused window may spend the entire activity allowance. Exact identities
+        // in the other windows still appear, and the next two passes reach all nine.
+        activityCost[keys[0]] = 40
+        status[keys[0]] = .cooking
+        var rows = poll(keys)
+        precondition(Set(rows.map(\.id)) == Set(ids) && probed == [keys[0]])
+        precondition(rows.first { $0.id == ids[0] }?.status == .cooking)
+        precondition(rows.filter { $0.status == .open }.count == 8)
+        let resequenced = [keys[8]] + Array(keys.dropLast()) // the user focuses another window
+        var seen = Set(probed)
+        _ = poll(resequenced); precondition(probed.count == 4); seen.formUnion(probed)
+        _ = poll(keys); precondition(probed.count == 4); seen.formUnion(probed)
+        precondition(seen == Set(keys))
+
+        // An unreadable first document can exhaust the identity budget. Attempt order
+        // advances independently; activity gets its own allowance on the next pass.
+        schedule = .init()
+        identityCost[keys[0]] = 40
+        route.removeValue(forKey: keys[0])
+        rows = poll(keys, identities: 2)
+        precondition(checked == [keys[0]] && rows.isEmpty && probed.isEmpty)
+        var discovered = Set<String>(), classified = Set<String>()
+        for _ in 0..<4 {
+            rows = poll(keys, identities: 2)
+            precondition(checked.count == 2 && probed.count == 2 && rows.count == 2)
+            discovered.formUnion(checked); classified.formUnion(probed)
+        }
+        precondition(discovered == Set(keys.dropFirst()) && classified == discovered)
+
+        let a = keys[1], b = keys[2]
+        let project = "project:chan_example1:thread:cmsg_example2"
+        schedule = .init()
+        route[a] = project; title[a] = "Selected fixture thread"; status[a] = .cooking
+        rows = poll([a])
+        precondition(rows == [.init(id: project, title: title[a]!, status: .cooking)])
+        clock = 106
+        precondition(poll([a], activities: 0).first?.status == .cooking)
+        clock = 107
+        precondition(poll([a], activities: 0) == [.init(id: project, title: title[a]!, status: .open)])
+        title[a] = "Renamed fixture thread"
+        precondition(poll([a]).first?.title == title[a])
+        clock = 104
+        precondition(poll([a], activities: 0).first?.status == .open)
+
+        // Same route in another physical window cannot inherit activity or a title.
+        route[b] = project
+        precondition(poll([b], activities: 0) == [.init(id: project, title: "", status: .open)])
+        precondition(poll([a], activities: 0) == [.init(id: project, title: "", status: .open)])
+        _ = poll([a])
+        route[a] = ids[5]
+        precondition(poll([a], activities: 0) == [.init(id: ids[5], title: "", status: .open)])
+        _ = poll([a])
+        navigated.insert(a)
+        precondition(poll([a]).isEmpty, "A switch during a control probe retires the earlier route")
+        navigated.remove(a)
+        precondition(poll([a], activities: 0).first?.status == .open)
+        _ = poll([a])
+        precondition(poll([]).isEmpty)
+        precondition(poll([a], activities: 0).first?.status == .open)
+        _ = poll([a])
+        route.removeValue(forKey: a)
+        precondition(poll([a]).isEmpty)
+        route[a] = ids[5]
+        precondition(poll([a], activities: 0).first?.status == .open)
+
+        // Mirrored windows deduplicate by the verified conversation, including a
+        // focused window with no activity evidence alongside an actively working one.
+        schedule = .init()
+        route[b] = route[a]; status[a] = .idle; status[b] = .cooking
+        let mirrored = poll([a, b])
+        precondition(mirrored.count == 1 && mirrored[0].status == .cooking)
+        precondition(poll([a]).first?.status == .idle)
+    }
+    #endif
+
     static func main() {
         let id = "11111111-1111-4111-8111-111111111111"
         func chatID(_ url: String) -> String? {
@@ -44,6 +155,19 @@ struct ClaudeChatStatusProof {
                      "Positive Stop evidence does not require a complete idle scan")
 
         #if AGENT_BOARD_DIRECT
+        checkWindowSchedule()
+        // Python validates code points and the serialized receipt has a byte limit.
+        // Combining marks all belong to one Swift Character and must still be bounded.
+        let combining = "A" + String(repeating: "\u{301}", count: 100_000)
+        precondition(ClaudeChatStatus.displayTitle(from: combining).unicodeScalars.count == 160)
+        let maxID = "project:chan_" + String(repeating: "x", count: 120)
+            + ":thread:cmsg_" + String(repeating: "a", count: 120)
+        let largestTitle = ClaudeChatStatus.displayTitle(from: String(repeating: "\u{1}", count: 161))
+        let maxRows = (0..<DesktopChatAccessibilityReader.Profile.claude.windowLimit).map { _ in
+            ["id": maxID, "title": largestTitle, "status": "cooking"]
+        }
+        let encoded = try! JSONSerialization.data(withJSONObject: ["observed_at": 1.0, "chats": maxRows])
+        precondition(maxRows.count > 4 && maxRows.count <= 64 && encoded.count < 65_536)
         let channel = "chan_example1"
         let thread = "cmsg_example2"
         let key = "project:" + channel + ":thread:" + thread

@@ -186,12 +186,12 @@ enum ClaudeChatStatus {
     }
 
     static func displayTitle(from pageTitle: String?) -> String {
-        var title = String((pageTitle ?? "").prefix(200)).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        var title = String((pageTitle ?? "").unicodeScalars.prefix(200)).split(whereSeparator: \.isWhitespace).joined(separator: " ")
         for suffix in [" - Claude", " – Claude"] where title.hasSuffix(suffix) {
             title.removeLast(suffix.count)
             break
         }
-        return title.isEmpty || title == "Claude" ? "Claude chat" : String(title.prefix(160))
+        return title.isEmpty || title == "Claude" ? "Claude chat" : String(title.unicodeScalars.prefix(160))
     }
 
     static func classify(composer: Bool, stop: Bool, responding: Bool, send: Bool,
@@ -244,7 +244,7 @@ final class DesktopChatAccessibilityReader {
                   chatID: ClaudeChatStatus.chatID(from:), displayTitle: ClaudeChatStatus.displayTitle(from:),
                   fallbackTitle: "Claude chat", composerLabels: ["Write your prompt to Claude"],
                   stopLabels: ["Stop response"], idleLabels: ["Send", "Send message", "Use voice mode"],
-                  responseLabels: ["Claude is responding"], windowLimit: 4, searchNestedWebAreas: false,
+                  responseLabels: ["Claude is responding"], windowLimit: 32, searchNestedWebAreas: false,
                   shellIdentity: nil)
         }
     }
@@ -451,6 +451,83 @@ final class DesktopChatAccessibilityReader {
         let id: String
     }
 
+    /// Rotate both stages independently. Never publish a window until its active route
+    /// was verified during this pass. Preserve a title only for that same window and route.
+    struct WindowSamples {
+        typealias Reading = ClaudeChatStatus.Reading
+        private struct Sample {
+            let reading: Reading
+            let observed: TimeInterval
+        }
+        private var samples: [String: Sample] = [:]
+        private var lastIdentity: [String: UInt64] = [:]
+        private var lastActivity: [String: UInt64] = [:]
+        private var sequence: UInt64 = 0
+
+        private func ordered(_ keys: [String], by last: [String: UInt64]) -> [String] {
+            keys.enumerated().sorted { a, b in
+                let first = last[a.element] ?? 0, second = last[b.element] ?? 0
+                return first == second ? a.offset < b.offset : first < second
+            }.map(\.element)
+        }
+
+        mutating func scan<Page>(windows: [String], now: () -> TimeInterval,
+                                 mayIdentify: () -> Bool, identify: (String) -> (Page, Reading)?,
+                                 startActivity: () -> Void, mayClassify: () -> Bool,
+                                 classify: (String, Page, Reading) -> Reading?) -> [Reading] {
+            let current = Set(windows)
+            samples = samples.filter { current.contains($0.key) }
+            lastIdentity = lastIdentity.filter { current.contains($0.key) }
+            lastActivity = lastActivity.filter { current.contains($0.key) }
+            var identified: [String: (Page, Reading)] = [:]
+            for key in ordered(windows, by: lastIdentity) {
+                guard mayIdentify() else { break }
+                sequence += 1
+                lastIdentity[key] = sequence
+                guard let (page, identity) = identify(key) else {
+                    samples.removeValue(forKey: key)
+                    continue
+                }
+                identified[key] = (page, identity)
+                if samples[key]?.reading.id != identity.id { samples.removeValue(forKey: key) }
+            }
+            startActivity()
+            for key in ordered(windows.filter { identified[$0] != nil }, by: lastActivity).prefix(4) {
+                guard mayClassify(), let (page, identity) = identified[key] else { break }
+                sequence += 1
+                lastActivity[key] = sequence
+                guard let reading = classify(key, page, identity), identity.id == reading.id else {
+                    // The route changed or became unreadable while inspecting its controls.
+                    identified.removeValue(forKey: key)
+                    samples.removeValue(forKey: key)
+                    continue
+                }
+                let named = Reading(id: reading.id, title: reading.title.isEmpty ? (samples[key]?.reading.title ?? "") : reading.title,
+                                    status: reading.status)
+                samples[key] = Sample(reading: named, observed: now())
+            }
+            let end = now()
+            var unique: [String: Reading] = [:]
+            for key in windows {
+                guard let (_, identity) = identified[key] else { continue }
+                let sample = samples[key]
+                let fresh = sample.map { end >= $0.observed && end - $0.observed <= 6 } ?? false
+                let row = Reading(id: identity.id,
+                                  title: identity.title.isEmpty ? (sample?.reading.title ?? "") : identity.title,
+                                  status: fresh ? (sample?.reading.status ?? .open) : .open)
+                if let prior = unique[row.id], prior.status == .cooking || (prior.status == .idle && row.status == .open) { continue }
+                unique[row.id] = row
+            }
+            return unique.values.sorted { $0.id < $1.id }
+        }
+    }
+
+    private final class ClaudeWindowSchedule: @unchecked Sendable {
+        let lock = NSLock()
+        var samples = WindowSamples()
+    }
+
+    private static let claudeSchedule = ClaudeWindowSchedule()
     // An AX window is an opaque object. Compare references by CFEqual rather
     // than treating a title, position, or pointer hash as a window identifier.
     private final class WindowTokens: @unchecked Sendable {
@@ -479,8 +556,12 @@ final class DesktopChatAccessibilityReader {
     }
 
     private static let windowTokens = WindowTokens()
+    private static let claudeWindowTokens = WindowTokens()
 
     private let deadline = ProcessInfo.processInfo.systemUptime + 2.2
+    private var phaseDeadline = TimeInterval.infinity
+    private var phaseRequests = Int.max
+    private var timeLimit: TimeInterval { min(deadline, phaseDeadline) }
     private var requests: Int
     private var projectAllowanceUsed = false
     private var readFailures = 0
@@ -489,8 +570,8 @@ final class DesktopChatAccessibilityReader {
     private var reservingVerification = false
     private let profile: Profile
     private var available: Bool {
-        requests > (reservingVerification ? 12 : 0)
-            && ProcessInfo.processInfo.systemUptime < deadline - (reservingVerification ? 0.20 : 0)
+        min(requests, phaseRequests) > (reservingVerification ? 12 : 0)
+            && ProcessInfo.processInfo.systemUptime < timeLimit - (reservingVerification ? 0.20 : 0)
     }
 
     init(profile: Profile) {
@@ -499,6 +580,7 @@ final class DesktopChatAccessibilityReader {
     }
 
     func scan() -> ClaudeChatStatus.Scan {
+        if profile.bundleID == "com.anthropic.claudefordesktop" { return scanClaudeWindows() }
         var readings: [String: ClaudeChatStatus.Reading] = [:]
         for app in NSRunningApplication.runningApplications(withBundleIdentifier: profile.bundleID).prefix(2) {
             guard available else { break }
@@ -529,7 +611,73 @@ final class DesktopChatAccessibilityReader {
         return .init(readings: readings.values.sorted { $0.id < $1.id }, diagnostics: diagnostics)
     }
 
+    private func scanClaudeWindows() -> ClaudeChatStatus.Scan {
+        let schedule = Self.claudeSchedule
+        schedule.lock.lock()
+        defer { schedule.lock.unlock() }
+        var windows: [String: AXUIElement] = [:]
+        var discoveryOrder: [String] = []
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: profile.bundleID).prefix(2) {
+            guard available, !app.isTerminated else { continue }
+            diagnostics.applications += 1
+            let application = "\(app.processIdentifier):\(app.launchDate?.timeIntervalSinceReferenceDate ?? -1)"
+            let root = AXUIElementCreateApplication(app.processIdentifier)
+            let listed = [element(root, .focusedWindow), element(root, .mainWindow)].compactMap { $0 }
+                + elements(root, .windows, limit: profile.windowLimit)
+            for window in listed {
+                guard windows.count < profile.windowLimit else { break }
+                let key = Self.claudeWindowTokens.token(for: window, application: application)
+                if windows.updateValue(window, forKey: key) == nil { discoveryOrder.append(key) }
+            }
+        }
+        diagnostics.windows = windows.count
+        // Reserve time for activity even when every attempted identity is slow. Each
+        // identity attempt advances the queue, including unreadable or ambiguous windows.
+        let identityDeadline = deadline - 1.2
+        requests = 4_800
+        let rows = schedule.samples.scan(windows: discoveryOrder, now: { ProcessInfo.processInfo.systemUptime },
+            mayIdentify: { self.requests > 0 && ProcessInfo.processInfo.systemUptime < identityDeadline },
+            identify: { key -> (AXUIElement, ClaudeChatStatus.Reading)? in
+                guard let window = windows[key] else { return nil }
+                self.phaseDeadline = min(identityDeadline, ProcessInfo.processInfo.systemUptime + (windows.count == 1 ? 0.7 : 0.18))
+                self.phaseRequests = 340
+                guard self.flag(window, .hidden) != true, let document = self.document(in: window),
+                      let id = document.project ?? document.chat else { return nil }
+                let title = document.project == nil ? self.readTitle(document.page) : ""
+                guard let identity = ClaudeChatStatus.exactReading(id: id, title: title, status: nil, currentID: {
+                    guard self.flag(document.page, .hidden) != true, let url = self.pageURL(of: document.page) else { return nil }
+                    return self.profile.chatID(url) ?? ClaudeChatStatus.projectThreadID(from: url)
+                }) else { return nil }
+                self.diagnostics.visibleWindows += 1
+                return (document.page, identity)
+            },
+            startActivity: {
+                self.diagnostics.requestLimitReached = self.requests == 0
+                self.phaseDeadline = self.deadline
+                self.phaseRequests = Int.max
+                self.requests = 900
+            },
+            mayClassify: { self.available },
+            classify: { key, page, identity in
+                guard let window = windows[key] else { return nil }
+                let project = identity.id.hasPrefix("project:")
+                return self.classify(window: window, application: "", document:
+                    (page, project ? nil : identity.id, project ? identity.id : nil, nil))
+            })
+        diagnostics.classifications = rows.count
+        diagnostics.deadlineReached = ProcessInfo.processInfo.systemUptime >= deadline
+        diagnostics.requestLimitReached = diagnostics.requestLimitReached || requests == 0
+        return .init(readings: rows, diagnostics: diagnostics)
+    }
+
+    private typealias Document = (page: AXUIElement, chat: String?, project: String?, shell: URL?)
+
     private func read(window: AXUIElement, application: String) -> ClaudeChatStatus.Reading? {
+        guard let document = document(in: window) else { return nil }
+        return classify(window: window, application: application, document: document)
+    }
+
+    private func document(in window: AXUIElement) -> Document? {
         var page: AXUIElement?
         var pageID: String?
         var projectID: String?
@@ -564,7 +712,13 @@ final class DesktopChatAccessibilityReader {
             }
             return false
         }
-        guard let page, !competingDocuments else { return nil }
+        guard let page, !competingDocuments, !isClaude || available else { return nil }
+        return (page, pageID, projectID, shellURL)
+    }
+
+    private func classify(window: AXUIElement, application: String, document: Document) -> ClaudeChatStatus.Reading? {
+        let (page, pageID, projectID, shellURL) = document
+        let isClaude = profile.bundleID == "com.anthropic.claudefordesktop"
         // Save enough budget for the same-page check even on an unusually large conversation.
         reservingVerification = isClaude
         defer { reservingVerification = false }
@@ -960,9 +1114,10 @@ final class DesktopChatAccessibilityReader {
     }
 
     private func budget(_ element: AXUIElement) -> Bool {
-        let remaining = deadline - ProcessInfo.processInfo.systemUptime
+        let remaining = timeLimit - ProcessInfo.processInfo.systemUptime
         guard available, remaining > 0.002 else { return false }
         requests -= 1
+        phaseRequests -= 1
         let result = AXUIElementSetMessagingTimeout(element, Float(min(0.12, remaining)))
         if result != .success { readFailures += 1 }
         return result == .success
