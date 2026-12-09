@@ -1084,7 +1084,7 @@ class BoardStore:
         for item in page[:HISTORY_PAGE_SIZE]:
             ident = item["id"]
             unique = item["legacy_count"] <= 1
-            current_title = item["visit_title"] if item["visited_at"] == item["last_seen"] else None
+            current_title = item["visit_title"] if unique and item["visited_at"] == item["last_seen"] else None
             default_title = "Saved chat"
             if ident.startswith("project:"):
                 default_title = "Claude project thread" if ":thread:" in ident else "Claude project"

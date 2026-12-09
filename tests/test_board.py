@@ -48,6 +48,7 @@ class BoardWorkflowTests(unittest.TestCase):
         self.assertEqual(visited["title"],"Name from the visible window")
         self.assertTrue(visited["reviewed"])
         self.store.apply([dict(row,project_scope="b"*64,title="Private second scope",updated_at=self.at+6)])
+        self.store.record_desktop_visits([("claude",identity,"Visible name after scope switched",self.at+7)])
         ambiguous, = self.store.saved_desktop_archive(include_rows=True)["rows"]
         self.assertEqual(ambiguous["title"],"Claude project thread")
         self.assertIsNone(ambiguous["project"])
