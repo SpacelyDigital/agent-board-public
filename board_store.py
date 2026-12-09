@@ -374,6 +374,7 @@ class BoardStore:
             if obs is None:
                 continue
             previous = db.execute("SELECT * FROM sessions WHERE key=?", (obs["key"],)).fetchone()
+            resolved_thread = source.get("_project_thread_resolved") is True and source.get("metadata_only") is True
             if previous is None:
                 if source.get("discovery_eligible") is False:
                     continue
@@ -388,7 +389,11 @@ class BoardStore:
                     continue
             # Routing is decided by the source. A later valid Desktop
             # mapping can move an ordinary chat back to the main board.
-            if source.get("background_reason"):
+            if previous and resolved_thread:
+                # Apply this route only when fresh resolution retires active
+                # work below. An unverified reply cannot reroute a Ready card.
+                pass
+            elif source.get("background_reason"):
                 reason = str(source["background_reason"])[:200]
                 if background.get(obs["key"]) != reason:
                     db.execute("""INSERT INTO background_sessions VALUES (?,?,?)
@@ -444,15 +449,39 @@ class BoardStore:
             rebased = bool(revision and prior_revision and not same_history_bytes
                            and revision["generation"] != prior_revision.get("generation"))
             project_observed = source.get("project_status_observed_at")
-            current_project_work = bool(previous and obs["provider"] == "claude"
+            fresh_project_status = bool(previous and obs["provider"] == "claude"
                 and source_extra.get("source_kind") == previous_extra.get("source_kind") == "project"
-                and source.get("confirmed_live") is True and source.get("metadata_only") is not True
-                and obs["status"] in ("cooking", "needs_you")
                 and self._finite_number(project_observed)
                 and 0 <= now - project_observed <= 35
                 and project_observed >= max(previous["observed_at"],
                                             self._observed_at.get(obs["key"], 0),
                                             observed.get(obs["key"], 0)))
+            channel = source_extra.get("project_channel_id")
+            thread = source_extra.get("project_thread_id")
+            awaiting_resolution = (previous and previous["status"] in ("cooking", "needs_you", "disconnected")
+                                   and background.get(obs["key"]) != "resolved_project_thread")
+            if (resolved_thread and fresh_project_status and same_project
+                    and previous_extra.get("project_role") == "thread"
+                    and isinstance(channel, str) and isinstance(thread, str)
+                    and obs["id"] == f"project:{channel}:thread:{thread}"
+                    and obs["status"] == "disconnected" and awaiting_resolution):
+                # Resolution closes the outstanding work. Keep the previous
+                # event, review and snooze identities until real work resumes.
+                # The prior work can be disconnected after a partial scan.
+                for field in ("attention_since", "preview", "preview_kind", "preview_at"):
+                    previous_extra.pop(field, None)
+                db.execute("UPDATE sessions SET status=?,detail=?,started_at=NULL,extra=?,observed_at=? WHERE key=?",
+                           (obs["status"], obs["detail"], json.dumps(previous_extra), now, obs["key"]))
+                reason = "resolved_project_thread"
+                if background.get(obs["key"]) != reason:
+                    db.execute("""INSERT INTO background_sessions VALUES (?,?,?)
+                        ON CONFLICT(key) DO UPDATE SET reason=excluded.reason""", (obs["key"], reason, now))
+                    background[obs["key"]] = reason
+                observed[obs["key"]] = now
+                continue
+            current_project_work = (fresh_project_status and source.get("confirmed_live") is True
+                                    and source.get("metadata_only") is not True
+                                    and obs["status"] in ("cooking", "needs_you"))
             if current_project_work and obs["updated_at"] < previous["updated_at"]:
                 # Project last_reply_at describes a message, not when work
                 # resumed or a live prompt appeared. A bounded fresh status

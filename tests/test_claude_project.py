@@ -48,6 +48,7 @@ class FakeClient:
 
 def root(**fields):
     return {"id": THREAD, "has_thread": True, "thread_status": "needs_input",
+            "channel_id": CHANNEL, "thread_root_id": THREAD,
             "thread_any_session_working": False, "thread_waits_on_live_prompt": False,
             "has_unread": True, "created_at": NOW - 10000, "last_reply_at": NOW - 10,
             "reply_count": "5", "thread_preview": "Choose the final layout", **fields}
@@ -60,8 +61,8 @@ def reply(**fields):
 
 
 class ClaudeProjectTests(unittest.TestCase):
-    def collect(self, client, tracked=(), previous=None):
-        rows, health = _collect(NOW, NOW - 3600, set(tracked), previous or {}, client)
+    def collect(self, client, tracked=(), previous=None, *, now=NOW):
+        rows, health = _collect(now, NOW - 3600, set(tracked), previous or {}, client)
         return {row["id"]: row for row in rows}, health
 
     def test_coordinator_uses_own_status_while_child_is_done(self):
@@ -268,18 +269,21 @@ class ClaudeProjectTests(unittest.TestCase):
         self.assertEqual(original[TASK]["_completion_verified_at"], NOW)
         client.messages[0]["id"] = "cmsg_different_reply123"
         previous = original
-        calls = len([path for path in client.calls if "/threads/" in path])
+        def reply_reads():
+            return sum("/threads/" in path and parse_qs(urlsplit(path).query).get("limit") == ["100"]
+                       for path in client.calls)
+        calls = reply_reads()
         for elapsed in (15, 30, 45, 59.99):
             rows, _ = _collect(NOW + elapsed, NOW - 3600, {TASK}, previous, client)
             previous = {row["id"]: row for row in rows}
             self.assertEqual(previous[TASK]["event_id"], original[TASK]["event_id"])
             self.assertEqual(previous[TASK]["_completion_verified_at"], NOW)
-            self.assertEqual(len([path for path in client.calls if "/threads/" in path]), calls)
+            self.assertEqual(reply_reads(), calls)
         rows, _ = _collect(NOW + 60, NOW - 3600, {TASK}, previous, client)
         refreshed = {row["id"]: row for row in rows}
         self.assertNotEqual(refreshed[TASK]["event_id"], original[TASK]["event_id"])
         self.assertEqual(refreshed[TASK]["_completion_verified_at"], NOW + 60)
-        self.assertGreater(len([path for path in client.calls if "/threads/" in path]), calls)
+        self.assertGreater(reply_reads(), calls)
 
     def test_failed_expired_or_future_proof_cannot_renew_cached_completion(self):
         for status in ("idle", "resolved"):
@@ -325,6 +329,266 @@ class ClaudeProjectTests(unittest.TestCase):
             self.assertEqual(after["reviewed_event"], before["event_id"])
             self.assertFalse(after["notification_eligible"])
             store.close()
+
+    def test_resolved_without_reply_demotes_saved_live_status_and_preserves_acknowledgements(self):
+        for status, preference in (("needs_input", None), ("needs_input", "reviewed"),
+                                   ("needs_input", "snoozed"), ("working", None)):
+            with self.subTest(status=status, preference=preference), tempfile.TemporaryDirectory() as folder:
+                clock = [NOW - 3600]
+                with patch("board_store.time.time", side_effect=lambda: clock[0]):
+                    path = Path(folder) / "board.sqlite3"
+                    store = BoardStore(path)
+                    try:
+                        client = FakeClient(thread=root(thread_status=status,
+                            thread_any_session_working=status == "working",
+                            thread_waits_on_live_prompt=status == "needs_input"))
+                        before, health = self.collect(client)
+                        self.assertTrue(health["available"])
+                        clock[0] = NOW
+                        store.apply([before[TASK]], clock[0])
+                        original = store.get("claude:" + TASK)
+                        self.assertEqual(original["status"], "cooking" if status == "working" else "needs_you")
+                        if preference == "reviewed":
+                            store.review(original["key"], original["event_id"])
+                        elif preference == "snoozed":
+                            store.snooze(original["key"], original["event_id"], now=clock[0])
+                        acknowledged = store.get(original["key"])
+                        client.thread.update(thread_status="resolved", thread_any_session_working=False,
+                                             thread_waits_on_live_prompt=True)
+                        self.assertEqual(client.messages, [], "Resolving does not invent an assistant reply")
+                        for at, previous in ((NOW + 1, before), (NOW + 2, None)):
+                            if previous is None:
+                                store.close()
+                                store = BoardStore(path)
+                            clock[0] = at
+                            resolved, health = self.collect(client, (TASK,), previous, now=at)
+                            self.assertTrue(health["available"])
+                            self.assertEqual(resolved[TASK]["status"], "disconnected")
+                            self.assertFalse(resolved[TASK]["pending_review"])
+                            self.assertNotIn("_completion_reply_id", resolved[TASK])
+                            store.apply([resolved[TASK]], at)
+                            current = store.get(original["key"])
+                            self.assertEqual(current["status"], "disconnected")
+                            self.assertEqual(current["event_id"], original["event_id"])
+                            self.assertEqual(current["reviewed_event"], acknowledged["reviewed_event"])
+                            self.assertEqual(current["reviewed_at"], acknowledged["reviewed_at"])
+                            self.assertEqual(current["snoozed_until"], acknowledged["snoozed_until"])
+                            self.assertFalse(current["notification_eligible"])
+                            snapshot = store.snapshot()
+                            self.assertEqual([item["id"] for section in ("sessions", "history", "background")
+                                              for item in snapshot[section]], [TASK])
+                            self.assertEqual(snapshot["counts"]["needs_you"], 0)
+                            self.assertEqual(snapshot["counts"]["cooking"], 0)
+                            self.assertEqual(snapshot["counts"]["ready"], 0)
+                            self.assertEqual([item["id"] for item in snapshot["background"]], [TASK])
+                            self.assertEqual(snapshot["sessions"], [])
+                            self.assertEqual(snapshot["history"], [])
+                            self.assertEqual(current["placement_override"], "auto")
+                        # A later active worker wins even while the resolved
+                        # label and old live-prompt flag have not changed yet.
+                        clock[0] = NOW + 3
+                        client.thread["thread_any_session_working"] = True
+                        resumed, _ = self.collect(client, (TASK,), resolved, now=clock[0])
+                        self.assertEqual(resumed[TASK]["status"], "cooking")
+                        store.apply([resumed[TASK]], clock[0])
+                        current = store.get(original["key"])
+                        self.assertEqual(current["status"], "cooking")
+                        self.assertFalse(current["notification_eligible"])
+                        self.assertEqual(store.snapshot()["counts"]["cooking"], 1)
+                        self.assertEqual([item["id"] for item in store.snapshot()["sessions"]], [TASK])
+                        self.assertEqual(store.snapshot()["background"], [])
+                        # Replaying the preceding resolution must not stop the
+                        # new work, although its timestamp is still recent.
+                        store.apply([resolved[TASK]], NOW + 4)
+                        self.assertEqual(store.get(original["key"])["status"], "cooking")
+                    finally:
+                        store.close()
+
+    def test_resolution_after_unavailable_moves_to_background_without_rewriting_event_or_repeated_writes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            clock = [NOW - 3600]
+            with patch("board_store.time.time", side_effect=lambda: clock[0]):
+                path = Path(folder) / "board.sqlite3"
+                store = BoardStore(path)
+                try:
+                    client = FakeClient(thread=root(thread_status="needs_input",
+                                                   thread_waits_on_live_prompt=True))
+                    first, _ = self.collect(client)
+                    clock[0] = NOW
+                    store.apply([first[TASK]], NOW)
+                    key = "claude:" + TASK
+                    self.assertEqual(store.get(key)["status"], "needs_you")
+                    store.close()
+                    store = BoardStore(path)
+                    clock[0] = NOW + 1
+                    store.mark_unavailable("claude", "Waiting for project status after restart.",
+                                           source_kind="project")
+                    unavailable = store.get(key)
+                    self.assertEqual(unavailable["status"], "disconnected")
+                    self.assertEqual([item["id"] for item in store.snapshot()["sessions"]], [TASK])
+                    self.assertEqual(store.snapshot()["background"], [])
+                    client.thread.update(thread_status="resolved", thread_any_session_working=False,
+                                         thread_waits_on_live_prompt=True)
+                    clock[0] = NOW + 2
+                    resolved, health = self.collect(client, (TASK,), now=clock[0])
+                    self.assertTrue(health["available"])
+                    self.assertNotIn("_completion_reply_id", resolved[TASK])
+                    store.apply([resolved[TASK]], clock[0])
+                    current = store.get(key)
+                    self.assertEqual(current["status"], "disconnected")
+                    self.assertEqual(current["detail"], resolved[TASK]["detail"])
+                    self.assertIn("resolved", current["detail"])
+                    self.assertEqual(current["event_id"], unavailable["event_id"])
+                    self.assertFalse(current["notification_eligible"])
+                    self.assertEqual(current["placement_override"], "auto")
+                    snapshot = store.snapshot()
+                    self.assertEqual(snapshot["sessions"], [])
+                    self.assertEqual([item["id"] for item in snapshot["background"]], [TASK])
+                    self.assertEqual(snapshot["history"], [])
+                    self.assertEqual(snapshot["counts"]["ready"], 0)
+                    initial_changes = store._db.total_changes
+                    wal = Path(str(path) + "-wal")
+                    initial_wal = wal.stat().st_size
+                    for elapsed in range(3, 62):
+                        clock[0] = NOW + elapsed
+                        resolved, health = self.collect(client, (TASK,), resolved, now=clock[0])
+                        self.assertTrue(health["available"])
+                        store.apply([resolved[TASK]], clock[0])
+                    self.assertEqual(store._db.total_changes, initial_changes)
+                    self.assertEqual(wal.stat().st_size, initial_wal)
+                    self.assertEqual(store.get(key)["event_id"], unavailable["event_id"])
+                    self.assertEqual([item["id"] for item in store.snapshot()["background"]], [TASK])
+                finally:
+                    store.close()
+
+    def test_exact_resolved_root_overrides_stale_active_timeline_and_demotes_saved_status(self):
+        exact_path = f"/v1/code/channels/{CHANNEL}/threads/{THREAD}?limit=1"
+        for status in ("needs_input",):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as folder:
+                with patch("board_store.time.time", return_value=NOW - 3600):
+                    store = BoardStore(Path(folder) / "board.sqlite3")
+                try:
+                    client = FakeClient(thread=root(thread_status=status,
+                        thread_any_session_working=status == "working",
+                        thread_waits_on_live_prompt=status == "needs_input"))
+                    previous, _ = self.collect(client)
+                    store.apply([previous[TASK]], NOW)
+                    original = store.get("claude:" + TASK)
+                    exact = dict(client.thread, thread_status="resolved", thread_any_session_working=False,
+                                 thread_waits_on_live_prompt=True)
+                    original_get = client.get
+
+                    def get(path):
+                        response = original_get(path)
+                        return {"data": [exact], "next_cursor": ""} if path == exact_path else response
+
+                    client.get = get
+                    client.calls.clear()
+                    current, health = self.collect(client, (TASK,), previous, now=NOW + 1)
+                    self.assertTrue(health["available"])
+                    self.assertEqual(client.calls.count(exact_path), 1, "The current root must be checked once")
+                    self.assertEqual(current[TASK]["status"], "disconnected")
+                    self.assertNotIn("_completion_reply_id", current[TASK])
+                    self.assertFalse(current[TASK]["pending_review"])
+                    store.apply([current[TASK]], NOW + 1)
+                    saved = store.get(original["key"])
+                    self.assertEqual(saved["status"], "disconnected")
+                    self.assertEqual(saved["event_id"], original["event_id"])
+                    self.assertFalse(saved["notification_eligible"])
+                    snapshot = store.snapshot()
+                    self.assertEqual(snapshot["sessions"], [])
+                    self.assertEqual([item["id"] for item in snapshot["background"]], [TASK])
+                    self.assertEqual(snapshot["counts"]["ready"], 0)
+                finally:
+                    store.close()
+
+    def test_failed_exact_root_refresh_cannot_resolve_or_reroute_saved_active_status(self):
+        exact_path = f"/v1/code/channels/{CHANNEL}/threads/{THREAD}?limit=1"
+        cases = ((status, failure) for status in ("needs_input", "working")
+                 for failure in ("unavailable", "wrong_channel", "wrong_thread"))
+        for status, failure in cases:
+            with self.subTest(status=status, failure=failure), tempfile.TemporaryDirectory() as folder:
+                with patch("board_store.time.time", return_value=NOW - 3600):
+                    store = BoardStore(Path(folder) / "board.sqlite3")
+                try:
+                    client = FakeClient(thread=root(thread_status=status,
+                        thread_any_session_working=status == "working",
+                        thread_waits_on_live_prompt=status == "needs_input"))
+                    previous, _ = self.collect(client)
+                    store.apply([previous[TASK]], NOW)
+                    original = store.get("claude:" + TASK)
+                    # The timeline is not the authoritative root receipt.
+                    client.thread.update(thread_status="resolved", thread_any_session_working=False,
+                                         thread_waits_on_live_prompt=True)
+                    if failure == "unavailable":
+                        client.fail.add(exact_path)
+                    else:
+                        wrong_identity = dict(client.thread)
+                        if failure == "wrong_channel":
+                            wrong_identity["channel_id"] = "chan_other123456"
+                        else:
+                            wrong_identity["thread_root_id"] = "cmsg_other123456"
+                        original_get = client.get
+
+                        def get(path):
+                            response = original_get(path)
+                            return {"data": [wrong_identity], "next_cursor": ""} if path == exact_path else response
+
+                        client.get = get
+                    client.calls.clear()
+                    current, health = self.collect(client, (TASK,), previous, now=NOW + 1)
+                    self.assertEqual(client.calls.count(exact_path), 1)
+                    self.assertFalse(health["available"])
+                    self.assertIn(TASK, current)
+                    self.assertTrue(current[TASK]["metadata_only"])
+                    store.apply([current[TASK]], NOW + 1)
+                    saved = store.get(original["key"])
+                    self.assertEqual(saved["status"], original["status"])
+                    self.assertEqual(saved["event_id"], original["event_id"])
+                    self.assertEqual(saved["reviewed_event"], original["reviewed_event"])
+                    self.assertEqual(saved["notification_eligible"], original["notification_eligible"])
+                    snapshot = store.snapshot()
+                    self.assertEqual([item["id"] for item in snapshot["sessions"]], [TASK])
+                    self.assertEqual(snapshot["background"], [])
+                    self.assertEqual(snapshot["counts"]["ready"], 0)
+                finally:
+                    store.close()
+
+    def test_unverified_resolution_preserves_existing_verified_ready_and_its_preferences(self):
+        for preference in (None, "reviewed", "snoozed"):
+            with self.subTest(preference=preference), tempfile.TemporaryDirectory() as folder:
+                clock = [NOW - 3600]
+                with patch("board_store.time.time", side_effect=lambda: clock[0]):
+                    path = Path(folder) / "board.sqlite3"
+                    store = BoardStore(path)
+                    try:
+                        client = self.idle_reply_client()
+                        first, _ = self.collect(client)
+                        clock[0] = NOW
+                        store.apply([first[TASK]], NOW)
+                        original = store.get("claude:" + TASK)
+                        if preference == "reviewed":
+                            store.review(original["key"], original["event_id"])
+                        elif preference == "snoozed":
+                            store.snooze(original["key"], original["event_id"], now=NOW)
+                        acknowledged = store.get(original["key"])
+                        client.thread.update(thread_status="resolved", thread_waits_on_live_prompt=True)
+                        client.messages.clear()
+                        for at in (NOW + 1, NOW + 2):
+                            clock[0] = at
+                            unknown, _ = self.collect(client, (TASK,), now=at)
+                            self.assertEqual(unknown[TASK]["status"], "disconnected")
+                            self.assertNotIn("_completion_reply_id", unknown[TASK])
+                            store.apply([unknown[TASK]], at)
+                            current = store.get(original["key"])
+                            for field in ("status", "event_id", "preview", "preview_kind", "project_reply_id",
+                                          "reviewed_event", "reviewed_at", "snoozed_until", "notification_eligible"):
+                                self.assertEqual(current[field], acknowledged[field], field)
+                            self.assertEqual(current["status"], "ready")
+                            store.close()
+                            store = BoardStore(path)
+                    finally:
+                        store.close()
 
     def test_legacy_resolved_review_baselines_once_including_build66_intermediate_binding(self):
         for intermediate in ("legacy", "build66", "working"):

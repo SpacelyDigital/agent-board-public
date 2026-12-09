@@ -32,6 +32,7 @@ MAX_RESPONSE = 4 * 1024 * 1024
 POLL_SECONDS = 15
 COMPLETION_CACHE_SECONDS = 60
 FETCH_TIMEOUT = 30
+THREAD_STATUS_CHECKS_PER_CHANNEL = 4
 _CHANNEL = re.compile(r"^chan_[A-Za-z0-9_]{6,120}$")
 _SESSION = re.compile(r"^cse_[A-Za-z0-9_]{6,120}$")
 _MESSAGE = re.compile(r"^cmsg_[A-Za-z0-9_]{6,120}$")
@@ -142,6 +143,16 @@ def _thread_status(root: dict) -> tuple[str, str]:
     if status == "needs_input":
         return "needs_you", "This project thread needs your input."
     return "disconnected", "This project thread is idle; completion is unconfirmed."
+
+
+def _exact_thread_root(client: _Client, channel_id: str, thread_id: str) -> dict:
+    page = client.get(f"/v1/code/channels/{channel_id}/threads/{thread_id}?limit=1")
+    matches = [root for root in _rows(page) if root.get("id") == thread_id]
+    if (len(matches) != 1 or matches[0].get("channel_id") != channel_id
+            or matches[0].get("thread_root_id") != thread_id
+            or matches[0].get("thread_status") not in ("idle", "resolved", "working", "needs_input")):
+        raise ProjectUnavailable("Claude returned an unsupported project thread status.")
+    return matches[0]
 
 
 def _event_id(ident: str, status: str, values: list[Any]) -> str:
@@ -423,6 +434,25 @@ def _collect(now: float, cutoff: float, tracked_ids: set[str], previous: dict[st
         # Already tracked tasks remain addressable even when older than the
         # bounded timeline page. Fetch their own root instead of importing history.
         prefix = ident + ":thread:"
+        # A timeline can retain an old prompt after the exact thread resolves.
+        # Refresh tracked attention and resolution candidates before applying
+        # either state. Give the least recently checked candidates priority.
+        candidates = sorted((thread for thread, root in roots.items()
+                             if prefix + thread in tracked_ids
+                             and _thread_status(root)[0] in ("needs_you", "ready")),
+                            key=lambda thread: (previous.get(prefix + thread, {}).get("_root_checked_at", 0),
+                                                -_timestamp(roots[thread].get("last_reply_at")), thread))
+        checked: dict[str, float] = {}
+        pending_checks = set(candidates)
+        for thread_id in candidates[:THREAD_STATUS_CHECKS_PER_CHANNEL]:
+            checked[thread_id] = now
+            try:
+                roots[thread_id] = _exact_thread_root(client, channel_id, thread_id)
+                pending_checks.remove(thread_id)
+            except ProjectUnavailable as error:
+                failures.append(str(error))
+        # A failed exact read leaves the timeline entry available for display,
+        # but it cannot establish a new lifecycle state or move the card.
         for tracked in tracked_ids:
             if not tracked.startswith(prefix):
                 continue
@@ -430,10 +460,7 @@ def _collect(now: float, cutoff: float, tracked_ids: set[str], previous: dict[st
             if thread_id in roots or not _MESSAGE.fullmatch(thread_id):
                 continue
             try:
-                page = client.get(f"/v1/code/channels/{channel_id}/threads/{thread_id}?limit=1")
-                root = next((r for r in _rows(page) if r.get("id") == thread_id), None)
-                if root:
-                    roots[thread_id] = root
+                roots[thread_id] = _exact_thread_root(client, channel_id, thread_id)
             except ProjectUnavailable as error:
                 failures.append(str(error))
         for thread_id, root in roots.items():
@@ -443,7 +470,8 @@ def _collect(now: float, cutoff: float, tracked_ids: set[str], previous: dict[st
             updated = _timestamp(root.get("last_reply_at")) or _timestamp(root.get("created_at"))
             completion = {}
             old = previous.get(task_id, {})
-            revision = _idle_reply_revision(root)
+            awaiting_status = thread_id in pending_checks
+            revision = None if awaiting_status else _idle_reply_revision(root)
             if revision is not None and (task_id in tracked_ids or unread or updated >= cutoff):
                 verified_at = old.get("_completion_verified_at")
                 fresh_proof = (isinstance(verified_at, (int, float)) and not isinstance(verified_at, bool)
@@ -463,7 +491,7 @@ def _collect(now: float, cutoff: float, tracked_ids: set[str], previous: dict[st
                     status, detail = "ready", "Claude finished responding in this project thread."
             unverified_resolved = status == "ready" and not completion
             if unverified_resolved:
-                status, detail = "disconnected", "This project thread is resolved; its latest reply has not been verified."
+                status, detail = "disconnected", "This project thread is resolved."
             discovery = status in ("cooking", "needs_you") or (status == "ready" and
                         (unread or (bool(completion) and updated >= cutoff)))
             # The board begins tracking project tasks at activation. An older
@@ -496,8 +524,16 @@ def _collect(now: float, cutoff: float, tracked_ids: set[str], previous: dict[st
             row = _base(channel, task_id, status, detail, updated, token, title + " · " + caption, thread_id)
             row.update(pending_review=status == "ready" and unread,
                        discovery_eligible=discovery or older_thread)
+            if thread_id in checked or "_root_checked_at" in old:
+                row["_root_checked_at"] = checked.get(thread_id, old.get("_root_checked_at"))
+            if awaiting_status:
+                row.update(metadata_only=True, discovery_eligible=False,
+                           background_routing_uncertain=True)
+                result.append(row)
+                continue
             if unverified_resolved:
                 row["metadata_only"] = True
+                row["_project_thread_resolved"] = True
             if older_thread:
                 row["background_reason"] = "older_project_thread"
             if completion:
@@ -522,6 +558,7 @@ def _collect(now: float, cutoff: float, tracked_ids: set[str], previous: dict[st
         # is independent work and remains visible. Manual placement is applied
         # later by BoardStore, without deleting either row or acknowledgements.
         current_tasks = [row for row in result if row.get("project_role") == "thread"
+                         and row.get("metadata_only") is not True
                          and not row.get("background_reason")
                          and row["status"] in ("cooking", "needs_you", "ready")]
         if coordinator:
@@ -543,7 +580,7 @@ def _collect(now: float, cutoff: float, tracked_ids: set[str], previous: dict[st
                 if current_tasks:
                     coordinator["background_reason"] = "project_overview"
                     coordinator["discovery_eligible"] = True
-                elif failures:
+                elif failures or pending_checks:
                     # A failed task read cannot prove the prior overlap ended.
                     # Keep an existing stored route until a healthy scan can
                     # confirm fallback, including immediately after restart.
@@ -605,7 +642,7 @@ class ClaudeProjectSource:
             previous = {row["id"]: {k: row[k] for k in ("event_id", "preview", "preview_kind", "preview_at",
                                                        "_overlap_activity_at", "_coordinator_bound_to_thread",
                                                        "_idle_reply_revision", "_completion_reply_id",
-                                                       "_completion_verified_at") if k in row}
+                                                       "_completion_verified_at", "_root_checked_at") if k in row}
                         for row in self._observations}
             try:
                 self._observations, self._health = _fetch(now, cutoff, self.tracked_ids, previous)
