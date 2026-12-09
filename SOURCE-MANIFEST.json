@@ -108,8 +108,8 @@
     },
     {
       "path": "board_store.py",
-      "bytes": 81263,
-      "sha256": "c3bc773981dca7416bfb99fd6192bf982685344b1281a3bc37b154b265a922f1",
+      "bytes": 81480,
+      "sha256": "d5e9ac24f57c810fc05ff7f533d5accf87ebdda7e1c2d32de8bc6cecf567a69c",
       "mode": 420
     },
     {
@@ -462,8 +462,8 @@
     },
     {
       "path": "server.py",
-      "bytes": 110291,
-      "sha256": "52d2c9f8971d8d65cce007204974d8d210453caf261784f62b644f1d861d9ded",
+      "bytes": 114765,
+      "sha256": "02c7309bd2534869fb78fc9435f631e56cc2272c4309a8d58b8454d5870ab54d",
       "mode": 420
     },
     {
@@ -948,14 +948,14 @@
     },
     {
       "path": "tests/test_claude.py",
-      "bytes": 85738,
-      "sha256": "5b166f9a73bf4f4fb91868dce50c68aaaea26fe999178230958e10c3ab900bf3",
+      "bytes": 86637,
+      "sha256": "95de41b915e3ab951a3c5ac0257b01f0d77d2fac55844e041810af5a7255acfc",
       "mode": 420
     },
     {
       "path": "tests/test_claude_desktop_chats.py",
-      "bytes": 26379,
-      "sha256": "3fecc6eda9576da4d7894cad9ddc5c8b58253b87e69fff20ac3222587994d009",
+      "bytes": 29449,
+      "sha256": "62592d82a7a33e34da7b2c8a15e7fc11f78e7bef27a182417a3028f2f186ef47",
       "mode": 420
     },
     {
