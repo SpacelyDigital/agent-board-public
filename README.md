@@ -6,13 +6,13 @@ Agent Board shows which coding chats are working, waiting for input or ready to 
 
 The direct Mac edition monitors local Codex and Claude Code sessions. With Accessibility permission, it can show activity in visible Claude and ChatGPT desktop windows that expose an exact conversation link. It can also show an active visible Claude project thread and local Codex usage when the source reports it. The Store edition uses read-only grants to the selected coding-session folders. Both editions run on Apple silicon with macOS 13 or later.
 
-[Direct build 96](https://github.com/SpacelyDigital/agent-board-public/releases/tag/full-0.2.5-build96-candidate) is a Developer ID signed, notarized candidate. [Coding build 97](https://github.com/SpacelyDigital/agent-board-public/releases/tag/coding-only-0.2.5-build97-preview) is an ad hoc Store engineering preview. Its package has not been delivered to TestFlight or submitted for review.
+[Direct build 100](https://github.com/SpacelyDigital/agent-board-public/releases/tag/full-0.2.5-build100-candidate) includes working status in the Claude Desktop split-pane project view. [Coding-only preview 101](https://github.com/SpacelyDigital/agent-board-public/releases/tag/coding-only-0.2.5-build101-preview) is the sandboxed Store engineering build. Both packages use this public source revision. The Store preview has a separate bundle identifier and has not been delivered to TestFlight or submitted for review.
 
 ## Rebuilding the public source
 
 Run `python3 prepare_source.py --verify .` to verify the checked-in source inventory. On an Apple silicon Mac, run `python3 bootstrap_build.py`, then run each build script with `.local/build-venv/bin/python`. Choose a fresh build number. `build_release.py --version 0.2.5 --build-number <n>` creates a direct preview. `build_store.py --preview --version 0.2.5 --bundle-id com.spacelydigital.agentboard --build-number <n> --support-strategy hidden --output build/store-preview-<n>` creates the coding-only preview.
 
-This export contains the local coding, desktop-window and quota readers. The signed release was built from a frozen workspace whose manifest also covered retired account code that the packager excluded. The public export has its own manifest. Original artifact checksums and the frozen manifest hash are recorded in [the artifact provenance](SIGNED-ARTIFACT-PROVENANCE.json). A rebuild from this tree carries the public manifest and its own signature.
+The release receipts record the public Git revision, its source manifest and the SHA-256 of each downloadable artifact. The archived direct build 96 and Store preview 97 used an earlier source freeze. Their separate checksums and original manifest hash are recorded in [the earlier artifact provenance](SIGNED-ARTIFACT-PROVENANCE.json).
 
 ## Historical shipping candidate, November 6, 2026
 

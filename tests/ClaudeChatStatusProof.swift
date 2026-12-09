@@ -68,6 +68,7 @@ struct ClaudeChatStatusProof {
             let role: String
             var name: String
             var children: [Control]
+            var enabled = true
             var hidden = false
             init(_ role: String, _ name: String = "", _ children: [Control] = []) {
                 self.role = role; self.name = name; self.children = children
@@ -86,7 +87,7 @@ struct ClaudeChatStatusProof {
             role: { $0.role }, excluded: { $0.hidden },
             namedGroup: { $0.name == $1 },
             workingText: { readStatuses.append($0); return $0.name == "Claude is working" },
-            composer: { $0.name == "Write your reply to Claude" }, children: { $0.children },
+            composer: { $0.name == "Write your reply to Claude" }, stopButton: { $0.name == "Stop" && $0.enabled }, children: { $0.children },
             available: { true })
         precondition(scan.working(in: root) && readStatuses.count == 1 && readStatuses[0] === status)
         panel.children.remove(at: 1)
@@ -120,6 +121,40 @@ struct ClaudeChatStatusProof {
         panel.children[0].children.remove(at: 2)
         input.hidden = true
         precondition(!scan.working(in: root) && previousReads == readStatuses.count)
+
+        // A split Browser layout reserves the named Threads group for a list.
+        // The selected reply owns its own transcript, status, footer and Stop.
+        input.hidden = false
+        let stop = Control("AXButton", "Stop")
+        let transcriptShell = Control("AXGroup", "", [Control("AXGroup"), messages])
+        let composerControls = Control("AXGroup", "", [input, stop])
+        let footer = Control("AXGroup", "", [latest, composerControls])
+        let main = Control("AXGroup", "", [transcriptShell, Control("AXGroup", "", [status]), Control("AXGroup"), footer])
+        let otherThreads = Control("AXGroup", "Threads", [Control("AXGroup")])
+        let external = Control("AXWebArea", "", [main])
+        let split = Control("AXWebArea", "", [otherThreads, external, main])
+        precondition(scan.reading(in: split, for: key, currentID: { key })?.status == .cooking)
+        precondition(!readStatuses.contains { $0 === fake })
+        split.children = [otherThreads, external]
+        precondition(!scan.working(in: split), "Embedded browser controls cannot belong to the project")
+        split.children.append(main)
+        stop.enabled = false
+        precondition(!scan.working(in: split), "An inactive Stop does not verify an unnamed panel")
+        stop.enabled = true
+        composerControls.children = [input]
+        split.children.insert(Control("AXGroup", "", [stop]), at: 0)
+        precondition(!scan.working(in: split), "A Stop in a different pane cannot verify the thread")
+        messages.children = [stop, fake]
+        precondition(!scan.working(in: split), "Status text or Stop in the transcript cannot verify the thread")
+        composerControls.children = [input, stop]
+        status.name = "Finished"
+        precondition(!scan.working(in: split), "An idle thread must not produce a signal")
+        status.name = "Claude is working"
+        main.children.append(Control("AXGroup", "", [latest, input, stop]))
+        precondition(!scan.working(in: split), "Two competing reply footers cannot verify a unique thread")
+        main.children.removeLast()
+        split.children = [otherThreads]
+        precondition(!scan.working(in: split), "Closing the thread clears local work evidence")
 
         let profile = DesktopChatAccessibilityReader.Profile.claude
         precondition(profile.composerLabels.contains("Write your prompt to Claude"))

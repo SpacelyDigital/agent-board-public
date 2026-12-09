@@ -246,12 +246,20 @@ final class DesktopChatAccessibilityReader {
 
     // Read only the structural branch that owns this thread's composer.
     // The scan never descends into the transcript, navigation or message text.
+    private struct ProjectPanelVisit<Element> {
+        let node: Element
+        let depth: Int
+        let parent: Element?
+        let outer: Element?
+    }
+
     struct ProjectPanel<Element> {
         let role: (Element) -> String?
         let excluded: (Element) -> Bool
         let namedGroup: (Element, String) -> Bool
         let workingText: (Element) -> Bool
         let composer: (Element) -> Bool
+        let stopButton: (Element) -> Bool
         let children: (Element) -> [Element]
         let available: () -> Bool
 
@@ -266,21 +274,36 @@ final class DesktopChatAccessibilityReader {
         }
 
         func working(in page: Element) -> Bool {
-            var queue = [(page, 0)]
-            var pos = 0
-            while pos < queue.count, pos < 96, available() {
-                let (node, depth) = queue[pos]
-                pos += 1
-                guard let type = role(node), structural(type), !excluded(node) else { continue }
-                if type == "AXGroup" && namedGroup(node, "Threads") { return panelIsWorking(node) }
-                guard depth < 22, type != "AXWebArea" || depth == 0,
-                      type != "AXGroup" || !namedGroup(node, "Thread messages") else { continue }
-                queue.append(contentsOf: children(node).reversed().map { ($0, depth + 1) })
+            // The expanded Browser layout puts the actual thread beside a
+            // separate Threads list. Start from the transcript landmark and
+            // try at most two enclosing branch points. An inner transcript
+            // wrapper can contain controls of its own but no reply footer.
+            var stack = [ProjectPanelVisit(node: page, depth: 0, parent: nil, outer: nil)]
+            var visited = 0
+            while visited < 128, available(), let visit = stack.popLast() {
+                visited += 1
+                let node = visit.node
+                guard let type = role(node), structural(type), !excluded(node),
+                      type != "AXWebArea" || visit.depth == 0 else { continue }
+                if type == "AXGroup" && namedGroup(node, "Thread messages") {
+                    if let parent = visit.parent, panelIsWorking(parent, requireStop: true) { return true }
+                    if let outer = visit.outer, panelIsWorking(outer, requireStop: true) { return true }
+                    continue
+                }
+                if type == "AXGroup" && namedGroup(node, "Threads") {
+                    if panelIsWorking(node, requireStop: false) { return true }
+                    continue
+                }
+                guard visit.depth < 22 else { continue }
+                let nested = children(node)
+                let parent = nested.count > 1 ? node : visit.parent
+                let outer = nested.count > 1 ? visit.parent : visit.outer
+                stack.append(contentsOf: nested.map { ProjectPanelVisit(node: $0, depth: visit.depth + 1, parent: parent, outer: outer) })
             }
             return false
         }
 
-        private func panelIsWorking(_ panel: Element) -> Bool {
+        private func panelIsWorking(_ panel: Element, requireStop: Bool) -> Bool {
             // Electron inserts groups that web accessibility views flatten.
             // Unwrap only a single-child structural path. Sibling branches
             // must still belong to this panel in transcript/status/footer order.
@@ -294,6 +317,7 @@ final class DesktopChatAccessibilityReader {
             var footer: Int?
             var input: Element?
             var inputIndex: Int?
+            var stopBranches: [Int] = []
             var statusBoxes: [(Int, Element)] = []
             for (index, branch) in branches.enumerated() {
                 var stack = [(branch, 0)]
@@ -311,6 +335,7 @@ final class DesktopChatAccessibilityReader {
                         footer = index
                         continue
                     }
+                    if requireStop && type == "AXButton" && stopButton(node) { stopBranches.append(index) }
                     if type == "AXTextArea" || type == "AXTextField" {
                         if composer(node) {
                             guard input == nil else { return false }
@@ -332,9 +357,10 @@ final class DesktopChatAccessibilityReader {
                 }
             }
             guard let messages, let footer, let inputIndex, let input, messages < footer, footer <= inputIndex,
-                  available(), composer(input) else { return false }
+                  (!requireStop || (messages == 0 && footer == inputIndex && footer == branches.count - 1
+                                    && stopBranches == [inputIndex])), available(), composer(input) else { return false }
             let statuses = statusBoxes.filter { $0.0 > messages && $0.0 < footer }
-            guard statuses.count == 1 else { return false }
+            guard statuses.count == 1, !requireStop || statuses[0].0 == messages + 1 else { return false }
             return workingText(statuses[0].1) && available()
         }
     }
@@ -404,6 +430,7 @@ final class DesktopChatAccessibilityReader {
 
     private let deadline = ProcessInfo.processInfo.systemUptime + 2.2
     private var requests: Int
+    private var projectAllowanceUsed = false
     private var readFailures = 0
     private var diagnostics = ClaudeChatStatus.Diagnostics()
     private var scanningControls = false
@@ -478,6 +505,12 @@ final class DesktopChatAccessibilityReader {
         }
         guard let page else { return nil }
         if let projectID {
+            // Only the first exact project route gets the additional budget
+            // for nested split layouts. The 2.2s deadline covers all windows.
+            if !projectAllowanceUsed {
+                projectAllowanceUsed = true
+                requests += 700
+            }
             let panel = ProjectPanel<AXUIElement>(
                 role: { self.value($0, .role) as? String },
                 excluded: { node in
@@ -487,6 +520,7 @@ final class DesktopChatAccessibilityReader {
                 namedGroup: { self.match($0, [$1]) != nil },
                 workingText: { self.projectWorkingLabel(on: $0) },
                 composer: { self.matchesComposer($0, labels: ["Write your reply to Claude"], desktopShell: false) },
+                stopButton: { self.flag($0, .enabled) != false && self.controlLabel($0, expected: ["Stop"]) != nil },
                 children: { self.elements($0, .children, limit: 24, preferEnd: true) },
                 available: { self.available })
             guard let reading = panel.reading(in: page, for: projectID, currentID: {

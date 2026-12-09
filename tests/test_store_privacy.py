@@ -1,5 +1,6 @@
 """Exercise the Store's offline policy resource and allowlisted HTTP navigation."""
 
+import re
 import http.client
 from html.parser import HTMLParser
 from pathlib import Path
@@ -124,8 +125,12 @@ class StorePrivacyTests(unittest.TestCase):
         self.assertIn("owner-approved Codex and Claude Code Mac App Store scope", notes)
         self.assertIn("Scope approval does not authorize App Review submission or release", notes)
         readme = (ROOT / "README.md").read_text()
-        self.assertIn("Direct build 96", readme)
-        self.assertIn("Coding build 97", readme)
+        release_root = "https://github.com/SpacelyDigital/agent-board-public/releases/tag/"
+        links = dict(re.findall(r"\[([^\]]+)\]\((https://[^)]+)\)", readme))
+        direct = next((link for title, link in links.items() if title.startswith("Direct build ")), "")
+        coding = next((link for title, link in links.items() if title.startswith(("Coding build ", "Coding-only preview "))), "")
+        self.assertRegex(direct, "^" + re.escape(release_root) + r"full-[0-9.]+-build[0-9]+-candidate$")
+        self.assertRegex(coding, "^" + re.escape(release_root) + r"coding-only-[0-9.]+-build[0-9]+-preview$")
         self.assertIn("SIGNED-ARTIFACT-PROVENANCE.json", readme)
         for path in ("DISTRIBUTION.md", "APP_STORE_READINESS.md", "APP_STORE_PACKAGING.md",
                      "store-listing/README.md"):
