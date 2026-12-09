@@ -156,6 +156,42 @@ struct ClaudeChatStatusProof {
         split.children = [otherThreads]
         precondition(!scan.working(in: split), "Closing the thread clears local work evidence")
 
+        precondition(ClaudeChatStatus.exactReading(id: id, title: "Visible chat", status: nil, currentID: { id }) ==
+                     .init(id: id, title: "Visible chat", status: .open))
+        precondition(ClaudeChatStatus.exactReading(id: id, title: "Visible chat", status: nil, currentID: { nil }) == nil)
+        precondition(ClaudeChatStatus.exactReading(id: id, title: "Visible chat", status: nil, currentID: { key }) == nil)
+        precondition(scan.reading(in: split, for: key, currentID: { key })?.status == .open)
+        let threadHeading = Control("AXHeading", "Fictional selected thread")
+        let chatToolbar = Control("AXToolbar", "", [threadHeading])
+        let unrelated = Control("AXToolbar", "", [Control("AXHeading", "Different pane")])
+        let selector = Control("AXGroup", "Threads", [messages])
+        let selected = Control("AXWebArea", "", [unrelated, Control("AXGroup"), chatToolbar, Control("AXGroup", "", [selector])])
+        var headingReads = [String]()
+        func selectedReading() -> ClaudeChatStatus.Reading? {
+            scan.reading(in: selected, for: key, currentID: { key }, headingTitle: { item in
+                headingReads.append(item.name)
+                return item.name
+            })
+        }
+        precondition(selectedReading() == .init(id: key, title: threadHeading.name, status: .open))
+        precondition(headingReads == [threadHeading.name], "Only the adjacent selected thread heading may be read")
+        chatToolbar.children.append(Control("AXHeading", "Ambiguous"))
+        precondition(selectedReading()?.title == "")
+        chatToolbar.children.removeLast()
+        selector.children = [Control("AXStaticText", "Unrelated list entry")]
+        precondition(selectedReading()?.title == "", "A list titled Threads does not identify a selected thread")
+        selector.children = [messages]
+        chatToolbar.hidden = true
+        precondition(selectedReading()?.title == "")
+        chatToolbar.hidden = false
+        selected.children = [chatToolbar, unrelated, Control("AXGroup"), selector]
+        precondition(selectedReading()?.title == "", "An unrelated toolbar cannot name the current thread")
+        selected.children = [chatToolbar, selector]
+        var switched = false
+        let moved = scan.reading(in: selected, for: key, currentID: { switched ? nil : key },
+                                 headingTitle: { heading in switched = true; return heading.name })
+        precondition(moved == nil, "A title read during navigation must be discarded")
+
         let profile = DesktopChatAccessibilityReader.Profile.claude
         precondition(profile.composerLabels.contains("Write your prompt to Claude"))
         precondition(profile.idleLabels.contains("Send"), "An exact Claude chat can expose the shorter Send label")

@@ -8,7 +8,7 @@ import ApplicationServices
 /// Reads status controls of identified open conversations in Claude Desktop.
 enum ClaudeChatStatus {
     enum Status: String, Sendable {
-        case cooking, idle
+        case cooking, idle, open
     }
 
     struct Reading: Equatable, Sendable {
@@ -137,6 +137,11 @@ enum ClaudeChatStatus {
         #else
         return Scan(readings: [], diagnostics: Diagnostics())
         #endif
+    }
+
+    static func exactReading(id: String, title: String, status: Status?, currentID: () -> String?) -> Reading? {
+        guard currentID() == id else { return nil }
+        return Reading(id: id, title: title, status: status ?? .open)
     }
 
     static func chatID(from url: URL) -> String? {
@@ -268,9 +273,56 @@ final class DesktopChatAccessibilityReader {
              "AXPane", "AXSection", "AXForm", "AXLandmarkMain", "AXLandmarkRegion"].contains(role)
         }
 
-        func reading(in page: Element, for id: String, currentID: () -> String?) -> ClaudeChatStatus.Reading? {
-            guard currentID() == id, working(in: page), currentID() == id else { return nil }
-            return .init(id: id, title: "", status: .cooking)
+        func reading(in page: Element, for id: String, currentID: () -> String?,
+                     headingTitle: ((Element) -> String?)? = nil) -> ClaudeChatStatus.Reading? {
+            guard currentID() == id else { return nil }
+            let status: ClaudeChatStatus.Status = working(in: page) ? .cooking : .open
+            let title = headingTitle.flatMap { selectedThreadTitle(in: page, headingTitle: $0) } ?? ""
+            return ClaudeChatStatus.exactReading(id: id, title: title, status: status, currentID: currentID)
+        }
+
+        private func selectedThreadTitle(in page: Element, headingTitle: (Element) -> String?) -> String? {
+            // Claude places the selected thread heading in a toolbar immediately preceding
+            // the branch with its named thread pane. Other panes also have toolbars.
+            var stack: [(Element, Int, Element?)] = [(page, 0, nil)]
+            var visited = 0
+            while visited < 112, available(), let (node, depth, toolbar) = stack.popLast() {
+                visited += 1
+                guard let type = role(node), structural(type), !excluded(node),
+                      type != "AXWebArea" || depth == 0 else { continue }
+                if type == "AXGroup" && namedGroup(node, "Threads") {
+                    guard let toolbar, containsThreadMessages(node) else { continue }
+                    var headings = [Element]()
+                    for item in children(toolbar) where !excluded(item) {
+                        if role(item) == "AXHeading" { headings.append(item) }
+                    }
+                    guard headings.count == 1, let heading = headings.first else { continue }
+                    if let title = headingTitle(heading), available() { return title }
+                    continue
+                }
+                guard depth < 23, type != "AXGroup" || !namedGroup(node, "Thread messages") else { continue }
+                let nested = children(node)
+                var previous: Element?
+                for child in nested {
+                    let adjacent = previous.flatMap { role($0) == "AXToolbar" && !excluded($0) ? $0 : nil }
+                    stack.append((child, depth + 1, adjacent ?? (nested.count == 1 ? toolbar : nil)))
+                    previous = child
+                }
+            }
+            return nil
+        }
+
+        private func containsThreadMessages(_ pane: Element) -> Bool {
+            var stack = [(pane, 0)]
+            var visited = 0
+            while visited < 36, available(), let (node, depth) = stack.popLast() {
+                visited += 1
+                guard let type = role(node), structural(type), type != "AXWebArea", !excluded(node) else { continue }
+                if type == "AXGroup" && namedGroup(node, "Thread messages") { return true }
+                guard depth < 9 else { continue }
+                stack.append(contentsOf: children(node).reversed().map { ($0, depth + 1) })
+            }
+            return false
         }
 
         func working(in page: Element) -> Bool {
@@ -434,8 +486,12 @@ final class DesktopChatAccessibilityReader {
     private var readFailures = 0
     private var diagnostics = ClaudeChatStatus.Diagnostics()
     private var scanningControls = false
+    private var reservingVerification = false
     private let profile: Profile
-    private var available: Bool { requests > 0 && ProcessInfo.processInfo.systemUptime < deadline }
+    private var available: Bool {
+        requests > (reservingVerification ? 12 : 0)
+            && ProcessInfo.processInfo.systemUptime < deadline - (reservingVerification ? 0.20 : 0)
+    }
 
     init(profile: Profile) {
         self.profile = profile
@@ -463,7 +519,8 @@ final class DesktopChatAccessibilityReader {
                 diagnostics.visibleWindows += 1
                 let application = "\(app.processIdentifier):\(app.launchDate?.timeIntervalSinceReferenceDate ?? -1)"
                 guard let reading = read(window: window, application: application) else { continue }
-                if readings[reading.id]?.status != .cooking { readings[reading.id] = reading }
+                if let prior = readings[reading.id], prior.status == .cooking || (prior.status == .idle && reading.status == .open) { continue }
+                readings[reading.id] = reading
             }
         }
         diagnostics.classifications = readings.count
@@ -477,6 +534,8 @@ final class DesktopChatAccessibilityReader {
         var pageID: String?
         var projectID: String?
         var shellURL: URL?
+        let isClaude = profile.bundleID == "com.anthropic.claudefordesktop"
+        var competingDocuments = false
         walk(window, maxNodes: 112, maxDepth: 12, descendIntoWebAreas: profile.searchNestedWebAreas) { node, role, _ in
             guard role == "AXWebArea" else { return false }
             self.diagnostics.webAreas += 1
@@ -484,16 +543,18 @@ final class DesktopChatAccessibilityReader {
                   let url = self.pageURL(of: node.element) else { return false }
             self.diagnostics.pageURLs += 1
             if url.scheme?.lowercased() == "app" { self.diagnostics.shellURLs += 1 }
+            if isClaude && node.parents.contains(where: { self.flag($0, .hidden) == true }) { return false }
             if let id = self.profile.chatID(url) {
+                if isClaude && page != nil { competingDocuments = true; return true }
                 page = node.element
                 pageID = id
-                return true
+                return !isClaude
             }
-            if self.profile.bundleID == "com.anthropic.claudefordesktop",
-               let id = ClaudeChatStatus.projectThreadID(from: url) {
+            if isClaude, let id = ClaudeChatStatus.projectThreadID(from: url) {
+                if page != nil { competingDocuments = true; return true }
                 page = node.element
                 projectID = id
-                return true
+                return false
             }
             if self.profile.shellIdentity?.acceptsURL(url) == true {
                 self.diagnostics.acceptedShells += 1
@@ -503,7 +564,20 @@ final class DesktopChatAccessibilityReader {
             }
             return false
         }
-        guard let page else { return nil }
+        guard let page, !competingDocuments else { return nil }
+        // Save enough budget for the same-page check even on an unusually large conversation.
+        reservingVerification = isClaude
+        defer { reservingVerification = false }
+        func currentExactID() -> String? {
+            reservingVerification = false
+            guard flag(page, .hidden) != true, let url = pageURL(of: page) else { return nil }
+            return projectID == nil ? profile.chatID(url) : ClaudeChatStatus.projectThreadID(from: url)
+        }
+        func openChat() -> ClaudeChatStatus.Reading? {
+            guard isClaude, let id = pageID else { return nil }
+            reservingVerification = false
+            return ClaudeChatStatus.exactReading(id: id, title: readTitle(page), status: nil, currentID: currentExactID)
+        }
         if let projectID {
             // Only the first exact project route gets the additional budget
             // for nested split layouts. The 2.2s deadline covers all windows.
@@ -523,11 +597,23 @@ final class DesktopChatAccessibilityReader {
                 stopButton: { self.flag($0, .enabled) != false && self.controlLabel($0, expected: ["Stop"]) != nil },
                 children: { self.elements($0, .children, limit: 24, preferEnd: true) },
                 available: { self.available })
+            // The panel verifies the exact route both before and after any label or status reads.
+            var firstCheck = true
             guard let reading = panel.reading(in: page, for: projectID, currentID: {
-                self.pageURL(of: page).flatMap(ClaudeChatStatus.projectThreadID(from:))
+                if firstCheck {
+                    firstCheck = false
+                    return self.pageURL(of: page).flatMap(ClaudeChatStatus.projectThreadID(from:))
+                }
+                return currentExactID()
+            }, headingTitle: { heading in
+                // Only the selected toolbar's single direct heading reaches this accessor.
+                let raw = (self.value(heading, .title) as? String) ?? (self.value(heading, .description) as? String)
+                guard let raw else { return nil }
+                let title = ClaudeChatStatus.displayTitle(from: raw)
+                return title == self.profile.fallbackTitle ? nil : title
             }) else { return nil }
             diagnostics.verifiedPages += 1
-            diagnostics.respondingMarkers += 1
+            if reading.status == .cooking { diagnostics.respondingMarkers += 1 }
             return reading
         }
         let fallback = pageID == nil && shellURL != nil ? profile.shellIdentity?.titleFallback : nil
@@ -580,7 +666,7 @@ final class DesktopChatAccessibilityReader {
             if composer == nil { lookForComposer(in: pageNode, omitScrollAreas: true, maxNodes: 130) }
             if composer == nil { lookForComposer(in: main ?? pageNode, omitScrollAreas: false, maxNodes: 185) }
         }
-        guard let composer else { return nil }
+        guard let composer else { return openChat() }
         diagnostics.composers += 1
 
         var stop = false
@@ -649,7 +735,8 @@ final class DesktopChatAccessibilityReader {
         guard providerVerified,
               let status = ClaudeChatStatus.classify(composer: true, stop: stop, responding: responding,
                                                     send: send, idleScopeComplete: idleScopeComplete),
-              available else { return nil }
+              available else { return openChat() }
+        reservingVerification = false
         // Recheck the page identity before returning evidence obtained in a UI
         // that can navigate while this scan is underway.
         if let fallback, let fallbackTitle, let shellURL {
@@ -874,7 +961,7 @@ final class DesktopChatAccessibilityReader {
 
     private func budget(_ element: AXUIElement) -> Bool {
         let remaining = deadline - ProcessInfo.processInfo.systemUptime
-        guard requests > 0, remaining > 0.002 else { return false }
+        guard available, remaining > 0.002 else { return false }
         requests -= 1
         let result = AXUIElementSetMessagingTimeout(element, Float(min(0.12, remaining)))
         if result != .success { readFailures += 1 }
