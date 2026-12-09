@@ -51,10 +51,11 @@ def seed(codex, size):
                 # Production turns can contain compaction records larger than
                 # one MiB and predate the most recent two MiB of tool output.
                 if index == 4:
+                    start_offset = handle.tell()
                     handle.write(record("compacted", replacement_history=[
                         {"content": "x" * 900} for _ in range(1600)]))
-                    for _ in range(8):
-                        handle.write(block)
+                    while handle.tell() - start_offset < 8 * 1024 ** 2 - 130000:
+                        handle.write(padding)
             db.execute("INSERT INTO threads VALUES (?,?,?,?,?,0,'user',NULL)",
                        (ident, str(path), int(time.time()), "Concurrent fixture " + str(index), "/fixture"))
             paths[ident] = path
@@ -189,6 +190,11 @@ def exercise(args, report):
                     step_number += 1
                     for key in continuing:
                         append(paths[key], progress)
+                    if growing and growing_polls == 3:
+                        # Cross the fast parser's eight-MiB threshold after a
+                        # verified start. The card must not disappear during
+                        # transfer to the bounded streaming verifier.
+                        append(paths[active[-1]], record("turn_context", progress="x"*250000))
                     if growing and growing_polls == 9:
                         append(paths[done], record("event_msg", type="task_complete", turn_id=done))
                         append(paths[interrupted], record("event_msg", type="turn_aborted", turn_id=interrupted))

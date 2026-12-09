@@ -559,6 +559,7 @@ class _LiveReceipt:
     checked_at: float
     signature: tuple
     head_digest: bytes
+    head_size: int
     turn_offset: int
     turn_hash: Any
     state: _FileState
@@ -591,6 +592,16 @@ class _ColdLiveTurn:
     record: Any = None
     rejected: bool = False
     started: bool = False
+    verify_offset: int = 0
+    verify_hash: Any = None
+
+    @classmethod
+    def resume(cls, receipt):
+        if receipt is None:
+            return cls()
+        return cls(expected=receipt.signature, head=receipt.head_digest, head_size=receipt.head_size,
+                   start=receipt.turn_offset, offset=receipt.signature[2], digest=receipt.turn_hash.copy(),
+                   state=copy.deepcopy(receipt.state), started=True)
 
     @property
     def buffer_size(self):
@@ -609,6 +620,9 @@ class _ColdLiveTurn:
                     self.__init__()
                     self.search = signature[2]
                 self.expected = signature
+                # Bytes previously hashed in a different revision cannot
+                # certify a same-inode rewrite followed by an append.
+                self.verify_hash = None
             if self.rejected:
                 return None
             if not self.head:
@@ -645,16 +659,17 @@ class _ColdLiveTurn:
                 if positions:
                     # Find the start of the physical JSONL record even when
                     # the token fell across two adjacent search blocks.
-                    self.start = start + block.rfind(b"\n", 0, max(positions)) + 1
-                    if self.start == start and start:
+                    record_start = start + block.rfind(b"\n", 0, max(positions)) + 1
+                    if record_start == start and start:
                         before = budget.read(fd, min(start, MAX_RECORD_BYTES), max(0, start - MAX_RECORD_BYTES))
                         newline = before.rfind(b"\n")
                         if newline < 0 and start > len(before):
-                            self.start = None
                             self.search = max(0, start - 16)
                             return None
-                        self.start = start - len(before) + newline + 1
-                    self.offset = self.start
+                        record_start = start - len(before) + newline + 1
+                    # Publish one complete anchor, even if finding a split
+                    # record's newline used the last read allowance.
+                    self.start = self.offset = record_start
                     self.digest = hashlib.sha256()
                 else:
                     if start == 0:
@@ -712,22 +727,29 @@ class _ColdLiveTurn:
             if self.state.status != "cooking":
                 self.rejected = True
                 return None
-            if budget.remaining < self.offset - self.start + self.head_size:
-                raise TimeoutError()
-            # Parsing spanned multiple provider revisions. Require exact byte
-            # equality of this whole turn on the final snapshot. A replacement
-            # or append combined with an in-place rewrite gets no authority.
-            verified = hashlib.sha256()
-            for pos in range(self.start, self.offset, TRANSCRIPT_READ_CHUNK):
-                verified.update(budget.read(fd, min(TRANSCRIPT_READ_CHUNK, self.offset - pos), pos))
-            if verified.digest() != self.digest.digest():
+            # Verify all bytes against the parsed turn before confirming it.
+            # A large stable revision may need multiple polls. Never combine
+            # verification slices from different filesystem revisions.
+            if self.verify_hash is None:
+                self.verify_hash = hashlib.sha256()
+                self.verify_offset = self.start
+            while self.verify_offset < self.offset:
+                length = min(TRANSCRIPT_READ_CHUNK, budget.remaining, self.offset - self.verify_offset)
+                if not length:
+                    raise TimeoutError()
+                chunk = budget.read(fd, length, self.verify_offset)
+                if len(chunk) != length:
+                    return None
+                self.verify_hash.update(chunk)
+                self.verify_offset += len(chunk)
+            if self.verify_hash.digest() != self.digest.digest():
                 self.__init__()
                 return None
             header = budget.read(fd, self.head_size, 0).partition(b"\n")
             if not header[1] or hashlib.sha256(header[0]).digest() != self.head:
                 self.__init__()
                 return None
-            return _live_receipt(path, fd, signature, self.head, self.start, self.digest.copy(), copy.deepcopy(self.state))
+            return _live_receipt(path, fd, signature, self.head, self.head_size, self.start, self.digest.copy(), copy.deepcopy(self.state))
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):
             self.rejected = True
             self.record = None
@@ -775,7 +797,7 @@ def _live_suffix(path: Path, expected, identifier: str, budget: _LiveBudget,
                     if not _consume_live_records(state, suffix.split(b"\n")[:-1], budget.deadline):
                         return None
                     turn_hash.update(suffix)
-                    return _live_receipt(path, descriptor, signature, head_digest, previous.turn_offset, turn_hash, state)
+                    return _live_receipt(path, descriptor, signature, head_digest, len(head[0]) + 1, previous.turn_offset, turn_hash, state)
         metadata = json.loads(head[0], object_pairs_hook=_transcript_object,
                               parse_constant=_transcript_constant, parse_float=_transcript_float)
         if (not isinstance(metadata, dict) or metadata.get("type") != "session_meta"
@@ -828,7 +850,7 @@ def _live_suffix(path: Path, expected, identifier: str, budget: _LiveBudget,
                         turn_hash = hashlib.sha256(block[pos - start:])
                         for part in reversed(suffix_parts):
                             turn_hash.update(part)
-                        return _live_receipt(path, descriptor, signature, head_digest, pos, turn_hash, state)
+                        return _live_receipt(path, descriptor, signature, head_digest, len(head[0]) + 1, pos, turn_hash, state)
                     following.append(event)
                 pos -= 1
             if len(remainder) > MAX_RECORD_BYTES:
@@ -859,14 +881,14 @@ def _consume_live_records(state, lines, deadline):
     return True
 
 
-def _live_receipt(path, descriptor, signature, head_digest, turn_offset, turn_hash, state):
+def _live_receipt(path, descriptor, signature, head_digest, head_size, turn_offset, turn_hash, state):
     if state.status != "cooking":
         return None
     if (_TranscriptCursor.signature(os.fstat(descriptor)) != signature
             or _TranscriptCursor.signature(path.lstat()) != signature):
         return None
     state.live_suffix = True
-    return _LiveReceipt(time.monotonic(), signature, head_digest, turn_offset, turn_hash, state)
+    return _LiveReceipt(time.monotonic(), signature, head_digest, head_size, turn_offset, turn_hash, state)
 
 
 class CodexSource:
@@ -881,6 +903,7 @@ class CodexSource:
         self._cursors: dict[Path, _TranscriptCursor] = {}
         self._live_receipts: dict[Path, _LiveReceipt] = {}
         self._cold_turns: dict[Path, _ColdLiveTurn] = {}
+        self._cold_rejected: dict[Path, tuple] = {}
         self._cursor_tick = 0
         self._scan_rotation = 0
         self.revision_lookup = None
@@ -1077,19 +1100,27 @@ class CodexSource:
                     live = None
                     if os.path.samestat(stat, snapshot) and stat_module.S_ISREG(snapshot.st_mode):
                         stat = snapshot
-                        if cold is None or previous:
+                        signature = _TranscriptCursor.signature(stat)
+                        use_stream = (previous is not None and previous.signature != signature
+                                      and (stat.st_size - previous.turn_offset > MAX_TAIL_BYTES
+                                           or stat.st_size - previous.signature[2] > LIVE_SUFFIX_BYTES))
+                        if not use_stream and (cold is None or previous):
                             live = _live_suffix(path, stat, identifier, live_budget, previous)
-                        if live is None and cold is None:
+                        if live is None and cold is None and not use_stream:
                             latest = path.lstat()
                             if os.path.samestat(stat, latest) and latest.st_size > stat.st_size:
                                 stat = latest
                                 live = _live_suffix(path, stat, identifier, live_budget, previous)
-                        if live is None and stat.st_size > LIVE_SUFFIX_BYTES:
+                        if (live is None and (use_stream or stat.st_size > LIVE_SUFFIX_BYTES)
+                                and self._cold_rejected.get(cache_key) != _TranscriptCursor.signature(stat)):
                             if cold is None:
                                 # Continue existing cursors before allocating more. Evicting
                                 # a partially parsed large record on each rotation starves it.
                                 if len(self._cold_turns) < LIVE_COLD_CACHE_LIMIT:
-                                    cold = self._cold_turns[cache_key] = _ColdLiveTurn()
+                                    # Continue from a proven canonical header, byte
+                                    # offset, parser state and turn hash. The streaming
+                                    # verifier rechecks the prefix before publishing.
+                                    cold = self._cold_turns[cache_key] = _ColdLiveTurn.resume(previous)
                             if cold:
                                 # All incremental parsers together stay within the
                                 # same bounded metadata-memory allowance. Reserve one
@@ -1097,6 +1128,11 @@ class CodexSource:
                                 others = sum(item.buffer_size for item in self._cold_turns.values() if item is not cold)
                                 if others <= TRANSCRIPT_MAX_BUFFER_BYTES - TRANSCRIPT_RECORD_BYTES:
                                     live = cold.advance(path, stat, identifier, live_budget)
+                                    if cold.rejected:
+                                        # One failed revision must not occupy a parser
+                                        # slot needed by the next active conversation.
+                                        self._cold_rejected[cache_key] = cold.expected
+                                        self._cold_turns.pop(cache_key, None)
                 except TimeoutError:
                     # A scheduled check can lag other chats by a poll. Carry
                     # only a recent active observation on the same growing
@@ -1117,8 +1153,9 @@ class CodexSource:
                     live = None
                 if live:
                     self._live_receipts[cache_key] = live
-                    if stat.st_size - live.turn_offset <= MAX_TAIL_BYTES:
-                        self._cold_turns.pop(cache_key, None)
+                    # Once verified, the small receipt retains everything
+                    # needed to seed another pass, regardless of turn size.
+                    self._cold_turns.pop(cache_key, None)
                     state = live.state
                 else:
                     self._live_receipts.pop(cache_key, None)
@@ -1298,6 +1335,7 @@ class CodexSource:
         self._cursors = {path: state for path, state in self._cursors.items() if path in candidate_paths}
         self._live_receipts = {path: receipt for path, receipt in self._live_receipts.items() if path in candidate_paths}
         self._cold_turns = {path: turn for path, turn in self._cold_turns.items() if path in candidate_paths}
+        self._cold_rejected = {path: sig for path, sig in self._cold_rejected.items() if path in candidate_paths}
         available = bool(self.root.exists() and (not database_error or observations))
         if available:
             self._last_good_scan = now

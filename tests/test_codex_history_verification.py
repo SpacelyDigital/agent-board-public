@@ -298,6 +298,117 @@ class CodexHistoryVerificationTests(unittest.TestCase):
                 self.assertFalse(obs.get("codex_live_turn"))
                 self.assertNotEqual(obs["status"], "ready")
 
+    def test_live_turn_handoff_and_multiscan_hash_never_mix_file_revisions(self):
+        from codex_source import _LiveBudget
+
+        self.append(self.event("task_started", "tracking"))
+        def check(budget_bytes):
+            budget = _LiveBudget(time.monotonic() + 1, remaining=budget_bytes)
+            state, _, error = self.source._read(self.path, identifier=self.identifier, live_budget=budget)
+            self.assertIsNone(error)
+            self.assertGreaterEqual(budget.remaining, 0)
+            return self.source._observation({"id": self.identifier}, state, self.now, self.now)
+
+        with patch("claude_source.TRANSCRIPT_POLL_BYTES", 8), patch("codex_source.MAX_TAIL_BYTES", 5000), \
+                patch("codex_source.LIVE_SUFFIX_BYTES", 4000):
+            self.assertTrue(check(64000)["codex_live_turn"])
+            self.append({"type": "turn_context", "payload": {"padding": "a" * 6000}})
+            self.assertTrue(check(64000)["codex_live_turn"])
+            receipt = self.source._live_receipts[self.path]
+            self.append({"type": "turn_context", "payload": {"padding": "a" * 20000}})
+            self.assertTrue(check(4096)["codex_live_turn"])
+            self.assertIs(self.source._live_receipts[self.path], receipt)
+            initial_time = receipt.checked_at
+            # A large turn can finish validation in slices against one
+            # unchanging revision, even when it exceeds an entire poll.
+            for _ in range(25):
+                check(4096)
+                if self.source._live_receipts[self.path] is not receipt:
+                    break
+            renewed = self.source._live_receipts[self.path]
+            self.assertIsNot(renewed, receipt)
+            self.assertGreater(renewed.checked_at, initial_time)
+            self.assertEqual(renewed.signature[2], self.path.stat().st_size)
+            self.assertTrue(check(4096)["codex_live_turn"])
+
+            # The first verification slice is read before the rewrite. A
+            # following append must not let its old bytes certify the rest.
+            self.append({"type": "turn_context", "payload": {"step": 1}})
+            check(4096)
+            partial = self.source._cold_turns[self.path]
+            self.assertGreater(partial.verify_offset, partial.start)
+            content = self.path.read_bytes().replace(b'"task_started"', b'"task_aborted"')
+            with self.path.open("r+b") as out:
+                out.write(content)
+            self.append({"type": "turn_context", "payload": {"step": 2}})
+            renewed.checked_at -= 30
+            for _ in range(30):
+                row = check(4096)
+                self.assertFalse(row.get("codex_live_turn"))
+                self.assertNotEqual(row["status"], "ready")
+
+            self.path.write_bytes(b'{"type":"session_meta","payload":{"id":"wrong"}}\n')
+            self.assertFalse(check(4096).get("codex_live_turn"))
+
+    def test_cold_turn_larger_than_production_poll_budget_eventually_verifies(self):
+        from codex_source import LIVE_POLL_BYTES
+        self.append(self.event("task_started", "big"))
+        padding = {"type": "turn_context", "payload": {"padding": "x"*65536}}
+        self.append(*([padding] * (LIVE_POLL_BYTES // 65536 + 8)))
+        with patch("claude_source.TRANSCRIPT_POLL_BYTES", 32):
+            for _ in range(45):
+                row = self.scan()
+                self.assertNotEqual(row["status"], "ready")
+                if row.get("codex_live_turn"):
+                    break
+            self.assertEqual(row["status"], "cooking")
+            self.append(self.event("turn_aborted", "big"))
+            self.assertFalse(self.scan().get("codex_live_turn"))
+
+    def test_long_turns_release_parser_slots_for_sibling_histories(self):
+        from codex_source import _LiveBudget
+        paths = []
+        for i in range(5):
+            ident = "large-sibling-" + str(i)
+            path = self.path.with_name("rollout-" + ident + ".jsonl")
+            records = [
+                {"type": "session_meta", "payload": {"id": ident, "thread_source": "user"}},
+                self.event("task_started", ident),
+                {"type": "turn_context", "payload": {"padding": "x"*60000}}]
+            if i == 0:
+                records.append(self.event("turn_aborted", ident))
+            path.write_bytes(b"".join(json.dumps(r).encode() + b"\n" for r in records))
+            paths.append((ident, path))
+        proven = set()
+        with patch("claude_source.TRANSCRIPT_POLL_BYTES", 16), patch("codex_source.MAX_TAIL_BYTES", 2000), \
+                patch("codex_source.LIVE_SUFFIX_BYTES", 2000), patch("codex_source.LIVE_COLD_CACHE_LIMIT", 2):
+            for ring in range(80):
+                budget = _LiveBudget(time.monotonic()+1, remaining=32000)
+                for ident, path in paths[ring%5:] + paths[:ring%5]:
+                    state, _, _ = self.source._read(path, identifier=ident, live_budget=budget)
+                    if state.live_suffix:
+                        proven.add(ident)
+                self.assertLessEqual(len(self.source._cold_turns), 2)
+                if len(proven) == 4:
+                    break
+        self.assertEqual(proven, {ident for ident, _ in paths[1:]})
+
+    def test_pending_large_turn_checks_consume_a_terminal_append_before_using_grace(self):
+        from codex_source import _LiveBudget
+
+        self.append(self.event("task_started"))
+        with patch("claude_source.TRANSCRIPT_POLL_BYTES", 8), patch("codex_source.MAX_TAIL_BYTES", 1000):
+            self.assertTrue(self.scan()["codex_live_turn"])
+            self.append({"type": "turn_context", "payload": {"padding": "x" * 9000}})
+            s, _, _ = self.source._read(self.path, identifier=self.identifier,
+                                         live_budget=_LiveBudget(time.monotonic()+1,remaining=10400))
+            self.assertTrue(s.live_check_deferred)
+            self.append(self.event("task_complete"))
+            s, _, _ = self.source._read(self.path, identifier=self.identifier,
+                                         live_budget=_LiveBudget(time.monotonic()+1,remaining=4096))
+            self.assertFalse(s.live_suffix)
+            self.assertTrue(s.history_checking)
+
     def test_quiet_fully_verified_long_turn_stays_cooking_on_append_but_not_on_rewrite(self):
         store = BoardStore(self.root / "fixture-board.sqlite3")
         self.addCleanup(store.close)
