@@ -106,7 +106,7 @@ def main():
         zip_path.unlink()
         run("/usr/bin/ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", bundled_app, zip_path)
     (staging / "Applications").symlink_to("/Applications", target_is_directory=True)
-    instructions = "Agent Board\n\nDrag Agent Board.app to Applications, then open it.\nRequires macOS 13 or later and a Mac matching this download's architecture.\nNo Python, Xcode, Terminal commands, or separate server installation are required.\n\nOn first open, review local monitoring and choose optional account reads, notifications, and opening at login. Local tracking works without enabling those options.\n\nClose the window to keep monitoring in the menu bar. Choose Quit Agent Board to stop monitoring. Your saved board stays in your user Library.\n"
+    instructions = "Agent Board\n\nDrag Agent Board.app to Applications, then open it.\nRequires macOS 13 or later and a Mac matching this download's architecture.\nNo Python, Xcode, Terminal commands, or separate server installation are required.\n\nOn first open, choose which desktop apps to monitor and whether to enable notifications or opening at login. Local tracking works without enabling those options.\n\nClose the window to keep monitoring in the menu bar. Choose Quit Agent Board to stop monitoring. Your saved board stays in your user Library.\n"
     if not args.notarize_profile:
         signature_state = "Developer ID signed" if args.sign else "ad-hoc signed"
         instructions += f"\nLOCAL PREVIEW: This build is {signature_state} and has not been notarized. It is for local validation, not a public download. The normal downloaded-app Gatekeeper flow has not been approved.\n"
