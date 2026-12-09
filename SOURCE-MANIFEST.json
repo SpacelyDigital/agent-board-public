@@ -60,8 +60,8 @@
     },
     {
       "path": "MacApp.swift",
-      "bytes": 98738,
-      "sha256": "19073b7980236d0107a5251b38884d1628994fc3fe9f5262c893ebb8176a7dc3",
+      "bytes": 98784,
+      "sha256": "e8893825879cf5dfb206199292c9c352dd600e978a0be95d1550e4c9330782dc",
       "mode": 420
     },
     {
@@ -72,8 +72,8 @@
     },
     {
       "path": "README.md",
-      "bytes": 12037,
-      "sha256": "af7a3b64d3ea93bcf0f8722b4d36d022595c0c2a41170b69ace0d4efb9ec9382",
+      "bytes": 12199,
+      "sha256": "bf1849e15a792de7c56b43222d5ba730fd32a734ffd766053bdd6c8bba888c7b",
       "mode": 420
     },
     {
@@ -408,8 +408,8 @@
     },
     {
       "path": "local_quota.py",
-      "bytes": 13548,
-      "sha256": "4157da45d5df8bfd62f003554143d6528efe8fd59fc8b70455bfb7ef05453201",
+      "bytes": 13575,
+      "sha256": "0f9cf18c6b148fe6621d8231f3d29ecae08939df21ae8a43b6b90e288527150f",
       "mode": 420
     },
     {
@@ -684,8 +684,8 @@
     },
     {
       "path": "store-listing/site/direct-privacy.html",
-      "bytes": 5562,
-      "sha256": "754357e6017f3e0063203036a3b503ec92bd50cd4a288e93f04fe8d1fb91e8db",
+      "bytes": 5703,
+      "sha256": "2c021febecd80bcd082a04d4ca0c720503a94afaef05c4a28b8028edb1f8528e",
       "mode": 420
     },
     {
@@ -822,8 +822,8 @@
     },
     {
       "path": "tests/native_sample_login_smoke.py",
-      "bytes": 40233,
-      "sha256": "98a31385eabcdd109f92f700faa4c070de666dc3c8832477cc86920c869d1ac9",
+      "bytes": 41976,
+      "sha256": "fe5b180019fb2035bb8451f87cf69fedea36e2269fe6466d1ba8d85b43929e2a",
       "mode": 420
     },
     {
@@ -1008,8 +1008,8 @@
     },
     {
       "path": "tests/test_local_quota_workflow.py",
-      "bytes": 6552,
-      "sha256": "1a96d49e06d6fd48973bd8f89b099969ba999d565607b293021f64a8c2c9d41b",
+      "bytes": 7215,
+      "sha256": "ed9f00bd4db8e6c4118a395319ed2c9ff25b94532fd6dac0a9a2c16eb3c18a9d",
       "mode": 420
     },
     {
