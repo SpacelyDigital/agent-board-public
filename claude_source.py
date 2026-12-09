@@ -622,7 +622,11 @@ class _ProjectedJSONRecord:
     completion authority. Small records keep using the ordinary JSON decoder.
     """
 
-    def __init__(self, fields=None):
+    def __init__(self, fields=None, *, multiline=False):
+        # JSONL framing consumes LF before feeding a record. Standalone files can
+        # also contain LF anywhere JSON allows whitespace between tokens.
+        self.whitespace = b" \r\t\n" if multiline else b" \r\t"
+        self.atom_terminators = self.whitespace + b",]}"
         self.root_fields = _RECORD_FIELDS if fields is None else fields
         self.stack = []
         self.result = None
@@ -791,7 +795,7 @@ class _ProjectedJSONRecord:
                     raise ValueError("Unescaped transcript control character")
                 continue
             if self.atom is not None:
-                if data[offset] in b" \r\t,]}":
+                if data[offset] in self.atom_terminators:
                     self.finish_atom()
                     continue
                 self.atom.append(data[offset])
@@ -800,7 +804,7 @@ class _ProjectedJSONRecord:
                     raise ValueError("Transcript scalar exceeds the supported limit")
                 continue
             char = data[offset]
-            if char in b" \r\t":
+            if char in self.whitespace:
                 offset += 1
                 continue
             if self.complete:
@@ -1167,7 +1171,7 @@ class _DesktopMetadataRead:
         self.path = path
         self.signature = signature
         self.offset = 0
-        self.record = _ProjectedJSONRecord(_DESKTOP_FIELDS)
+        self.record = _ProjectedJSONRecord(_DESKTOP_FIELDS, multiline=True)
 
     def advance(self, budget):
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK

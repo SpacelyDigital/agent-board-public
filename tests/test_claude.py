@@ -1258,6 +1258,29 @@ Build a dashboard showing aircraft near the TV.
             with patch("claude_source._DesktopMetadataRead.advance", side_effect=AssertionError("unchanged reread")):
                 self.assertEqual(self.scan()["status"], "ready")
 
+    def test_standalone_desktop_mapping_accepts_json_whitespace(self):
+        self.write(self.prompt(), self.assistant())
+        path = self.desktop_metadata()
+        mapping = json.loads(path.read_bytes())
+        compact = json.dumps(mapping).encode()
+        multiline = json.dumps(mapping, indent=2).encode()
+        for document in (compact, compact + b"\n", b" \t\r\n" + multiline + b"\r\n",
+                         multiline.replace(b"\n", b"\r\n") + b" \t"):
+            with self.subTest(document=document):
+                path.write_bytes(document)
+                with patch("claude_source.TRANSCRIPT_READ_CHUNK", 7):
+                    self.assertEqual(self.scan()["status"], "ready")
+
+    def test_standalone_desktop_mapping_rejects_trailing_data_and_invalid_whitespace(self):
+        self.write(self.prompt(), self.assistant())
+        path = self.desktop_metadata()
+        mapping = path.read_bytes()
+        for document in (mapping + b"\n!", mapping + b"\r\n{}", mapping + b"\v",
+                         mapping.replace(b"local_123", b"local_\n123")):
+            with self.subTest(document=document):
+                path.write_bytes(document)
+                self.assertEqual(self.source.scan(self.now, self.now - 86400)[0], [])
+
     def test_partial_or_invalid_desktop_metadata_never_grants_identity(self):
         self.write(self.prompt(), self.assistant())
         path = self.desktop_metadata()
