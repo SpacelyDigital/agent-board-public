@@ -5,8 +5,7 @@ import AppKit
 import ApplicationServices
 #endif
 
-/// A view of regular chats currently open in Claude Desktop. This reader does
-/// not infer a completion when a window closes or its controls cannot be read.
+/// Reads status controls of identified open conversations in Claude Desktop.
 enum ClaudeChatStatus {
     enum Status: String, Sendable {
         case cooking, idle
@@ -144,6 +143,28 @@ enum ClaudeChatStatus {
         chatID(from: url, host: "claude.ai", pathPrefix: "/chat/")
     }
 
+    #if AGENT_BOARD_DIRECT
+    static func projectThreadID(from url: URL) -> String? {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.scheme?.lowercased() == "https", parts.percentEncodedHost?.lowercased() == "claude.ai",
+              parts.user == nil, parts.password == nil, parts.port == nil || parts.port == 443,
+              parts.fragment == nil, let query = parts.percentEncodedQuery, query.hasPrefix("thread=") else { return nil }
+        let path = parts.percentEncodedPath
+        guard let prefix = ["/epitaxy/project/", "/code/project/"].first(where: { path.hasPrefix($0) }) else { return nil }
+        let channel = String(path.dropFirst(prefix.count))
+        let thread = String(query.dropFirst("thread=".count))
+        func valid(_ value: String, prefix: String) -> Bool {
+            guard value.hasPrefix(prefix) else { return false }
+            let bytes = value.utf8.dropFirst(prefix.utf8.count)
+            return (6...120).contains(bytes.count) && bytes.allSatisfy {
+                (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 95
+            }
+        }
+        guard valid(channel, prefix: "chan_"), valid(thread, prefix: "cmsg_") else { return nil }
+        return "project:" + channel + ":thread:" + thread
+    }
+    #endif
+
     static func chatID(from url: URL, host: String, pathPrefix: String) -> String? {
         guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
               parts.scheme?.lowercased() == "https", parts.percentEncodedHost?.lowercased() == host,
@@ -223,6 +244,101 @@ final class DesktopChatAccessibilityReader {
         }
     }
 
+    // Read only the structural branch that owns this thread's composer.
+    // The scan never descends into the transcript, navigation or message text.
+    struct ProjectPanel<Element> {
+        let role: (Element) -> String?
+        let excluded: (Element) -> Bool
+        let namedGroup: (Element, String) -> Bool
+        let workingText: (Element) -> Bool
+        let composer: (Element) -> Bool
+        let children: (Element) -> [Element]
+        let available: () -> Bool
+
+        private func structural(_ role: String) -> Bool {
+            ["AXWebArea", "AXGroup", "AXSplitGroup", "AXScrollArea", "AXLayoutArea", "AXLayoutItem",
+             "AXPane", "AXSection", "AXForm", "AXLandmarkMain", "AXLandmarkRegion"].contains(role)
+        }
+
+        func reading(in page: Element, for id: String, currentID: () -> String?) -> ClaudeChatStatus.Reading? {
+            guard currentID() == id, working(in: page), currentID() == id else { return nil }
+            return .init(id: id, title: "", status: .cooking)
+        }
+
+        func working(in page: Element) -> Bool {
+            var queue = [(page, 0)]
+            var pos = 0
+            while pos < queue.count, pos < 96, available() {
+                let (node, depth) = queue[pos]
+                pos += 1
+                guard let type = role(node), structural(type), !excluded(node) else { continue }
+                if type == "AXGroup" && namedGroup(node, "Threads") { return panelIsWorking(node) }
+                guard depth < 22, type != "AXWebArea" || depth == 0,
+                      type != "AXGroup" || !namedGroup(node, "Thread messages") else { continue }
+                queue.append(contentsOf: children(node).reversed().map { ($0, depth + 1) })
+            }
+            return false
+        }
+
+        private func panelIsWorking(_ panel: Element) -> Bool {
+            // Electron inserts groups that web accessibility views flatten.
+            // Unwrap only a single-child structural path. Sibling branches
+            // must still belong to this panel in transcript/status/footer order.
+            var branches = children(panel)
+            for _ in 0..<4 {
+                guard branches.count == 1, let node = branches.first, role(node) == "AXGroup",
+                      !excluded(node), !namedGroup(node, "Thread messages") else { break }
+                branches = children(node)
+            }
+            var messages: Int?
+            var footer: Int?
+            var input: Element?
+            var inputIndex: Int?
+            var statusBoxes: [(Int, Element)] = []
+            for (index, branch) in branches.enumerated() {
+                var stack = [(branch, 0)]
+                var count = 0
+                while let (node, depth) = stack.popLast(), count < 64, available() {
+                    count += 1
+                    guard let type = role(node), !excluded(node) else { continue }
+                    if type == "AXGroup" && namedGroup(node, "Thread messages") {
+                        guard messages == nil else { return false }
+                        messages = index
+                        continue
+                    }
+                    if type == "AXGroup" && namedGroup(node, "Latest from this thread") {
+                        guard footer == nil else { return false }
+                        footer = index
+                        continue
+                    }
+                    if type == "AXTextArea" || type == "AXTextField" {
+                        if composer(node) {
+                            guard input == nil else { return false }
+                            input = node
+                            inputIndex = index
+                        }
+                        continue
+                    }
+                    if type == "AXStaticText" && depth == 0 { statusBoxes.append((index, node)) }
+                    guard depth < 16 && structural(type) && type != "AXWebArea",
+                          type != "AXGroup" || !namedGroup(node, "Threads") else { continue }
+                    let nested = children(node)
+                    if depth == 0 && nested.count == 1, let only = nested.first,
+                       role(only) == "AXStaticText", !excluded(only) {
+                        statusBoxes.append((index, only))
+                        continue
+                    }
+                    stack.append(contentsOf: nested.map { ($0, depth + 1) })
+                }
+            }
+            guard let messages, let footer, let inputIndex, let input, messages < footer, footer <= inputIndex,
+                  available(), composer(input) else { return false }
+            let statuses = statusBoxes.filter { $0.0 > messages && $0.0 < footer }
+            guard statuses.count == 1 else { return false }
+            return workingText(statuses[0].1) && available()
+        }
+    }
+
     private static let containers: Set<String> = [
         "AXWindow", "AXWebArea", "AXGroup", "AXSplitGroup", "AXScrollArea", "AXLayoutArea",
         "AXLayoutItem", "AXToolbar", "AXPane", "AXSection", "AXForm", "AXUnknown",
@@ -236,7 +352,8 @@ final class DesktopChatAccessibilityReader {
         "AXMenu", "AXMenuItem", "AXTabGroup", "AXDisclosureTriangle",
     ]
 
-    // This allowlist intentionally has no AXValue, text ranges, or selected text.
+    // General AX reads exclude values, text ranges and selected text. A single
+    // verified project status slot has its own exact-match accessor below.
     private enum Attribute: String {
         case windows = "AXWindows", children = "AXChildren"
         case mainWindow = "AXMainWindow", focusedWindow = "AXFocusedWindow", visibleChildren = "AXVisibleChildren"
@@ -331,6 +448,7 @@ final class DesktopChatAccessibilityReader {
     private func read(window: AXUIElement, application: String) -> ClaudeChatStatus.Reading? {
         var page: AXUIElement?
         var pageID: String?
+        var projectID: String?
         var shellURL: URL?
         walk(window, maxNodes: 112, maxDepth: 12, descendIntoWebAreas: profile.searchNestedWebAreas) { node, role, _ in
             guard role == "AXWebArea" else { return false }
@@ -344,6 +462,12 @@ final class DesktopChatAccessibilityReader {
                 pageID = id
                 return true
             }
+            if self.profile.bundleID == "com.anthropic.claudefordesktop",
+               let id = ClaudeChatStatus.projectThreadID(from: url) {
+                page = node.element
+                projectID = id
+                return true
+            }
             if self.profile.shellIdentity?.acceptsURL(url) == true {
                 self.diagnostics.acceptedShells += 1
                 page = node.element
@@ -353,6 +477,25 @@ final class DesktopChatAccessibilityReader {
             return false
         }
         guard let page else { return nil }
+        if let projectID {
+            let panel = ProjectPanel<AXUIElement>(
+                role: { self.value($0, .role) as? String },
+                excluded: { node in
+                    self.flag(node, .hidden) == true ||
+                        (self.value(node, .subrole) as? String).map(Self.ignoredLandmarks.contains) == true
+                },
+                namedGroup: { self.match($0, [$1]) != nil },
+                workingText: { self.projectWorkingLabel(on: $0) },
+                composer: { self.matchesComposer($0, labels: ["Write your reply to Claude"], desktopShell: false) },
+                children: { self.elements($0, .children, limit: 24, preferEnd: true) },
+                available: { self.available })
+            guard let reading = panel.reading(in: page, for: projectID, currentID: {
+                self.pageURL(of: page).flatMap(ClaudeChatStatus.projectThreadID(from:))
+            }) else { return nil }
+            diagnostics.verifiedPages += 1
+            diagnostics.respondingMarkers += 1
+            return reading
+        }
         let fallback = pageID == nil && shellURL != nil ? profile.shellIdentity?.titleFallback : nil
         let fallbackTitle = fallback.flatMap { windowChatTitle(window: window, page: page, using: $0) }
         let useTitle = fallbackTitle != nil
@@ -664,6 +807,21 @@ final class DesktopChatAccessibilityReader {
             }
         }
         return nil
+    }
+
+    private func projectWorkingLabel(on verifiedStatusSlot: AXUIElement) -> Bool {
+        // Electron exposes the fixed status as a static text value. Only the
+        // unique non-transcript slot between the two verified thread landmarks
+        // reaches this accessor. Inputs and ordinary text never do.
+        guard value(verifiedStatusSlot, .role) as? String == "AXStaticText",
+              flag(verifiedStatusSlot, .hidden) != true, budget(verifiedStatusSlot) else { return false }
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(verifiedStatusSlot, kAXValueAttribute as CFString, &raw) == .success,
+              let raw, CFGetTypeID(raw) == CFStringGetTypeID() else { return false }
+        let label = unsafeBitCast(raw, to: CFString.self)
+        let expected = "Claude is working" as CFString
+        return CFStringGetLength(label) == CFStringGetLength(expected)
+            && CFStringCompare(label, expected, []) == .compareEqualTo
     }
 
     private func pageURL(of element: AXUIElement) -> URL? {

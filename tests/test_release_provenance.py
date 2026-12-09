@@ -59,7 +59,8 @@ class SourceProvenanceTests(unittest.TestCase):
             args, _ = build_release.parse_arguments(["--version", config.version, "--build-number",
                                                       config.build_number, "--skip-build"])
             app = root / "build/Agent Board.app"
-            header = {"CFBundleShortVersionString": config.version, "CFBundleVersion": config.build_number}
+            header = {"CFBundleShortVersionString": config.version, "CFBundleVersion": config.build_number,
+                      "AgentBoardLocalSourcesOnly": True}
             for bundle, ident in ((app, config.bundle_id),
                                   (app / "Contents/Helpers/AgentBoardCollector.app", config.helper_id)):
                 (bundle / "Contents").mkdir(parents=True)
@@ -75,6 +76,27 @@ class SourceProvenanceTests(unittest.TestCase):
                 info = dict(CFBundleIdentifier=config.bundle_id, AgentBoardSourceManifestSHA256="a" * 64, **header)
                 (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
                 prepare_source.verify_app_source(app, identity["source_manifest_sha256"])
+
+    def test_direct_policy_required_on_app_and_helper(self):
+        with tempfile.TemporaryDirectory() as temp:
+            app = Path(temp) / "Agent Board.app"
+            config = AppConfiguration("local.agentboard.display", "0.2.5", "123")
+            helper = app / "Contents/Helpers/AgentBoardCollector.app"
+            for bundle, ident in ((app, config.bundle_id), (helper, config.helper_id)):
+                (bundle / "Contents").mkdir(parents=True, exist_ok=True)
+                metadata = {"CFBundleIdentifier": ident, "CFBundleShortVersionString": "0.2.5",
+                            "CFBundleVersion": "123", "AgentBoardLocalSourcesOnly": True}
+                (bundle / "Contents/Info.plist").write_bytes(plistlib.dumps(metadata))
+            build_release.verify_release_identity(app, config)
+            for bundle in (helper, app):
+                plist = bundle / "Contents/Info.plist"
+                original = plist.read_bytes()
+                metadata = plistlib.loads(original)
+                del metadata["AgentBoardLocalSourcesOnly"]
+                plist.write_bytes(plistlib.dumps(metadata))
+                with self.assertRaisesRegex(ValueError, "local source policy"):
+                    build_release.verify_release_identity(app, config)
+                plist.write_bytes(original)
 
     def test_all_python_regression_tests_are_in_the_export_allowlist(self):
         root = prepare_source.ROOT

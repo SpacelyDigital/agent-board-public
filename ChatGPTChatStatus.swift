@@ -16,6 +16,18 @@ enum ChatGPTChatStatus {
         #endif
     }
 
+    static func statusSnapshot() -> [[String: String]]? {
+        guard isTrusted else { return nil }
+        return verifiedWindowRows(readWithDiagnostics().readings)
+    }
+
+    static func verifiedWindowRows(_ readings: [ClaudeChatStatus.Reading]) -> [[String: String]] {
+        readings.compactMap { row in
+            guard let id = UUID(uuidString: row.id), id.uuidString.lowercased() == row.id.lowercased() else { return nil }
+            return ["id": row.id.lowercased(), "title": row.title, "status": row.status.rawValue]
+        }
+    }
+
     static func chatID(from url: URL) -> String? {
         guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
               parts.scheme?.lowercased() == "https", parts.percentEncodedHost?.lowercased() == "chatgpt.com",

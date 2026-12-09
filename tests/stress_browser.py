@@ -197,7 +197,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     runtime = out / "runtime-snapshot"
     runtime.mkdir()
-    for name in ("server.py", "board_store.py", "codex_source.py", "claude_source.py", "claude_project_source.py", "chat_links.py", "usage_source.py", "process_reader.py", "privacy_network.py", "sandbox_sources.py", "source_access.py", "local_quota.py"):
+    for name in ("server.py", "board_store.py", "codex_source.py", "claude_source.py", "chat_links.py", "sandbox_sources.py", "source_access.py", "local_quota.py"):
         shutil.copyfile(ROOT / name, runtime / name)
     shutil.copytree(ROOT / "static", runtime / "static")
     hashes = {str(file.relative_to(runtime)): hashlib.sha256(file.read_bytes()).hexdigest() for file in sorted(runtime.rglob("*")) if file.is_file()}

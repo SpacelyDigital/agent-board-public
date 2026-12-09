@@ -41,7 +41,8 @@
   let attemptedConnection = false;
   let lastSuccess = null;
   let serverOffset = 0;
-  let previousStatuses = new Map();
+  const handledSoundEvents = new Map();
+  let soundBaseline = null;
   let previousAnnouncedCounts = null;
   let polling = null;
   let historyCursors = [null];
@@ -244,11 +245,11 @@
     open.disabled = !connected || isPending || !canOpen;
     open.title = canOpen ? "Open this conversation" : session.open_error || "A direct link to this conversation is unavailable.";
     review.dataset.action = archived ? "restore" : "review";
-    review.hidden = background;
+    review.hidden = background || session.visible_only === true;
     setText(review, isPending ? "Working…" : archived ? "Restore" : "Reviewed");
     review.disabled = !connected || isPending || (!archived && status === "cooking");
     review.title = !archived && status === "cooking" ? "You can mark this reviewed when the agent stops working." : archived ? "Return this conversation to the board" : "Remove this conversation from the board";
-    options.hidden = openOnly;
+    options.hidden = openOnly || session.visible_only === true;
     menuToggle.disabled = !connected || isPending || options.hidden;
     menuItems.rename.disabled = !connected || isPending;
     menuItems["automatic-title"].hidden = !session.title_override;
@@ -615,7 +616,7 @@
   document.addEventListener("pointerdown", unlockAudioAfterInteraction, { capture: true, passive: true });
   document.addEventListener("keydown", unlockAudioAfterInteraction, { capture: true });
 
-  async function playAttentionSound(preview = false) {
+  async function playAttentionSound(preview = false, events = []) {
     if (!soundEnabled && !preview) return;
     if (!preview && window.webkit?.messageHandlers?.agentBoard
         && (document.visibilityState !== "visible" || !document.hasFocus())) return;
@@ -632,6 +633,11 @@
       }
       const buffer = await soundBuffers.get(selected);
       if (generation !== soundGeneration || selected !== soundID || (!preview && !soundEnabled)) return;
+      if (!preview && (!connected || !state || !events.some(event => {
+        const current = state.sessions.find(row => row.key === event.key && row.event_id === event.event_id);
+        return current && Number(current.snoozed_until || 0) === Number(event.snoozed_until || 0)
+          && soundEligible(current, state, event.reminder);
+      }))) return;
       if (!preview && window.webkit?.messageHandlers?.agentBoard
           && (document.visibilityState !== "visible" || !document.hasFocus())) return;
       if (activeSound) activeSound.stop();
@@ -696,6 +702,43 @@
     previousAnnouncedCounts = counts;
   }
 
+  function soundEligible(row, snapshot, reminder = false) {
+    return snapshot.monitor_ready !== false && !snapshot.sample_mode && row.notification_eligible === true
+      && row.attention_eligible !== false && !row.source_unavailable && !row.refresh_pending && !row.history_checking
+      && !row.catalog_only && !row.open_only && !pending.has(row.key)
+      && Number(row.snoozed_until || 0) <= Number(snapshot.now || Date.now() / 1000)
+      && ["ready", "needs_you"].includes(row.status) && (!row.reconfirmation_silent || reminder);
+  }
+
+  function newSoundEvents(snapshot) {
+    if (snapshot.monitor_ready === false) return [];
+    const at = Number(snapshot.now || Date.now() / 1000);
+    if (soundBaseline === null) soundBaseline = at;
+    const events = [];
+    const present = new Set();
+    for (const row of snapshot.sessions) {
+      if (!row.key || !row.event_id || !["ready", "needs_you"].includes(row.status)) continue;
+      const signature = JSON.stringify([row.key, row.event_id]);
+      present.add(signature);
+      if (row.refresh_pending) continue;
+      const snooze = Number(row.snoozed_until || 0);
+      const handled = handledSoundEvents.get(signature);
+      const reminder = snooze > 0 && snooze <= at && handled !== undefined && handled < snooze;
+      if (handled === undefined || reminder) {
+        handledSoundEvents.set(signature, at);
+        if (state && (reminder || Number(row.attention_since ?? at) >= soundBaseline)
+            && soundEligible(row, snapshot, reminder)) {
+          events.push({ key: row.key, event_id: row.event_id, snoozed_until: snooze, reminder });
+        }
+      }
+    }
+    if (handledSoundEvents.size > 3000) {
+      const retired = [...handledSoundEvents.keys()].filter(key => !present.has(key));
+      for (const key of retired.slice(0, Math.max(0, retired.length - 3000))) handledSoundEvents.delete(key);
+    }
+    return events;
+  }
+
   async function refreshOnce() {
     try {
       const cursor = historyCursors[historyCursors.length - 1];
@@ -703,13 +746,12 @@
       const next = await request("/api/state" + suffix);
       if (cursor !== historyCursors[historyCursors.length - 1]) return;
       if (!next || !Array.isArray(next.sessions) || !Array.isArray(next.history) || !next.csrf_token) throw new Error("The monitor returned an incomplete update.");
-      const nextStatuses = new Map(next.sessions.filter(session => !isSnoozed(session)).map(session => [session.key, `${session.event_id || ""}:${session.history_checking ? session.confirmed_status || session.status : session.status}`]));
-      if (state && next.sessions.some(session => session.source_unavailable !== true && !session.history_checking && !session.reconfirmation_silent && session.notification_eligible !== false && !isSnoozed(session) && !pending.has(session.key) && ["ready", "needs_you"].includes(session.status) && previousStatuses.get(session.key) !== nextStatuses.get(session.key))) playAttentionSound();
-      previousStatuses = nextStatuses;
+      const sounds = newSoundEvents(next);
       state = next;
       serverOffset = Number(next.now || Date.now() / 1000) - Date.now() / 1000;
       connected = true;
       lastSuccess = Date.now() / 1000;
+      if (sounds.length) playAttentionSound(false, sounds);
     } catch (_) {
       connected = false;
       if (!state) {

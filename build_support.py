@@ -313,15 +313,12 @@ def build_collector(signing_identity=None, *, sandboxed=False, build_root=None, 
                "--hidden-import", "local_quota",
                "--osx-bundle-identifier",
                configuration.helper_id if configuration else "local.agentboard.collector"]
-    if store_profile:
-        for module in STORE_EXCLUDED_MODULES:
-            command.extend(["--exclude-module", module])
-    else:
+    # All current distributions use local sources. The direct app also reads
+    # approved status controls from visible provider windows.
+    for module in STORE_EXCLUDED_MODULES:
+        command.extend(["--exclude-module", module])
+    if not store_profile:
         command.extend(["--add-data", str(assets / "integrations") + os.pathsep + "integrations"])
-        command.extend(["--hidden-import", "usage_source", "--hidden-import", "claude_project_source",
-                        "--hidden-import", "claude_chat_source",
-                        "--hidden-import", "chatgpt_reply_source",
-                        "--hidden-import", "privacy_network", "--collect-data", "certifi"])
     if signing_identity and channel == "direct":
         command.extend(["--codesign-identity", signing_identity])
     if sandboxed:
@@ -339,6 +336,8 @@ def build_collector(signing_identity=None, *, sandboxed=False, build_root=None, 
     values["LSMinimumSystemVersion"] = "13.0"
     values["CFBundleDisplayName"] = "Agent Board Collector"
     values["NSAppDataUsageDescription"] = "Agent Board reads Codex and Claude’s local session files to show which chats are working or need your attention."
+    if not sandboxed:
+        values["AgentBoardLocalSourcesOnly"] = True
     if sandboxed:
         values["AgentBoardSandboxed"] = True
     if configuration:

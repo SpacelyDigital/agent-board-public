@@ -377,7 +377,7 @@ do {
     let arguments = child.arguments!
     let flag = arguments.firstIndex(of: "--claude-chat-status-file")!
     let snapshot = URL(fileURLWithPath: arguments[flag + 1])
-    check(arguments.contains("--claude-chats"), "local evidence and account catalog pass to the same collector")
+    check(!arguments.contains("--claude-chats"), "visible-window launches do not enable accounts")
     check(snapshot.path.hasPrefix(support.path + "/data/claude-chat-status-"), "native snapshot has this launch's private location")
     check(!FileManager.default.fileExists(atPath: snapshot.path), "no desktop polling before authenticated startup")
     until(2) { ready && FileManager.default.fileExists(atPath: snapshot.path) }
@@ -387,6 +387,37 @@ do {
     check(!FileManager.default.fileExists(atPath: snapshot.path), "stop removes the desktop snapshot")
     pump(2.1)
     check(!FileManager.default.fileExists(atPath: snapshot.path), "stopped generation cannot recreate the snapshot")
+}
+// Local-only parent metadata overrides every legacy opt-in, even if a caller sets it.
+do {
+    FakeHealth.reset()
+    let support = root.appendingPathComponent("local-windows")
+    let runtime = CollectorRuntime(bundle: Bundle(url: root.appendingPathComponent("windows.app"))!,
+        support: support, legacyPlist: root.appendingPathComponent("no-legacy.plist"), sandboxed: false,
+        startupTiming: .init(softAttempts: 2, hardSeconds: 1.5, retrySeconds: 0.02, requestSeconds: 0.05),
+        healthSession: session, portProvider: { 19999 })
+    let a = ["id":"11111111-1111-4111-8111-111111111111", "title":"Claude fixture", "status":"cooking"]
+    let b = ["id":"22222222-2222-4222-8222-222222222222", "title":"ChatGPT fixture", "status":"idle"]
+    runtime.usageEnabled = true; runtime.projectsEnabled = true
+    runtime.claudeChatsEnabled = true; runtime.chatGPTChatsEnabled = true
+    runtime.claudeDesktopChatReader = { [a] in [a] }
+    runtime.chatGPTDesktopChatReader = { [b] in [b] }
+    var ready = false
+    FakeHealth.handler = { _ in Reply(value: valid(runtime), delay: 0.02) }
+    runtime.start { if case .success = $0 { ready = true } }
+    let child = runtime.process!
+    let args = child.arguments!
+    check(args.contains("--local-sources-only") && args.contains("--no-projects") && args.contains("--no-usage")
+        && Set(args).isDisjoint(with: ["--usage","--projects","--claude-chats","--chatgpt-chats"]), "signed local-only capability blocks all legacy account opt-ins")
+    let claude = URL(fileURLWithPath: args[args.firstIndex(of:"--claude-chat-status-file")! + 1])
+    let gpt = URL(fileURLWithPath: args[args.firstIndex(of:"--chatgpt-chat-status-file")! + 1])
+    until(2) { ready && FileManager.default.fileExists(atPath:claude.path) && FileManager.default.fileExists(atPath:gpt.path) }
+    for (url,chat) in [(claude,a),(gpt,b)] {
+        let content = try! JSONSerialization.jsonObject(with:Data(contentsOf:url)) as! [String:Any]
+        check(content["chats"] as? [[String:String]] == [chat], "provider snapshots stay separate")
+    }
+    runtime.stop(); cleaned(runtime,"local-windows",child)
+    check(!FileManager.default.fileExists(atPath:claude.path) && !FileManager.default.fileExists(atPath:gpt.path), "stop removes both providers' receipts")
 }
 #endif
 session.invalidateAndCancel()
@@ -421,6 +452,8 @@ def helper_phase_checks(qa):
             self.sources = []
             self.store = Mock()
             events.append("monitor")
+        def request_stop(self):
+            self.stop.set()
         def workers(self):
             assert "server" in events, "bind before starting source reads"
             return ()
@@ -439,7 +472,7 @@ def helper_phase_checks(qa):
     try:
         with patch.object(sys, "argv", ["server", "--data-dir", str(qa / "fake-data"), "--no-usage", "--no-projects"]), \
              patch.object(server, "Monitor", Monitor), patch.object(server, "BoardHTTPServer", HTTP), \
-             patch.object(server.signal, "signal"), patch.object(server, "stop_all_processes"), \
+             patch.object(server.signal, "signal"),  \
              patch.object(server, "NativeLaunchFiles") as files, patch.object(server.threading, "Thread"):
             server.main()
             files.return_value.cleanup.assert_called_once()
@@ -489,7 +522,7 @@ def main():
     os.chmod(qa, 0o700)
     pins = {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest()
             for name in ("CollectorRuntime.swift", "MacApp.swift", "server.py")}
-    for name, body in {"hold": "#!/bin/sh\nwhile IFS= read -r line; do :; done\n", "sample": "#!/bin/sh\nwhile IFS= read -r line; do :; done\n", "exit": "#!/bin/sh\nexit 7\n",
+    for name, body in {"windows": "#!/bin/sh\nwhile IFS= read -r line; do :; done\n", "hold": "#!/bin/sh\nwhile IFS= read -r line; do :; done\n", "sample": "#!/bin/sh\nwhile IFS= read -r line; do :; done\n", "exit": "#!/bin/sh\nexit 7\n",
                        "invalid": "#!/missing-owned-fixture-interpreter\n"}.items():
         app = qa / (name + ".app")
         contents = app / "Contents"
@@ -500,7 +533,7 @@ def main():
         with (contents / "Info.plist").open("wb") as file:
             plistlib.dump({"CFBundleIdentifier": "local.agentboard.startupfixture." + name,
                           "CFBundlePackageType": "APPL", "CFBundleVersion": "1",
-                          "AgentBoardStoreDistribution": name == "sample"}, file)
+                          "AgentBoardLocalSourcesOnly": name == "windows", "AgentBoardStoreDistribution": name == "sample"}, file)
     (qa / "codex").mkdir()
     (qa / "claude").mkdir()
     swift = qa / "main.swift"

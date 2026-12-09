@@ -33,23 +33,6 @@ from codex_source import CodexSource
 from chat_links import (DESKTOP_CHAT_ID, DESKTOP_CHAT_ID_PREFIX, DESKTOP_CHAT_URLS,
                         chat_url, open_command, UnsupportedChatLink)
 
-if os.environ.get("AGENT_BOARD_SANDBOX") == "1":
-    # The signed sandbox entry sets this before importing the server. Store
-    # packages omit these legacy account/executable readers entirely.
-    UsageSource = ClaudeProjectSource = None
-
-    def stop_all_processes():
-        pass
-else:
-    from claude_project_source import ClaudeProjectSource
-    from chatgpt_source import ChatGPTSource
-    from chatgpt_status import ChatGPTStatusReader
-    from chatgpt_monitor import ChatGPTConversationSource
-    from claude_chat_source import ClaudeChatAccountReader
-    from claude_chat_monitor import ClaudeChatConversationSource
-    from usage_source import UsageSource
-    from process_reader import stop_all_processes
-
 ROOT = Path(__file__).resolve().parent
 LOG = logging.getLogger("agent-board")
 SNAPSHOT_LOCK_TIMEOUT = 1.0
@@ -97,12 +80,23 @@ class SnapshotBusy(OSError):
 class Monitor:
     def __init__(self, data_dir, codex_root=None, claude_root=None, interval=2, usage_enabled=False, projects_enabled=False,
                  claude_desktop_root=None, sandbox=False, source_grants=None, store_profile=False, sample_mode=False,
-                 claude_chat_source=None, chatgpt_chat_source=None):
+                 claude_chat_source=None, chatgpt_chat_source=None, local_sources_only=False):
+        self.local_sources_only = not sandbox
+        if usage_enabled or projects_enabled:
+            raise ValueError("Account sources are unavailable in this edition.")
         if store_profile and not sandbox:
             raise ValueError("The Store profile requires sandbox source access.")
         desktop_chat_sources = {provider: reader for provider, reader in
                                 (("claude", claude_chat_source), ("chatgpt", chatgpt_chat_source))
                                 if reader is not None}
+        if self.local_sources_only:
+            for provider, reader in desktop_chat_sources.items():
+                expected = ClaudeDesktopChatSource if provider == "claude" else ChatGPTDesktopChatSource
+                if type(reader) is not expected:
+                    raise ValueError("Only local desktop observations are supported in this edition.")
+                reader.visible_only = True
+                if provider == "chatgpt":
+                    reader.allow_window_ids = False
         if desktop_chat_sources and (sandbox or store_profile or sample_mode
                                      or any(root is not None for root in
                                             (codex_root, claude_root, claude_desktop_root))):
@@ -147,14 +141,16 @@ class Monitor:
         self.store_profile = store_profile
         self.sample_mode = sample_mode
         self.desktop_chat_sources = desktop_chat_sources
-        self.hidden_desktop_providers = DESKTOP_CHAT_URLS.keys() - desktop_chat_sources.keys()
+        self.hidden_desktop_providers = (set(DESKTOP_CHAT_URLS) if self.local_sources_only else
+                                         DESKTOP_CHAT_URLS.keys() - desktop_chat_sources.keys())
         self.sources = [] if sample_mode else [
             _UnselectedSource("codex") if not source_allowed["codex"] else
-            CodexSource(codex_root, confine_paths=True, snapshot_parent=board_directory) if sandbox else CodexSource(codex_root),
+            CodexSource(codex_root, confine_paths=sandbox or self.local_sources_only, snapshot_parent=board_directory),
             _UnselectedSource("claude") if not source_allowed["claude"] else
             ClaudeSource(claude_root, desktop_root=Path(claude_desktop_root),
                          desktop_scope_root=Path(claude_desktop_root),
-                         allow_commands=False, confine_paths=True) if sandbox else ClaudeSource(claude_root)]
+                         allow_commands=False, confine_paths=True) if sandbox else
+            ClaudeSource(claude_root, allow_commands=not self.local_sources_only, confine_paths=self.local_sources_only)]
         self.interval = interval
         self.health = []
         self.source_completed = {}
@@ -168,22 +164,24 @@ class Monitor:
         self.stop = threading.Event()
         self.last_scan = None
         self.token = secrets.token_urlsafe(32)
-        self.project_source = (ClaudeProjectSource(ownership_receipt=self._claude_ownership_receipt)
-                               if not sandbox and projects_enabled and codex_root is None and claude_root is None else None)
+        self.project_source = None
         self.project_scope = None
+        self.project_recheck = threading.Event()
         self.project_failed_channels = set()
         self.project_confirmed = set()
+        self.project_receipt_times = {}
         self.project_channels = set()
         self.project_health = ({"id": "claude_projects", "name": "Claude projects", "available": False,
                                 "detail": "Claude project status is connecting.", "last_seen": None}
                                if self.project_source else None)
         # Usage has its own worker and lock. Network or Keychain delays cannot
         # prevent the local conversation board from refreshing or being reviewed.
-        self.usage_source = UsageSource() if not sandbox and usage_enabled and codex_root is None and claude_root is None else None
+        self.usage_source = None
         self.usage_lock = threading.Lock()
-        self.local_claude_quota = ClaudeLocalQuota(claude_root) if sandbox and not store_profile and source_grants["claude"] else None
+        self.local_claude_quota = (ClaudeLocalQuota(claude_root or Path.home() / ".claude")
+                                  if (sandbox or self.local_sources_only) and not store_profile and source_grants["claude"] else None)
         self.local_codex_usage = None
-        self.local_codex_granted = sandbox and source_grants["codex"]
+        self.local_codex_granted = (sandbox or self.local_sources_only) and source_grants["codex"]
         self.usage = [{"id": provider, "name": name, "available": False, "stale": False,
                        "loading": self.usage_source is not None, "updated_at": None, "windows": [],
                        "error": None if self.usage_source is not None else (
@@ -340,6 +338,9 @@ class Monitor:
                 with self.lock:
                     self.desktop_views[provider] = view
                     self._publish_health(status, True)
+                    if provider == "claude" and self.project_source is not None and self.project_scope is None:
+                        if getattr(view, "ownership_checked_at", None) is not None:
+                            self.project_recheck.set()
             elif isinstance(source, _UnselectedSource):
                 detail = ("Choose the Codex folder in Setup and Permissions to connect this source."
                           if provider == "codex" else
@@ -348,7 +349,7 @@ class Monitor:
                     self.store.mark_unavailable(provider, detail, source_kind="local" if provider == "claude" else None)
                     self._publish_health({"id": ident, "name": name, "available": False,
                                           "detail": detail, "last_seen": None}, True)
-                if self.sandbox and provider == "codex":
+                if (self.sandbox or self.local_sources_only) and provider == "codex":
                     self.refresh_local_usage([], time.time())
             else:
                 self._scan_local_source(source, provider)
@@ -370,7 +371,7 @@ class Monitor:
             source.tracked_ids = {ident for ident in self.store.session_ids("claude")
                                   if not ident.startswith(("project:", DESKTOP_CHAT_ID_PREFIX))}
         observations, status = source.scan(now, self.store.activated_at)
-        if self.sandbox and provider == "codex":
+        if (self.sandbox or self.local_sources_only) and provider == "codex":
             for observation in observations:
                 if observation.get("history_checking") is True:
                     continue
@@ -408,7 +409,7 @@ class Monitor:
                     "This conversation was not found in the latest source scan. Its last working state is unconfirmed.",
                     present_keys=present_keys, source_kind="local" if provider == "claude" else None)
             self._publish_health(status, True)
-        if self.sandbox and provider == "codex":
+        if (self.sandbox or self.local_sources_only) and provider == "codex":
             self.refresh_local_usage(local_codex_readings, now)
 
     def refresh_local_usage(self, readings, now):
@@ -448,6 +449,10 @@ class Monitor:
                 self._refresh_result("status", False)
                 self._warn("Conversation collector interrupted; retrying without recording source contents.")
             self.stop.wait(self.interval)
+
+    def request_stop(self):
+        self.stop.set()
+        self.project_recheck.set()
 
     def workers(self):
         from functools import partial
@@ -513,6 +518,9 @@ class Monitor:
             self.project_source.tracked_ids = self.store.tracked_project_keys()
         now = time.time()
         observations, health = self.project_source.scan(now, self.store.activated_at)
+        self._publish_projects(observations, health)
+
+    def _publish_projects(self, observations, health):
         scope = health.pop("_account_scope", None)
         if not isinstance(scope, str) or not re.fullmatch(r"[0-9a-f]{64}", scope):
             scope = None
@@ -542,6 +550,8 @@ class Monitor:
             self.project_confirmed = {row["id"] for row in observations
                                       if row.get("metadata_only") is not True and
                                       0 <= received_at - row.get("project_status_observed_at", 0) <= 35}
+            self.project_receipt_times = {row["id"]: row["project_status_observed_at"] for row in observations
+                                          if row["id"] in self.project_confirmed}
             self.project_health = health
 
     def run_projects(self):
@@ -556,21 +566,84 @@ class Monitor:
                 self._warn("Project collector interrupted; retrying without recording source contents.")
             # Keep a start-to-start cadence. Slow history verification must
             # not add another full polling interval to the visible state lag.
-            self.stop.wait(max(0, 15 - (time.monotonic() - started)))
+            due = started + 15
+            while not self.stop.is_set():
+                delay = max(0, due - time.monotonic())
+                if not delay or not self.project_recheck.wait(delay):
+                    break
+                self.project_recheck.clear()
+                if self.stop.is_set():
+                    break
+                try:
+                    with self.lock:
+                        waiting = self.project_scope is None
+                    if waiting:
+                        rows, health = self.project_source.recheck_ownership(time.time())
+                        if health.get("_account_scope"):
+                            self._publish_projects(rows, health)
+                except Exception:
+                    self._warn("Project ownership recheck failed; waiting for the scheduled refresh.")
+
+    def _visible_project_work(self, now, desktop_scope):
+        if not desktop_scope or desktop_scope != self.project_scope:
+            return set()
+        view = self.desktop_views.get("claude")
+        scope, observed, working = getattr(view, "project_work", (None, 0, ()))
+        if scope != desktop_scope or not 0 <= now - observed <= DesktopChatSource.MAX_AGE or not working:
+            return set()
+        keys = ("claude:project:" + scope + ":" + ident[len("project:"):] for ident in working)
+        return {key for key, row in self.store.get_many(keys).items()
+                if row.get("source_kind") == "project" and row.get("project_role") == "thread"
+                and row.get("project_scope") == scope and row["id"] in working
+                and row.get("project_channel_id") in self.project_channels
+                and row["id"] == f"project:{row.get('project_channel_id')}:thread:{row.get('project_thread_id')}"}
+
+    @staticmethod
+    def _apply_visible_project_work(snapshot, working_keys):
+        if not working_keys:
+            return
+        for group in ("sessions", "background"):
+            for row in list(snapshot[group]):
+                if row["key"] not in working_keys:
+                    continue
+                old_status = row["status"]
+                row.update(status="cooking", detail="Claude is working in this project thread.",
+                           notification_eligible=False, _desktop_project_work=True)
+                for field in ("attention_since", "preview", "preview_kind", "preview_at"):
+                    row.pop(field, None)
+                if group == "sessions":
+                    snapshot["counts"][old_status] -= 1
+                    snapshot["counts"]["cooking"] += 1
+                elif group == "background" and row.get("placement_override") != "background":
+                    row.pop("background_reason", None)
+                    snapshot[group].remove(row)
+                    snapshot["sessions"].append(row)
+                    snapshot["counts"]["cooking"] += 1
 
     def snapshot(self, reviewed_before=None):
         if not self.lock.acquire(timeout=SNAPSHOT_LOCK_TIMEOUT):
             raise SnapshotBusy("The local collector is still refreshing.")
         try:
-            snapshot = self.store.snapshot(hidden_desktop_providers=self.hidden_desktop_providers,
-                                           project_scope=self.project_scope, reviewed_before=reviewed_before)
             now = time.time()
             desktop_scopes = {provider: source.ownership_scope() for provider, source in self.desktop_views.items()
                               if hasattr(source, "ownership_scope")}
+            working_keys = self._visible_project_work(now, desktop_scopes.get("claude"))
+            snapshot = self.store.snapshot(hidden_desktop_providers=self.hidden_desktop_providers,
+                                           project_scope=self.project_scope, reviewed_before=reviewed_before,
+                                           working_keys=working_keys)
             for provider, source in self.desktop_views.items():
-                idle = source.open_chats(now)
-                saved = self.store.session_ids(provider, candidates=idle)
-                snapshot["background"].extend(item for ident, item in idle.items() if ident not in saved)
+                if self.local_sources_only:
+                    for item in source.visible_chats(now).values():
+                        if item["status"] == "cooking":
+                            snapshot["sessions"].append(item)
+                            snapshot["counts"]["cooking"] += 1
+                        else:
+                            snapshot["background"].append(item)
+                else:
+                    idle = source.open_chats(now)
+                    saved = self.store.session_ids(provider, candidates=idle)
+                    snapshot["background"].extend(item for ident, item in idle.items() if ident not in saved)
+            self._apply_visible_project_work(snapshot, working_keys)
             sources = self._health_snapshot()
             source_health = {source.get("id"): source for source in sources}
             for group in ("sessions", "history", "background"):
@@ -581,7 +654,7 @@ class Monitor:
                         continue
                     source_id = item["provider"]
                     desktop_chat = self.desktop_views.get(source_id) if item.get("source_kind") == "desktop_chat" else None
-                    if item.get("source_kind") == "desktop_chat" and source_id in self.desktop_chat_sources:
+                    if (item.get("source_kind") == "desktop_chat" or item.get("visible_only")) and source_id in self.desktop_chat_sources:
                         source_id = self.desktop_chat_sources[source_id].source_id
                     elif source_id == "claude" and (item.get("source_kind") == "project"
                                                    or item["id"].startswith("project:")):
@@ -613,6 +686,13 @@ class Monitor:
                         unavailable = True
                         detail = "Claude did not confirm that this chat still needs input."
                         item["notification_eligible"] = False
+                    if item.pop("_desktop_project_work", False):
+                        # A matching open thread is live even if a neighboring
+                        # cloud request timed out. This path never confirms Ready.
+                        unavailable = False
+                    elif source_id == "claude_projects" and item.get("notification_eligible"):
+                        item["notification_eligible"] = bool(not unavailable and
+                            0 <= now - self.project_receipt_times.get(item["id"], 0) <= 35)
                     item["source_unavailable"] = unavailable
                     item["source_unavailable_detail"] = (
                         " ".join(detail.split())[:240] if isinstance(detail, str) and detail.strip()
@@ -645,7 +725,10 @@ class Monitor:
         with self.lock:
             provider, _, ident = key.partition(":")
             source = self.desktop_views.get(provider)
-            return source.open_chats(time.time()).get(ident) if source is not None else None
+            if source is None:
+                return None
+            rows = source.visible_chats(time.time()) if self.local_sources_only else source.open_chats(time.time())
+            return rows.get(ident)
 
 
 class BoardHTTPServer(ThreadingHTTPServer):
@@ -924,9 +1007,14 @@ class Handler(BaseHTTPRequestHandler):
         key, action = unquote(pieces[3]), pieces[4]
         try:
             provider, _, ident = key.partition(":")
-            if provider in self.monitor.hidden_desktop_providers and ident.startswith(DESKTOP_CHAT_ID_PREFIX):
+            local_window = None
+            if getattr(self.monitor, "local_sources_only", False) and ident.startswith((DESKTOP_CHAT_ID_PREFIX, "project:")):
+                local_window = self.monitor.open_desktop_chat(key) if action == "open" else None
+                if local_window is None:
+                    raise KeyError(key)
+            elif provider in self.monitor.hidden_desktop_providers and ident.startswith(DESKTOP_CHAT_ID_PREFIX):
                 raise KeyError(key)
-            if provider == "claude" and ident.startswith("project:"):
+            elif provider == "claude" and ident.startswith("project:"):
                 owner = getattr(self.monitor, "project_scope", None)
                 if not owner or not ident.startswith("project:" + owner + ":"):
                     raise KeyError(key)
@@ -945,7 +1033,7 @@ class Handler(BaseHTTPRequestHandler):
             elif action == "open":
                 if self.monitor.sample_mode:
                     return self.respond(409, {"error": "Sample chats cannot open a provider app."})
-                session = self.monitor.store.get(key)
+                session = local_window or self.monitor.store.get(key)
                 if session is None:
                     session = self.monitor.open_desktop_chat(key)
                 if session is None:
@@ -1133,7 +1221,8 @@ class NativeLaunchFiles:
                     captured = self._read(self.launch_lock_name, 0)
                     instance_id = self.launch_lock_name[len(".collector-launch-"):-len(".lock")]
                     names = (".collector-access-" + instance_id, ".source-bookmarks-" + instance_id + ".json",
-                             "claude-chat-status-" + instance_id + ".json", ".claude-chat-status-" + instance_id + ".tmp")
+                             "claude-chat-status-" + instance_id + ".json", ".claude-chat-status-" + instance_id + ".tmp",
+                             "chatgpt-chat-status-" + instance_id + ".json", ".chatgpt-chat-status-" + instance_id + ".tmp")
                     def absent(name):
                         try:
                             os.stat(name, dir_fd=self.directory, follow_symlinks=False)
@@ -1166,6 +1255,7 @@ class DesktopChatSource:
     """Confirm only Cooking followed by Idle in consecutive observed snapshots."""
 
     MAX_AGE = 12
+    EMPTY_MAX_AGE = 75
     MAX_BYTES = 65_536
     MAX_CHATS = 64
     DIAGNOSTIC_FLAGS = {"deadline_reached", "request_limit_reached"}
@@ -1182,6 +1272,7 @@ class DesktopChatSource:
     }
 
     def __init__(self, launch_files, path, instance_id):
+        self.visible_only = False
         validate_native_chat_launch(launch_files, instance_id)
         name = self.provider + "-chat-status-" + instance_id + ".json"
         token_name = ".collector-access-" + instance_id
@@ -1230,7 +1321,8 @@ class DesktopChatSource:
             raise ValueError("Invalid desktop chat status.")
         observed = value["observed_at"]
         rows = value["chats"]
-        if (not BoardStore._finite_number(observed) or not now - self.MAX_AGE <= observed <= now + 2
+        age_limit = self.EMPTY_MAX_AGE if self.visible_only and rows == [] else self.MAX_AGE
+        if (not BoardStore._finite_number(observed) or not now - age_limit <= observed <= now + 2
                 or not isinstance(rows, list) or len(rows) > self.MAX_CHATS):
             raise ValueError("Invalid or expired desktop chat status.")
         chats = {}
@@ -1238,6 +1330,11 @@ class DesktopChatSource:
             if not isinstance(row, dict) or set(row) != {"id", "title", "status"}:
                 raise ValueError("Invalid desktop chat.")
             ident, title, status = row["id"], row["title"], row["status"]
+            if (self.provider == "claude" and isinstance(ident, str)
+                    and re.fullmatch(r"project:chan_[A-Za-z0-9_]{6,120}:thread:cmsg_[A-Za-z0-9_]{6,120}", ident)
+                    and title == "" and status == "cooking" and ident not in chats):
+                chats[ident] = ("", "cooking")
+                continue
             if (not valid_desktop_chat_id(self.provider, ident) or ident in chats
                     or not isinstance(title, str) or len(title) > 500
                     or any(0xd800 <= ord(char) <= 0xdfff for char in title)
@@ -1261,6 +1358,11 @@ class DesktopChatSource:
                      and observed - self.observed_at <= self.MAX_AGE else {})
             observations, cooking, idle = [], {}, {}
             for ident, (title, state) in chats.items():
+                if ident.startswith("project:"):
+                    if self.visible_only:
+                        started = prior.get(ident, (observed, ""))[0]
+                        cooking[ident] = (started, "Claude project thread")
+                    continue
                 session_id = DESKTOP_CHAT_ID_PREFIX + ident
                 previous = prior.get(session_id)
                 if previous and not DESKTOP_CHAT_ID.fullmatch(ident) and previous[1] != title:
@@ -1274,12 +1376,12 @@ class DesktopChatSource:
                     if previous is None:
                         continue
                     started = previous[0]
-                    status, updated, detail = "ready", observed, f"Review the latest activity in {self.name} Desktop."
+                    status, updated, detail = "disconnected", observed, f"{self.name} Desktop is idle. A final reply has not been confirmed."
                 observations.append({"provider": self.provider, "source_kind": "desktop_chat", "id": session_id,
                                      "title": title, "status": status, "detail": detail, "started_at": started,
                                      "updated_at": updated, "event_id": f"desktop-chat:{ident}:{started}",
                                      "confirmed_live": state == "cooking", **self.link_fields(ident)})
-            if observations:
+            if observations and not self.visible_only:
                 store.apply(observations, now)
             self.cooking, self.idle = cooking, idle
             self.observed_at, self.content_hash = observed, content_hash
@@ -1301,6 +1403,28 @@ class DesktopChatSource:
                         "updated_at": self.observed_at, "notification_eligible": False,
                         **self.link_fields(ident[len(DESKTOP_CHAT_ID_PREFIX):])}
                 for ident, title in self.idle.items()}
+
+    def visible_chats(self, now):
+        """Only the current local window can disclose its title and exact link."""
+        if (not self.visible_only or not self.available or self.observed_at is None
+                or not 0 <= now - self.observed_at <= self.MAX_AGE):
+            return {}
+        rows = self.open_chats(now)
+        for row in rows.values():
+            row["visible_only"] = True
+        for ident, (started, title) in self.cooking.items():
+            if ident.startswith("project:"):
+                _, channel, _, thread = ident.split(":")
+                fields = {"source_kind": "visible_project", "can_open": True, "open_label": "Open Claude",
+                          "open_url": "claude://code/project/" + channel + "?thread=" + thread}
+            else:
+                fields = {"source_kind": "desktop_chat", **self.link_fields(ident[len(DESKTOP_CHAT_ID_PREFIX):])}
+            rows[ident] = {"key": self.provider + ":" + ident, "id": ident, "provider": self.provider,
+                           "title": title, "visible_only": True, "status": "cooking", "started_at": started,
+                           "updated_at": started, "event_id": "visible:" + ident + ":" + str(started),
+                           "detail": f"{self.name} shows this conversation is working.",
+                           "notification_eligible": False, **fields}
+        return rows
 
     def link_fields(self, ident):
         if DESKTOP_CHAT_ID.fullmatch(ident):
@@ -1371,8 +1495,7 @@ def parse_arguments(argv=None):
     parser.add_argument("--claude-desktop-root", type=Path, help="Explicit authorized Claude Desktop support folder.")
     parser.add_argument("--claude-chat-status-file", type=Path, help="Private status file for an opted-in direct native launch.")
     parser.add_argument("--chatgpt-chat-status-file", type=Path, help="Private status file for opted-in ChatGPT chat monitoring.")
-    parser.add_argument("--chatgpt-chats", action="store_true", help="Monitor exact ChatGPT conversation IDs using the existing sign-in.")
-    parser.add_argument("--claude-chats", action="store_true", help="Monitor Claude web and desktop conversations using the existing sign-in.")
+    parser.add_argument("--local-sources-only", action="store_true", help="Use local coding sessions and observed desktop windows.")
     parser.add_argument("--sandbox", action="store_true", help="Require sandbox source grants and disable unsupported account helpers.")
     parser.add_argument("--store-profile", action="store_true", help="Use the sandboxed Mac App Store presentation.")
     parser.add_argument("--sample-mode", action="store_true", help="Show isolated built-in samples without accessing providers.")
@@ -1380,12 +1503,8 @@ def parse_arguments(argv=None):
     parser.add_argument("--instance-id", default=None, help="Native launch identity used to verify the owned collector.")
     parser.add_argument("--access-token-file", type=Path, help="Private native display access file; required for packaged launches.")
     parser.add_argument("--parent-lifetime-stdin", action="store_true", help="Stop when the native owner's private stdin lifetime pipe closes.")
-    usage = parser.add_mutually_exclusive_group()
-    usage.add_argument("--usage", dest="usage_enabled", action="store_true", help="Explicitly enable direct provider account-usage reads.")
-    usage.add_argument("--no-usage", dest="usage_enabled", action="store_false", help="Keep provider account-usage reads disabled.")
-    projects = parser.add_mutually_exclusive_group()
-    projects.add_argument("--projects", dest="projects_enabled", action="store_true", help="Explicitly enable direct Anthropic project reads.")
-    projects.add_argument("--no-projects", dest="projects_enabled", action="store_false", help="Keep authenticated Claude project reads disabled.")
+    parser.add_argument("--no-usage", dest="usage_enabled", action="store_false", help=argparse.SUPPRESS)
+    parser.add_argument("--no-projects", dest="projects_enabled", action="store_false", help=argparse.SUPPRESS)
     parser.set_defaults(usage_enabled=False, projects_enabled=False)
     return parser, parser.parse_args(argv)
 
@@ -1394,13 +1513,11 @@ def main():
     parser, args = parse_arguments()
     args.store_profile = args.store_profile or os.environ.get("AGENT_BOARD_STORE_PROFILE") == "1"
     args.sandbox = args.sandbox or args.store_profile or os.environ.get("AGENT_BOARD_SANDBOX") == "1"
-    if (args.claude_chat_status_file is not None or args.chatgpt_chat_status_file is not None or args.chatgpt_chats or args.claude_chats) and (
+    if (args.claude_chat_status_file is not None or args.chatgpt_chat_status_file is not None) and (
             args.sandbox or args.store_profile or args.sample_mode
             or not args.parent_lifetime_stdin or not args.instance_id or args.access_token_file is None
             or any(root is not None for root in (args.codex_root, args.claude_root, args.claude_desktop_root))):
         parser.exit(2, "Desktop chat status requires a direct native launch.\n")
-    if args.chatgpt_chats and args.chatgpt_chat_status_file is not None:
-        parser.exit(2, "Choose one ChatGPT conversation source.\n")
     if args.sample_mode and (not args.sandbox or not args.store_profile or args.usage_enabled or args.projects_enabled
                              or getattr(sys, "frozen", False) and os.environ.get("AGENT_BOARD_STORE_PROFILE") != "1"):
         parser.exit(2, "Sample mode requires the Store sandbox with account helpers disabled.\n")
@@ -1451,8 +1568,8 @@ def main():
             return
         stopping.set()
         if monitor is not None:
-            monitor.stop.set()
-        stop_all_processes()
+            monitor.request_stop()
+
         if server is not None:
             threading.Thread(target=server.shutdown, daemon=True).start()
     signal.signal(signal.SIGTERM, stop_server)
@@ -1473,21 +1590,14 @@ def main():
                                    if args.chatgpt_chat_status_file is not None else None)
             if chatgpt_chat_source is not None:
                 chatgpt_chat_source.allow_window_ids = False
-            if args.chatgpt_chats:
-                validate_native_chat_launch(launch_files, args.instance_id)
-                chatgpt_chat_source = ChatGPTConversationSource(ChatGPTSource(), ChatGPTStatusReader(Path.home() / ".codex"),
-                    state_path=args.data_dir / "chatgpt-chat-baseline.json")
-            if args.claude_chats:
-                validate_native_chat_launch(launch_files, args.instance_id)
-                claude_chat_source = ClaudeChatConversationSource(ClaudeChatAccountReader(),
-                    state_path=args.data_dir / "claude-chat-baseline.json", desktop_source=claude_chat_source)
         except ValueError:
             parser.exit(2, "Desktop chat status requires this launch's private file.\n")
         LOG.info("startup phase=construct_readers")
         monitor = Monitor(args.data_dir, args.codex_root, args.claude_root, max(0.5, args.interval),
                           args.usage_enabled, args.projects_enabled, args.claude_desktop_root, args.sandbox,
                           source_grants=source_grants, store_profile=args.store_profile, sample_mode=args.sample_mode,
-                          claude_chat_source=claude_chat_source, chatgpt_chat_source=chatgpt_chat_source)
+                          claude_chat_source=claude_chat_source, chatgpt_chat_source=chatgpt_chat_source,
+                          local_sources_only=args.local_sources_only)
         if stopping.is_set():
             return
         try:
@@ -1513,12 +1623,12 @@ def main():
     finally:
         try:
             if monitor is not None:
-                monitor.stop.set()
+                monitor.request_stop()
                 for source in monitor.desktop_chat_sources.values():
                     close = getattr(source, "close", None)
                     if close is not None:
                         close()
-            stop_all_processes()
+
             if server is not None:
                 server.server_close()
             for worker in workers:

@@ -13,7 +13,7 @@ const end = native.indexOf('"""', begin + 16);
 assert(begin > 0 && end > begin);
 const bridge = native.slice(begin + 'let script = """'.length, end);
 assert.equal(bridge.split('\\(arguments)').length, 2);
-const row = {key:'codex:audio-fixture',id:'audio-fixture',provider:'codex',title:'Audio fixture',project:'Example',status:'cooking',event_id:'fixture-start',updated_at:1,can_open:false};
+const row = {key:'codex:audio-fixture',id:'audio-fixture',provider:'codex',title:'Audio fixture',project:'Example',status:'cooking',event_id:'fixture-start',updated_at:1,can_open:false,notification_eligible:true};
 let current = {...row};
 const server = http.createServer((req, res) => {
   const pathname = new URL(req.url, 'http://localhost').pathname;
@@ -141,6 +141,32 @@ const server = http.createServer((req, res) => {
     await page.evaluate(() => {Object.defineProperty(document,'hasFocus',{configurable:true,value:()=>false});window.releaseAudioFetch();});
     await page.waitForFunction(() => window.__audioDecoded === 1);
     assert.equal(await page.evaluate(() => window.__audioPlayed.length),0,'audio loading in foreground started after background transition');
+    await page.locator('#sound-toggle').click();
+    // Begin decoding in a fresh context, then resume the same chat before
+    // allowing the file fetch to finish. Keep this window focused throughout.
+    current={...row,status:'cooking',event_id:'final-turn'};
+    await page.reload();await page.waitForFunction(()=>document.querySelector('#cooking-count').textContent==='1');
+    await page.locator('#appearance-menu > summary').click();
+    await page.evaluate(()=>{
+      Object.defineProperty(document,'hasFocus',{configurable:true,value:()=>true});
+      const original=window.fetch;
+      window.fetch=async(...args)=>{
+        if(String(args[0]).startsWith('/sounds/'))await new Promise(resolve=>{window.releaseWorkingSound=resolve});
+        return original(...args);
+      };
+    });
+    await page.locator('#sound-toggle').click();
+    current={...row,status:'ready',event_id:'transient-response'};
+    await page.waitForFunction(()=>typeof window.releaseWorkingSound==='function');
+    current={...row,status:'cooking',event_id:'continued-turn'};
+    await page.waitForFunction(()=>document.querySelector('#cooking-count').textContent==='1');
+    await page.evaluate(()=>window.releaseWorkingSound());
+    await page.waitForFunction(()=>window.__audioDecoded===1);
+    assert.equal(await page.evaluate(()=>window.__audioPlayed.length),0,'resumed chat played obsolete decoded sound');
+    current={...row,status:'ready',event_id:'real-final-response'};
+    await page.waitForFunction(()=>window.__audioPlayed.length===1);
+    await page.waitForTimeout(2300);
+    assert.equal(await page.evaluate(()=>window.__audioPlayed.length),1,'unchanged final completion repeated');
     await page.locator('#sound-toggle').click();
     let geometryChecks = 0;
     for (const width of [270,390,1080]) for (const layout of ['ledger','split','columns','focus','instrument']) {

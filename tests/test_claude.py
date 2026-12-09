@@ -26,7 +26,7 @@ class ClaudeSourceTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_explicit_root_never_discovers_desktop_even_when_it_equals_default(self):
-        with patch("claude_source.Path.home", return_value=self.root), patch("claude_source._find_claude") as finder:
+        with patch("claude_source.Path.home", return_value=self.root), patch("shutil.which") as finder:
             source = ClaudeSource(self.root / ".claude")
         finder.assert_not_called()
         self.assertIsNone(source.command)
@@ -51,12 +51,6 @@ assert sys.modules['process_reader'] is None
                                 timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
 
-    def test_enabled_command_output_limit_falls_back_without_leaking_output(self):
-        from process_reader import OutputLimitExceeded
-        self.source.command = "/fixture/claude"
-        with patch("process_reader.read_process", side_effect=OutputLimitExceeded("fixture private output")) as reader:
-            self.assertEqual(self.source._live_sessions(self.now), ({}, False))
-        reader.assert_called_once()
 
     def write(self, *events):
         with self.path.open("a") as stream:
@@ -907,6 +901,28 @@ assert sys.modules['process_reader'] is None
         self.assertEqual(len(items), 1)
         self.assertFalse(items[0]["confirmed_live"])
         self.assertEqual(items[0]["status"], "ready")
+
+    def test_end_turn_on_thinking_or_tool_block_and_retained_done_wait_for_visible_reply(self):
+        self.write(self.prompt())
+        for idx, blocks in enumerate((
+            [{"type": "thinking", "thinking": "private reasoning fixture"}],
+            [{"type": "text", "text": "I will check."}, {"type": "tool_use", "id": "tool", "name": "Read"}],
+            [{"type": "redacted_thinking", "data": "redacted"}],
+            [{"type": "text", "text": "   "}],
+            [{"type": "text", "text": "A completed response."}],
+        )):
+            event = self.assistant(timestamp=self.now + idx)
+            event["message"].update(id="same-reply", content=blocks)
+            self.write(event)
+            with patch.object(self.source, "_live_sessions", return_value=({"session-1": {"state": "done"}}, True)):
+                row = self.scan()
+            if idx < 4:
+                self.assertEqual(row["status"], "cooking")
+                self.assertNotEqual(row.get("preview_kind"), "reply")
+            else:
+                self.assertEqual(row["status"], "ready")
+                self.assertEqual(row["preview"], "A completed response.")
+            self.assertEqual(row["turn_id"], "prompt-1")
 
     def test_subagent_and_meta_records_do_not_complete_main_turn(self):
         self.write(self.prompt(), {"type": "user", "isMeta": True, "timestamp": self.now,

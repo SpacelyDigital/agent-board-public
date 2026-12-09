@@ -1,6 +1,5 @@
-"""Frozen collector entry point, including its isolated credential-read helpers."""
+"""Launch the local coding and visible-window collector."""
 
-import runpy
 import sys
 import os
 import json
@@ -49,9 +48,14 @@ def main():
     # cannot change which support/payment controls this bundle exposes.
     os.environ.pop("AGENT_BOARD_STORE_PROFILE", None)
     if getattr(sys, "frozen", False):
+        os.environ.pop("AGENT_BOARD_LOCAL_SOURCES_ONLY", None)
         info_path = Path(sys.executable).parent.parent / "Info.plist"
         try:
             info = plistlib.loads(info_path.read_bytes())
+            if info.get("AgentBoardLocalSourcesOnly") is True:
+                os.environ["AGENT_BOARD_LOCAL_SOURCES_ONLY"] = "1"
+            elif "AgentBoardLocalSourcesOnly" in info and type(info["AgentBoardLocalSourcesOnly"]) is not bool:
+                raise ValueError
             if info.get("AgentBoardStoreDistribution") is True:
                 if (info.get("AgentBoardSandboxed") is not True
                         or info.get("AgentBoardStoreSupportStrategy") not in {"hidden", "us-external"}):
@@ -60,42 +64,18 @@ def main():
                 os.environ["AGENT_BOARD_SANDBOX"] = "1"
         except (OSError, ValueError, TypeError, AttributeError):
             raise SystemExit("The packaged collector distribution profile is invalid.") from None
-    if getattr(sys, "frozen", False) and os.environ.get("AGENT_BOARD_STORE_PROFILE") != "1":
-        import certifi
-        # The build machine's OpenSSL paths may not exist on the recipient Mac.
-        os.environ["SSL_CERT_FILE"] = certifi.where()
-    helper = {
-        "--read-claude-usage": "usage_source",
-        "--read-projects": "claude_project_source",
-        "--read-claude-chats": "claude_chat_source",
-    }
-    if os.environ.get("AGENT_BOARD_SANDBOX") == "1" and sys.argv[1:2] in (
+    if sys.argv[1:2] in (
             ["--read-claude-usage"], ["--read-projects"], ["--read-claude-chats"], ["--authorize-claude"],
             ["--reader-watchdog"], ["--reader-launch"]):
         # A sandbox build must never fall back to saved credentials or spawn
         # a provider executable, even if a helper mode is invoked directly.
-        raise SystemExit("This account helper is unavailable in the sandbox preview.")
-    if len(sys.argv) == 3 and sys.argv[1] == "--reader-watchdog":
-        from process_reader import watch_reader_groups
-        watch_reader_groups(int(sys.argv[2]))
-    elif len(sys.argv) >= 5 and sys.argv[1] == "--reader-launch" and sys.argv[3] == "--":
-        from process_reader import launch_reader
-        launch_reader(int(sys.argv[2]), sys.argv[4:])
-    elif sys.argv[1:] == ["--authorize-claude"]:
-        from usage_source import authorize_claude_account
-        try:
-            print(json.dumps(authorize_claude_account()))
-        except Exception:
-            print(json.dumps({"ok": False, "error": "Claude account access is unavailable."}))
-    elif len(sys.argv) == 2 and sys.argv[1] in helper:
-        runpy.run_module(helper[sys.argv[1]], run_name="__main__")
-    else:
-        # The native app owns this group, including isolated usage/project
-        # helpers. Quit and privacy-setting changes can stop every owned read.
-        if os.getpgid(0) != os.getpid():
-            os.setsid()
-        from server import main as run_server
-        run_server()
+        if os.environ.get("AGENT_BOARD_SANDBOX") == "1":
+            raise SystemExit("This account helper is unavailable in the sandbox preview.")
+        raise SystemExit("This account helper is unavailable in this edition.")
+    if os.getpgid(0) != os.getpid():
+        os.setsid()
+    from server import main as run_server
+    run_server()
 
 
 if __name__ == "__main__":

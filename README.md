@@ -2,89 +2,17 @@
 
 Agent Board shows which coding chats are working, waiting for input or ready to review. Open returns to the original chat. Reviewed keeps a local history and leaves the source chat intact.
 
-## Editions and release status
+## Editions
 
-| Edition | Features | Availability on December 9, 2026 |
-| --- | --- | --- |
-| Full Mac edition | Local Codex and Claude Code sessions, with optional regular chats, Claude projects and account usage | [Stable signed download, build 68](https://github.com/SpacelyDigital/agent-board-public/releases/tag/engineering-0.2.5-build68). [Signed rollback backup, build 83](https://github.com/SpacelyDigital/agent-board-public/releases/tag/full-0.2.5-build83-backup). |
-| Mac App Store edition | Local Codex and Claude Code sessions from selected folders | [Store engineering backups](https://github.com/SpacelyDigital/agent-board-public/releases/tag/store-0.2.5-build72-backup). The November 12, 2026 readback of the version 0.2.5 draft showed build 70, Missing Compliance, and Prepare for Submission with manual release selected. |
+The direct Mac edition monitors local Codex and Claude Code sessions. With Accessibility permission, it can show activity in visible Claude and ChatGPT desktop windows that expose an exact conversation link. It can also show an active visible Claude project thread and local Codex usage when the source reports it. The Store edition uses read-only grants to the selected coding-session folders. Both editions run on Apple silicon with macOS 13 or later.
 
-The latest engineering candidates are [full Mac build 94](https://github.com/SpacelyDigital/agent-board-public/releases/tag/full-0.2.5-build94-candidate) and [coding-only preview 95](https://github.com/SpacelyDigital/agent-board-public/releases/tag/coding-only-0.2.5-build95-preview). They share a source revision. The full candidate includes a signed Mac app. The Store preview is for local testing. The stable download and the last verified Apple draft are listed above.
+[Direct build 96](https://github.com/SpacelyDigital/agent-board-public/releases/tag/full-0.2.5-build96-candidate) is a Developer ID signed, notarized candidate. [Coding build 97](https://github.com/SpacelyDigital/agent-board-public/releases/tag/coding-only-0.2.5-build97-preview) is an ad hoc Store engineering preview. Its package has not been delivered to TestFlight or submitted for review.
 
-Engineering changes address active chats disappearing between tool steps, provider outages delaying other chats, and recovery of local reviews. Consumer release checks include sustained disk usage, accessibility and clean upgrades. The Store edition also requires a matching distribution profile, an owner-approved export classification and a TestFlight installation. [App Store readiness](APP_STORE_READINESS.md)
+## Rebuilding the public source
 
-To verify an exported source snapshot, run `python3 prepare_source.py --verify .` from its root. This checks the source file list, sizes, SHA-256 digests, executable modes, and the digest in `BUILD-RECEIPT.json`. New edition-specific package receipts and the signed app’s `AgentBoardSourceManifestSHA256` Info.plist key identify their source manifest. Earlier releases retain the evidence supplied with those releases.
+Run `python3 prepare_source.py --verify .` to verify the checked-in source inventory. On an Apple silicon Mac, run `python3 bootstrap_build.py`, then run each build script with `.local/build-venv/bin/python`. Choose a fresh build number. `build_release.py --version 0.2.5 --build-number <n>` creates a direct preview. `build_store.py --preview --version 0.2.5 --bundle-id com.spacelydigital.agentboard --build-number <n> --support-strategy hidden --output build/store-preview-<n>` creates the coding-only preview.
 
-## Monitoring
-
-The board reuses its database connection and skips unchanged writes. Codex index
-reads also reuse a validated connection; when a read-only folder cannot support
-SQLite sidecars, a bounded snapshot stays in memory rather than being copied to
-disk each scan. Review and Snooze no longer wait for a full provider scan.
-Measured resource checks are required in addition to the unit suite before release.
-
-ChatGPT conversations now use exact IDs from OpenAI's recent-conversation list
-and the desktop app's local catalog, with reply-status requests directly to OpenAI. Codex windows no
-longer create additional ChatGPT cards. Older observations that could not verify
-conversation identity are preserved locally outside conversation lists after a private local backup.
-Usage percentages and credit balances display whole numbers. Claude account
-access failures give actionable guidance, and explicitly disabled usage credits
-are shown as turned off.
-
-Usage requests back off after failures and respect the provider's retry delay.
-The last successful reading remains visible with its age and retry state.
-Healthy slower polling shows the reading's age and next scheduled check;
-failed or overdue checks and expired reset windows remain marked stale.
-Both providers use the same row sizing, including when one has an error.
-Claude project status observation times are kept separate from message times,
-so resuming work can clear an older attention state before a new reply appears.
-Idle and resolved project threads check their newest replies with a bounded read
-and verify the thread state again before reporting completion. The verified
-assistant message owns the reply identity, so changing the thread state alone
-cannot resurface a reviewed reply. Cached reply verification expires after one
-minute. Older system notices cannot hide a recent reply behind the history limit.
-Ordinary Claude chats use verified account metadata for both web and desktop
-activity. The board follows exact conversation IDs while the browser is in the
-background or the desktop app is showing another chat. Completion requires a
-new settled reply marker and message identity; a rename cannot create a reply
-alert. A private account-scoped checkpoint preserves Reviewed state across
-restarts and catches replies that finish between checks. Existing chat cards
-keep their identities and review state.
-If Claude omits activity fields, the incomplete response cannot erase known
-chats or create a completion. The prior verified reading keeps its original
-expiry while the reader retries; a prolonged gap is shown as unavailable.
-
-Conversation collectors retry after temporary storage or read failures. Connection
-health expires when a collector stops refreshing, and a stalled refresh cannot
-hold the dashboard request open indefinitely. Saved review state is retained.
-Account readers also recover if a worker cannot start. Reply markers are committed
-only when their lifecycle state is saved, and selecting an old ChatGPT branch
-does not create a new reply alert. Usage values are rounded once when displayed.
-
-Local transcript verification follows the verified content history when files
-are replaced or reindexed. An unchanged replacement cannot turn an old reviewed
-reply into a new alert; a changed transcript still requires verification.
-Recently active Codex histories receive scan time while older histories continue
-to make progress within the same read budget. A large history backlog cannot
-consume every polling cycle before an active chat is checked.
-
-Recent ChatGPT conversations are discovered directly from OpenAI even when the
-desktop catalog has not refreshed. This is not an account-wide history export.
-A Ready event uses the final assistant reply's verified identifier and
-completion state. The bounded latest-turn check also catches replies that
-finish between status polls. Title changes and old completed conversations do
-not create new reply alerts. Account-scoped completion markers survive restarts.
-Catalog-only chats remain accessible in Background with their status marked
-unavailable. Claude discovery reads up to 100 recent conversations per check.
-The full edition uses the account already signed in on this Mac. Account updates
-can arrive while the browser tab is closed. If Claude omits live status from its
-account feed, optional macOS Accessibility access can confirm that an open
-Claude Desktop chat is working. A browser-only chat can show a confirmed
-completion even when its live working status is unavailable.
-Saved account-chat replies are checked against the current sign-in before they
-can count as attention or send notifications. Replies from another sign-in stay
-saved locally with an unconfirmed status; returning to their original
-account restores their status without changing review history.
+This export contains the local coding, desktop-window and quota readers. The signed release was built from a frozen workspace whose manifest also covered retired account code that the packager excluded. The public export has its own manifest. Original artifact checksums and the frozen manifest hash are recorded in [the artifact provenance](SIGNED-ARTIFACT-PROVENANCE.json). A rebuild from this tree carries the public manifest and its own signature.
 
 ## Historical shipping candidate, November 6, 2026
 
@@ -185,15 +113,7 @@ Close the window to keep monitoring from the menu bar. Quit stops the owned
 collector. Setup and Permissions controls source folders, notifications and
 opening at login. Retry Monitoring remains available after a collector failure.
 
-The direct edition can read account usage through its optional provider
-connections. The Store edition shows Codex weekly usage only when verified local
-session records contain it. It has no Claude account usage or Claude quota
-plugin. Local readings show their age and can be absent or stale; they do not
-confirm a fresh allowance or the active account. Agent Board never sends a prompt
-to refresh usage. Forget Source Folders stops local monitoring and removes the
-saved grants while retaining board history, names and review choices. To remove
-stored board data, choose Open Local Data Folder, quit the app, then remove that
-folder. Provider chats and macOS preferences remain separate.
+Codex usage comes from the local source when a verified reading is available.
 
 ## Privacy and optional support
 

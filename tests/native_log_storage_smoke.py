@@ -167,31 +167,40 @@ do {
     let liveToken = try privateEntry(".collector-access-" + liveID, in: launches, text: String(repeating: "a", count: 64))
     let liveManifest = try privateEntry(".source-bookmarks-" + liveID + ".json", in: launches, text: "{}")
     #if AGENT_BOARD_DIRECT
-    for tick in 1...60 { try lease.writeClaudeStatus([], observedAt: Double(tick)) }
-    try check(!FileManager.default.fileExists(atPath: lease.claudeStatusURL.path), "unchanged empty observations produce no snapshot writes")
+    for tick in 1...60 { try lease.writeStatus(.claude, chats: [], observedAt: Double(tick)) }
+    try check(!FileManager.default.fileExists(atPath: lease.statusURL(.claude).path), "unchanged empty observations produce no snapshot writes")
+    try lease.writeStatus(.chatgpt, chats: [], observedAt: 1, publishEmpty: true)
+    let openWindows = lease.statusURL(.chatgpt)
+    let empty = try Data(contentsOf: openWindows)
+    for tick in 2...60 { try lease.writeStatus(.chatgpt, chats: [], observedAt: Double(tick), publishEmpty: true) }
+    try check(try Data(contentsOf: openWindows) == empty, "successful empty local scans are bounded and distinct from lost permission")
+    try lease.writeStatus(.chatgpt, chats: [], observedAt: 61, publishEmpty: true)
+    try check(try Data(contentsOf: openWindows) != empty, "local empty scan renews after sixty seconds")
+    lease.clearStatus(.chatgpt)
+    try check(!FileManager.default.fileExists(atPath: openWindows.path), "revoked access immediately removes the empty receipt")
     let chat = ["id": "11111111-1111-4111-8111-111111111111", "title": "Fixture chat", "status": "cooking"]
-    try lease.writeClaudeStatus([chat], observedAt: 100)
-    let status = lease.claudeStatusURL
-    try lease.writeClaudeStatus([chat], observedAt: 103)
+    try lease.writeStatus(.claude, chats: [chat], observedAt: 100)
+    let status = lease.statusURL(.claude)
+    try lease.writeStatus(.claude, chats: [chat], observedAt: 103)
     let initial = try JSONSerialization.jsonObject(with: Data(contentsOf: status)) as! [String: Any]
     try check(try mode(status) == 0o600 && initial["chats"] as? [[String: String]] == [chat] && initial["observed_at"] as? Double == 100,
               "native snapshot is private and contains only exact chat metadata")
-    try lease.writeClaudeStatus([["id": chat["id"]!, "title": "Fixture chat", "status": "idle"]], observedAt: 104)
+    try lease.writeStatus(.claude, chats: [["id": chat["id"]!, "title": "Fixture chat", "status": "idle"]], observedAt: 104)
     let next = try JSONSerialization.jsonObject(with: Data(contentsOf: status)) as! [String: Any]
     try check(try mode(status) == 0o600 && next["observed_at"] as? Double == 104,
               "atomic replacement retains private mode and publishes new observation")
     let temporary = launches.appendingPathComponent(".claude-chat-status-" + liveID + ".tmp")
     try check(!FileManager.default.fileExists(atPath: temporary.path), "snapshot replacement does not leave a temporary file")
-    lease.clearClaudeStatus()
+    lease.clearStatus(.claude)
     try check(!FileManager.default.fileExists(atPath: status.path), "loss of native observation clears its snapshot")
     let unrelatedStatus = try privateEntry("desktop-status-canary", in: launches, text: "untouched")
     try FileManager.default.createSymbolicLink(at: status, withDestinationURL: unrelatedStatus)
     var rejectedStatus = false
-    do { try lease.writeClaudeStatus([chat], observedAt: 105) } catch { rejectedStatus = true }
+    do { try lease.writeStatus(.claude, chats: [chat], observedAt: 105) } catch { rejectedStatus = true }
     try check(rejectedStatus && (try String(contentsOf: unrelatedStatus, encoding: .utf8) == "untouched"),
               "snapshot publisher rejects a symlink without touching the target")
     try FileManager.default.removeItem(at: status)
-    try lease.writeClaudeStatus([chat], observedAt: 106)
+    try lease.writeStatus(.claude, chats: [chat], observedAt: 106)
     _ = try privateEntry(temporary.lastPathComponent, in: launches, text: "partial")
     #endif
     try check(try NativeLaunchLease.sweep(in: launches).isEmpty, "a second launch preserves the live owner's shared lock")

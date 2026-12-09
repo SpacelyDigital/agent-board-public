@@ -105,7 +105,10 @@ class StorePrivacyTests(unittest.TestCase):
         self.assertIn("The full direct-download version monitors local coding chats", support)
         self.assertIn("A separate, reduced Store candidate", support)
         self.assertIn("Claude usage is not available in this edition", support)
-        self.assertIn("direct-download edition can request usage through its optional account connections", support)
+        self.assertIn("Direct build 96 displays usage from available local records", support)
+        current, archived = direct.split("<h2>Optional account connections in builds through 94</h2>")
+        self.assertIn("does not request account balances", current)
+        self.assertIn("Claude Safe Storage", archived)
         self.assertNotIn("Claude requires the optional local usage plugin", support)
         self.assertNotIn("Usage is a local observation, not a live account connection", support)
         self.assertIn("Your board history, names and review choices are retained", support)
@@ -120,8 +123,12 @@ class StorePrivacyTests(unittest.TestCase):
         self.assertIn("it keeps the board's history, names and review choices", notes)
         self.assertIn("owner-approved Codex and Claude Code Mac App Store scope", notes)
         self.assertIn("Scope approval does not authorize App Review submission or release", notes)
+        readme = (ROOT / "README.md").read_text()
+        self.assertIn("Direct build 96", readme)
+        self.assertIn("Coding build 97", readme)
+        self.assertIn("SIGNED-ARTIFACT-PROVENANCE.json", readme)
         for path in ("DISTRIBUTION.md", "APP_STORE_READINESS.md", "APP_STORE_PACKAGING.md",
-                     "README.md", "store-listing/README.md"):
+                     "store-listing/README.md"):
             current = " ".join((ROOT / path).read_text().split("## Historical", 1)[0].split())
             with self.subTest(current_status=path):
                 self.assertIn("build 70", current.lower())

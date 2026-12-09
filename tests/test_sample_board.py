@@ -36,7 +36,7 @@ class SampleBoardTests(unittest.TestCase):
         self.addCleanup(self.guards.close)
         self.readers = [self.guards.enter_context(patch(
             "server." + name, side_effect=AssertionError(name + " constructed in sample mode")))
-            for name in ("CodexSource", "ClaudeSource", "ClaudeLocalQuota", "UsageSource", "ClaudeProjectSource")]
+            for name in ("CodexSource", "ClaudeSource", "ClaudeLocalQuota")]
         self.server = None
 
     def monitor(self, **overrides):

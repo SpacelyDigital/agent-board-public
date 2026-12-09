@@ -44,6 +44,83 @@ struct ClaudeChatStatusProof {
                      "Positive Stop evidence does not require a complete idle scan")
 
         #if AGENT_BOARD_DIRECT
+        let channel = "chan_example1"
+        let thread = "cmsg_example2"
+        let key = "project:" + channel + ":thread:" + thread
+        func projectID(_ link: String) -> String? {
+            URL(string: link).flatMap(ClaudeChatStatus.projectThreadID(from:))
+        }
+        for prefix in ["/epitaxy/project/", "/code/project/"] {
+            let base = "https://claude.ai" + prefix + channel
+            precondition(projectID(base + "?thread=" + thread) == key)
+            for invalid in [base, base + "/?thread=" + thread, base + "?thread=x", base + "?thread=%63msg_example2",
+                            base + "?thread=" + thread + "&thread=cmsg_another", base + "?thread=" + thread + "#other",
+                            base + "?view=" + thread, base + "?thread=" + thread + "&x=y",
+                            base.replacingOccurrences(of: "claude.ai", with: "example.com") + "?thread=" + thread,
+                            base.replacingOccurrences(of: "chan_", with: "shortcut_") + "?thread=" + thread] {
+                precondition(projectID(invalid) == nil)
+            }
+        }
+        precondition(projectID("https://claude.ai/chat/" + id) == nil)
+        precondition(chatID("https://claude.ai/code/project/" + channel + "?thread=" + thread) == nil)
+
+        final class Control {
+            let role: String
+            var name: String
+            var children: [Control]
+            var hidden = false
+            init(_ role: String, _ name: String = "", _ children: [Control] = []) {
+                self.role = role; self.name = name; self.children = children
+            }
+        }
+        let fake = Control("AXStaticText", "Claude is working")
+        let messages = Control("AXGroup", "Thread messages", [fake])
+        let latest = Control("AXGroup", "Latest from this thread")
+        let input = Control("AXTextArea", "Write your reply to Claude")
+        let status = Control("AXStaticText", "Claude is working")
+        let panel = Control("AXGroup", "Threads", [Control("AXGroup", "", [messages]), status, latest, Control("AXGroup", "", [input])])
+        let side = Control("AXGroup", "sidebar", [panel]); side.hidden = true
+        let root = Control("AXWebArea", "", [side, panel])
+        var readStatuses = [Control]()
+        let scan = DesktopChatAccessibilityReader.ProjectPanel<Control>(
+            role: { $0.role }, excluded: { $0.hidden },
+            namedGroup: { $0.name == $1 },
+            workingText: { readStatuses.append($0); return $0.name == "Claude is working" },
+            composer: { $0.name == "Write your reply to Claude" }, children: { $0.children },
+            available: { true })
+        precondition(scan.working(in: root) && readStatuses.count == 1 && readStatuses[0] === status)
+        panel.children.remove(at: 1)
+        precondition(!scan.working(in: root) && readStatuses.count == 1)
+        panel.children.insert(status, at: 1); input.name = "Write your prompt to Claude"
+        precondition(!scan.working(in: root))
+        input.name = "Write your reply to Claude"; status.hidden = true
+        precondition(!scan.working(in: root))
+        status.hidden = false; messages.hidden = true
+        precondition(!scan.working(in: root))
+        messages.hidden = false; root.children = [side]
+        precondition(!scan.working(in: root))
+        precondition(!readStatuses.contains { $0 === fake })
+        root.children = [panel]
+        panel.children = [Control("AXGroup", "", [
+            Control("AXGroup", "", [messages]), Control("AXGroup", "", [status]),
+            Control("AXGroup"), Control("AXGroup", "", [latest, Control("AXGroup", "", [input])])])]
+        precondition(scan.working(in: root), "Nested Electron wrappers must retain the same thread boundaries")
+        precondition(scan.reading(in: root, for: key, currentID: { key }) ==
+                         ClaudeChatStatus.Reading(id: key, title: "", status: .cooking))
+        precondition(scan.reading(in: root, for: key, currentID: { "project:chan_example1:thread:cmsg_another" }) == nil)
+        precondition(scan.reading(in: root, for: key, currentID: { nil }) == nil)
+        var identityReads = 0
+        precondition(scan.reading(in: root, for: key, currentID: {
+            identityReads += 1
+            return identityReads == 1 ? key : "project:chan_example1:thread:cmsg_another"
+        }) == nil)
+        let previousReads = readStatuses.count
+        panel.children[0].children.insert(Control("AXStaticText", "Claude is working"), at: 2)
+        precondition(!scan.working(in: root) && previousReads == readStatuses.count)
+        panel.children[0].children.remove(at: 2)
+        input.hidden = true
+        precondition(!scan.working(in: root) && previousReads == readStatuses.count)
+
         let profile = DesktopChatAccessibilityReader.Profile.claude
         precondition(profile.composerLabels.contains("Write your prompt to Claude"))
         precondition(profile.idleLabels.contains("Send"), "An exact Claude chat can expose the shorter Send label")

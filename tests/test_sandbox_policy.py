@@ -153,9 +153,35 @@ class FrozenStoreEntryTests(unittest.TestCase):
                 patch.dict(sys.modules, {"server": server}), \
                 patch.dict(os.environ, {"AGENT_BOARD_STORE_PROFILE": "untrusted-shell-flag"}, clear=True), \
                 patch("builtins.__import__", side_effect=guarded_import), \
-                patch("collector_entry.os.getpgid", return_value=os.getpid()), \
-                patch("collector_entry.runpy.run_module", side_effect=AssertionError("Account helper dispatched")):
+                patch("collector_entry.os.getpgid", return_value=os.getpid()):
             collector_entry.main()
+
+    def test_signed_local_direct_entry_blocks_legacy_helpers_before_import(self):
+        info_path = self.contents / "Info.plist"
+        info_path.write_bytes(plistlib.dumps({"AgentBoardLocalSourcesOnly": True}))
+        server_fixture = types.ModuleType("server")
+        server_fixture.main = lambda: self.calls.append(os.getenv("AGENT_BOARD_LOCAL_SOURCES_ONLY"))
+        regular_import = builtins.__import__
+        def restricted_import(name, *args, **kwargs):
+            if name in {"certifi", "process_reader", "usage_source", "claude_project_source", "claude_chat_source",
+                        "claude_chat_monitor", "chatgpt_status", "chatgpt_monitor", "privacy_network"}:
+                self.fail("A local-only package imported an account or command helper")
+            return regular_import(name, *args, **kwargs)
+        for arg in ("--authorize-claude", "--read-claude-usage", "--read-projects", "--read-claude-chats",
+                    "--reader-watchdog", "--reader-launch", None):
+            with self.subTest(arg=arg), patch.object(sys, "frozen", True, create=True), \
+                    patch.object(sys, "executable", str(self.executable)), \
+                    patch.object(sys, "argv", ["collector"] + ([arg] if arg else [])), \
+                    patch.dict(os.environ, {"AGENT_BOARD_LOCAL_SOURCES_ONLY": "0"}, clear=True), \
+                    patch.dict(sys.modules, {"server": server_fixture}), \
+                    patch("builtins.__import__", side_effect=restricted_import), \
+                    patch("collector_entry.os.getpgid", return_value=os.getpid()):
+                if arg:
+                    with self.assertRaisesRegex(SystemExit, "account helper is unavailable"):
+                        collector_entry.main()
+                else:
+                    collector_entry.main()
+        self.assertEqual(self.calls, ["1"])
 
     def test_both_reviewed_store_strategies_reach_server_with_sandbox_and_without_direct_imports(self):
         for strategy in ("hidden", "us-external"):
@@ -216,13 +242,10 @@ class SandboxPolicyTests(unittest.TestCase):
 
     def monitor(self):
         return Monitor(self.root / "data", self.root / "codex", self.root / "claude",
-                       usage_enabled=True, projects_enabled=True,
                        claude_desktop_root=self.root / "desktop/claude-code-sessions", sandbox=True)
 
     def test_unsupported_credential_and_external_command_paths_cannot_start(self):
-        with patch("claude_source._find_claude", side_effect=AssertionError("External discovery")), \
-                patch("server.UsageSource", side_effect=AssertionError("Credential read")), \
-                patch("server.ClaudeProjectSource", side_effect=AssertionError("Account read")):
+        with patch("shutil.which", side_effect=AssertionError("External discovery")):
             monitor = self.monitor()
             monitor.scan()
             self.assertIsNone(monitor.sources[1].command)

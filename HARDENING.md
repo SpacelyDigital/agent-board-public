@@ -123,9 +123,6 @@ Run commands from the repository root with development dependencies installed. P
 ```sh
 python3 -m unittest discover -s tests
 python3 tests/stress_browser.py --profiles 300 --concurrency 2 --seed 20261030
-python3 tests/privacy_network_smoke.py
-python3 tests/reader_lifetime_smoke.py
-python3 tests/native_parent_lifetime_smoke.py
 python3 tests/native_state_smoke.py
 python3 tests/native_notification_smoke.py
 python3 tests/native_navigation_smoke.py
@@ -134,8 +131,6 @@ python3 tests/native_navigation_smoke.py
 After building the packaged application, the frozen process checks accept its collector executable, and the native runtime check uses the built app with disposable fixtures:
 
 ```sh
-python3 tests/reader_lifetime_smoke.py "build/Agent Board.app/Contents/Helpers/AgentBoardCollector.app/Contents/MacOS/agent-board-collector"
-python3 tests/native_parent_lifetime_smoke.py "build/Agent Board.app/Contents/Helpers/AgentBoardCollector.app/Contents/MacOS/agent-board-collector"
 python3 tests/native_runtime_smoke.py
 ```
 

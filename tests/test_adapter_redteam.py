@@ -16,9 +16,6 @@ from unittest.mock import patch
 
 from claude_source import ClaudeSource, _prompt_caption, _task_caption, _timestamp as claude_timestamp
 from codex_source import CodexSource, _FileState, _timestamp as codex_timestamp
-from claude_project_source import _collect, _session_token, ProjectUnavailable
-from process_reader import OutputLimitExceeded, read_process
-from usage_source import _claude_usage_grant, parse_claude_usage, parse_codex_usage, UsageUnavailable
 
 NOW = 1_800_000_000.0
 
@@ -83,7 +80,7 @@ class AdapterRedteamTests(unittest.TestCase):
                                  + b"\n" + b"[" * 1500 + b"0" + b"]" * 1500 + b"\n{partial")
                 os.utime(path, (NOW, NOW))
                 expected[ident] = ("ready", "needs_you", "cooking", "disconnected")[index % 4]
-            with patch("claude_source._find_claude", side_effect=AssertionError("No installed CLI may be used")):
+            with patch("shutil.which", side_effect=AssertionError("No installed CLI may be used")):
                 source = ClaudeSource(root)
                 source.tracked_ids = set(expected)
                 rows, health = source.scan(NOW, NOW - 60)
@@ -110,35 +107,7 @@ class AdapterRedteamTests(unittest.TestCase):
             self.assertTrue(math.isfinite(state.transition_at))
             json.dumps({"at": state.transition_at, "preview_at": state.preview_at}, allow_nan=False)
 
-    def test_project_schema_mutations_keep_authority_and_identity_separate(self):
-        class FakeClient:
-            def __init__(self, mutation): self.mutation = mutation
-            def get(self, path):
-                if path == "/v1/code/channels?scope=all":
-                    return {"data": [{"id": "chan_fixture123", "name": "Fixture", "channel_session_id": "cse_fixture123"}]}
-                if "/sessions/" in path:
-                    return {"id": "cse_fixture123", "status_bucket": "blocked", "last_event_at": NOW - 5}
-                if "/timeline?" in path:
-                    return {"data": [{"id": "cmsg_fixture123", "has_thread": True, "thread_status": "needs_input",
-                                      "last_reply_at": NOW - 1, **self.mutation}]}
-                return {"data": []}
-        values = [None, True, False, 0, [], {}, [{}], {"id": []}, "x", math.nan, math.inf]
-        for field in ("bound_sessions", "thread_status", "last_reply_at", "reply_count", "body", "thread_preview", "id"):
-            for value in values:
-                rows, _ = _collect(NOW, NOW - 60, set(), {}, FakeClient({field: value}))
-                json.dumps(rows, allow_nan=False)
-                for row in rows:
-                    self.assertTrue(row["open_url"].startswith("claude://code/project/chan_fixture123"))
 
-    def test_nonfinite_or_overflow_times_and_usage_are_rejected(self):
-        for value in (math.nan, math.inf, -math.inf, 10**1000):
-            self.assertEqual(claude_timestamp(value), 0)
-            self.assertEqual(codex_timestamp(value), 0)
-            with self.assertRaises(UsageUnavailable):
-                parse_claude_usage({"five_hour": {"utilization": value, "resets_at": NOW}})
-        for value in (None, [], True, "secret fixture response"):
-            for parser in (parse_claude_usage, parse_codex_usage):
-                with self.assertRaises(UsageUnavailable): parser(value)
 
     def test_index_rollout_identity_mismatch_cannot_finish_another_chat(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -181,36 +150,8 @@ class AdapterRedteamTests(unittest.TestCase):
         self.assertEqual(_prompt_caption("<system>Private fixture</system>\nBuild a simple local dashboard for agents"),
                          "Build a simple local dashboard for agents")
 
-    def test_account_tokens_reject_header_controls_nonfinite_expiry_and_wrong_origin(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            (root / "config.json").write_text(json.dumps({"lastKnownAccountUuid": "active", "oauth:tokenCacheV2": base64.b64encode(b"fixture").decode()}))
-            for module, function, scope, exception in (("usage_source", _claude_usage_grant, "user:profile", UsageUnavailable),
-                                                       ("claude_project_source", _session_token, "user:sessions:claude_code", ProjectUnavailable)):
-                for token, expiry in (("fixture\r\nX-Secret: escaped", NOW * 1000 + 10000), ("fixture", math.inf), ("", NOW * 1000 + 10000)):
-                    cache = {"acct:active|client:organization:https://api.anthropic.com:" + scope: {"token": token, "expiresAt": expiry}}
-                    with patch(module + "._keychain_password", return_value=b"fixture"), patch(module + "._active_claude_org", return_value="organization"), patch(module + "._decrypt_chromium", return_value=json.dumps(cache).encode()):
-                        with self.assertRaises(exception): function(root, NOW)
 
 
-class ProcessReaderRedteamTests(unittest.TestCase):
-    def test_output_is_bounded_while_the_child_is_running(self):
-        started = time.monotonic()
-        with self.assertRaises(OutputLimitExceeded):
-            read_process([sys.executable, "-c", "import os,time; os.write(1,b'x'*65536); time.sleep(60)"], timeout=3, max_output=2048)
-        self.assertLess(time.monotonic() - started, 2)
-
-    def test_child_cannot_hold_stdin_write_past_timeout(self):
-        started = time.monotonic()
-        with self.assertRaises(subprocess.TimeoutExpired):
-            read_process([sys.executable, "-c", "import time; time.sleep(60)"], input=b"x" * (4 * 1024 * 1024), timeout=0.2, max_output=2048)
-        self.assertLess(time.monotonic() - started, 2)
-
-    def test_timeout_discards_secret_stderr(self):
-        with self.assertRaises(subprocess.TimeoutExpired) as caught:
-            read_process([sys.executable, "-c", "import os,time; os.write(2,b'Bearer secret-fixture'); time.sleep(60)"], timeout=0.2, max_output=2048)
-        self.assertIsNone(caught.exception.output)
-        self.assertIsNone(caught.exception.stderr)
 
 
 if __name__ == "__main__":

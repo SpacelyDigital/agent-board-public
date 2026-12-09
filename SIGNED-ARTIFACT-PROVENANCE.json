@@ -1,0 +1,30 @@
+{
+  "version": "0.2.5",
+  "original_frozen_source_manifest_sha256": "c21fe699602bb569c510c13abc1cea4cd9ca7f3a5a9d1d2725c6830fb8656fc0",
+  "original_frozen_source_commit": "3ff3c6ef5f0d73b187337f358c0079b9dbe59ce3",
+  "direct_build": 96,
+  "store_preview_build": 97,
+  "full_artifacts": [
+    {
+      "name": "Agent-Board-0.2.5-build96-macOS-arm64.zip",
+      "bytes": 11023152,
+      "sha256": "942728d5a0a087d51901b8ecf1693816a8ced4f3f326eed2b1788f0535822d33"
+    },
+    {
+      "name": "Agent-Board-0.2.5-build96-macOS-arm64.dmg",
+      "bytes": 12777565,
+      "sha256": "1453e5e899c0591bd6be64918e379dd99927b2014451baa471ecb929e6b95147"
+    }
+  ],
+  "store_preview_artifacts": [
+    {
+      "name": "Agent-Board-0.2.5-build97-unsigned-store-preview.pkg",
+      "bytes": 10910245,
+      "sha256": "5edd0bfd8269aa0ecaa0c3667dfa52899c166bde912570a059ea66bf32611c27"
+    }
+  ],
+  "source_export": "This public source inventory excludes legacy readers. Its own manifest verifies the reproducible public inputs.",
+  "signed_release": "https://github.com/SpacelyDigital/agent-board-public/releases/tag/full-0.2.5-build96-candidate",
+  "coding_preview_release": "https://github.com/SpacelyDigital/agent-board-public/releases/tag/coding-only-0.2.5-build97-preview",
+  "original_frozen_source_manifest": "SIGNED-ARTIFACT-SOURCE-MANIFEST.json"
+}

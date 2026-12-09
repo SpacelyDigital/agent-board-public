@@ -67,6 +67,14 @@ const server=http.createServer(async(req,res)=>{
     const restored=async()=>{await page.locator('#count-ready').filter({hasText:/^2$/}).waitFor();await page.waitForFunction(()=>![...document.querySelectorAll('button')].some(button=>button.textContent==='Working…'));};
     for(const layout of ['ledger','split','columns','focus','instrument']){
       await load(layout);
+      sessions[0].visible_only=true;sessions[0].status='cooking';await update();
+      const windowCard=page.locator('article[data-key="a"]');
+      assert(await windowCard.locator('[data-action="open"]').isEnabled(), 'visible desktop chat can be opened');
+      assert(await windowCard.locator('[data-action="review"]').isHidden(), 'transient chat hides Review');
+      assert(await windowCard.locator('[data-menu]').isHidden(), 'transient chat hides edit controls');
+      await windowCard.dispatchEvent('contextmenu');
+      assert(await windowCard.locator('[data-menu-action="rename"]').isHidden(), 'context click cannot open transient edit controls');
+      delete sessions[0].visible_only;sessions[0].status='ready';await update();
       await open('a').focus();await update();await check(layout,'unchanged poll preserves Open',{key:'a',action:'open'});
       sessions[0].status='cooking';await update();await check(layout,'automatic Ready to Cooking preserves Open',{key:'a',action:'open'});
       sessions[0].status='ready';await update();

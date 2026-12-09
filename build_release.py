@@ -12,7 +12,7 @@ import subprocess
 
 from install import ROOT, build_app
 from prepare_source import source_identity, verify_app_source
-from build_support import AppConfiguration, validate_bundle
+from build_support import AppConfiguration, STORE_EXCLUDED_MODULES, validate_bundle
 
 
 def run(*arguments):
@@ -46,7 +46,19 @@ def verify_release_identity(app, configuration):
             raise SystemExit("The app and collector must match the requested direct release identity.")
         if metadata.get("AgentBoardSandboxed") or metadata.get("AgentBoardDistributionChannel", "").startswith("store-"):
             raise SystemExit("Store/sandbox candidates use build_store.py.")
+        if metadata.get("AgentBoardLocalSourcesOnly") is not True:
+            raise ValueError("The direct app and helper must declare the local source policy.")
     return info
+
+
+def verify_direct_reader_exclusions(helper_executable):
+    from PyInstaller.archive.readers import CArchiveReader
+    table = CArchiveReader(str(helper_executable)).open_embedded_archive("PYZ.pyz").toc
+    for module in table:
+        if module.split(".", 1)[0] in STORE_EXCLUDED_MODULES:
+            raise ValueError("An account or provider command reader entered the local collector: " + module)
+    if not {"server", "claude_source", "codex_source"} <= set(table):
+        raise ValueError("The direct collector is missing a required local source.")
 
 
 def main():
@@ -67,6 +79,7 @@ def main():
         raise SystemExit("Build the app before using --skip-build.")
     info = verify_release_identity(app, configuration)
     verify_app_source(app, identity["source_manifest_sha256"])
+    verify_direct_reader_exclusions(app / "Contents/Helpers/AgentBoardCollector.app/Contents/MacOS/agent-board-collector")
     run("/usr/bin/codesign", "--verify", "--deep", "--strict", "--verbose=2", app)
     if args.sign:
         signature = subprocess.run(["/usr/bin/codesign", "-d", "--verbose=4", str(app)], capture_output=True, text=True, check=True)
@@ -109,7 +122,7 @@ def main():
     if source_identity(ROOT, frozen=bool(args.sign)) != identity:
         raise ValueError("Source changed during packaging. Rebuild from the intended revision.")
     manifest = {
-        **identity, "edition": "full", "channel": "direct-notarized" if args.notarize_profile else "direct-preview",
+        **identity, "edition": "direct", "source_access": "local-files-and-visible-windows", "channel": "direct-notarized" if args.notarize_profile else "direct-preview",
         "version": configuration.version, "build": int(configuration.build_number),
         "bundle_id": configuration.bundle_id, "architecture": platform.machine(), "minimum_macos": info["LSMinimumSystemVersion"],
         "developer_id_signed": bool(args.sign), "notarized": bool(args.notarize_profile),

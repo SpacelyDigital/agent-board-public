@@ -373,15 +373,22 @@ class _FileState:
             if at < self.transition_at:
                 return
             if kind in _COMPLETE:
-                if payload.get("status") in ("failed", "cancelled", "interrupted", "error") or payload.get("error"):
+                # A terminal for an unidentified turn cannot finish a newer
+                # identified one. Keep older unidentified-only logs supported.
+                if self.turn_id and not turn_id:
+                    return
+                outcome = payload.get("status")
+                if outcome in ("failed", "cancelled", "canceled", "aborted", "interrupted", "error") or payload.get("error"):
                     self.status = "disconnected"
                     self.detail = "Turn stopped before a verified completion."
-                else:
+                elif outcome in (None, "complete", "completed", "success", "succeeded"):
                     self.status = "ready"
                     self.detail = "Reply is ready to review."
                     final = _preview(payload.get("last_agent_message"))
                     if final:
                         self.preview, self.preview_kind, self.preview_at = final, "reply", at
+                else:
+                    return
                 if not self.started_at:
                     self.started_at = _timestamp(payload.get("started_at")) or None
                 self.waiting_call = None
@@ -1451,8 +1458,6 @@ class CodexSource:
         detail = state.detail if state and state.status else error or "No supported turn lifecycle event was found in the recent log."
         if state and state.live_check_deferred:
             detail = "Codex was working at the last check. Checking newer activity."
-        elif state and state.live_suffix:
-            detail = "Codex recorded an active turn while earlier history is being checked."
         updated_at = state.transition_at if state and state.transition_at else last_activity
         event_id = state.event_id if state and state.event_id else f"unknown:{thread_id}"
         checking = bool(state and state.history_checking)

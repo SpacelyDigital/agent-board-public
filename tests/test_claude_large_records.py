@@ -240,7 +240,7 @@ class LargeClaudeRecordTests(unittest.TestCase):
 
     def test_explicit_desktop_roots_disable_command_discovery_and_confine_paths(self):
         desktop = self.root / "desktop"
-        with patch("claude_source._find_claude", side_effect=AssertionError("No installed CLI access")):
+        with patch("shutil.which", side_effect=AssertionError("No installed CLI access")):
             source = ClaudeSource(self.root, desktop_root=desktop, allow_commands=False, confine_paths=True)
         self.assertIsNone(source.command)
         self.assertEqual(source.desktop_root, desktop)

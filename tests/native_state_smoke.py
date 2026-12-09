@@ -67,6 +67,7 @@ final class NativeFixture {
         return URLSession(configuration: configuration)
     }()
     var stateGeneration = UUID()
+    var stateRequestOrder: UInt64 = 0
     var polling = false
     var startingCollector = false
     var ownedCollectorRunning = true
@@ -77,6 +78,7 @@ final class NativeFixture {
     var opened: [String] = []
     init(_ url: URL) { boardURL = url }
     func applySnapshot(_ value: [String: Any]) { applied.append(value["version"] as! String); collectorAvailable = true }
+    func withdrawAttentionRequests() {}
     func updateMenu() {}
     func showActionError(_ value: String) { errors.append(value) }
     func openExistingChat(_ value: String, provider: String) { opened.append(provider + "|" + value) }

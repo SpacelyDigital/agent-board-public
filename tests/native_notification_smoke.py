@@ -42,6 +42,7 @@ final class Model: NSObject {
     var notificationIntent = UUID()
     var notificationsEnabled: Bool { defaults.bool(forKey: "notificationsEnabled") }
     var permissionAllowsNotifications: Bool { permission == .authorized || permission == .provisional }
+    func withdrawAttentionRequests() {}
     func updateMenu() {}
     func refreshPermission() {}
 __METHODS__

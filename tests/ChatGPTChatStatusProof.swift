@@ -90,6 +90,13 @@ struct ChatGPTChatStatusProof {
         precondition(!ChatGPTChatStatus.isTrusted && ChatGPTChatStatus.readWithDiagnostics().readings.isEmpty,
                      "Store builds must not inspect other apps")
         #endif
+        let visible = ChatGPTChatStatus.verifiedWindowRows([
+            .init(id: id.uppercased(), title: "Fictional chat", status: .cooking),
+            .init(id: "window:00000000000000000000000000000000", title: "Fictional chat", status: .idle),
+            .init(id: "ambiguous", title: "Unverified", status: .cooking)
+        ])
+        precondition(visible == [["id": id, "title": "Fictional chat", "status": "cooking"]],
+                     "Only exact conversation identifiers can enter the local direct board")
         print("ChatGPT chat identity, title bounds, and source scope passed.")
     }
 }

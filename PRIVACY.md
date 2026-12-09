@@ -74,7 +74,11 @@ readings stale. Reading a cached file does not confirm the active account or a
 renewed allowance after a scheduled reset. Missing readings stay unavailable;
 the app does not send a prompt to refresh them.
 
-## Direct-download account requests
+## Direct build 96
+
+This build reads local coding-session files and available local usage readings. With explicit permission it can read status controls in supported open Claude Desktop and ChatGPT windows and match them to exact conversation links. Window observations stay in memory and expire. They cannot establish a completed reply on their own. The shipped collector excludes the account, credential and provider-command readers used by earlier releases.
+
+## Direct-download account requests in archived builds through 94
 
 Optional account features in the direct-download edition use existing saved sign-ins from the matching provider apps. These features make network requests even though the dashboard and its database are local. They are excluded from the Store edition. Their use of provider interfaces is separate from Apple notarization and does not imply provider authorization or a supported public API.
 
@@ -104,9 +108,11 @@ Optional account features in the direct-download edition use existing saved sign
   markers so restarting the app does not repeat reviewed alerts. The Store
   profile excludes this reader.
 - **Claude Desktop live status:** With optional macOS Accessibility permission,
-  Agent Board checks the reply controls in open Claude Desktop chats. It uses
-  the chat link to match each reading to the signed-in account’s chat list.
-  It uses only the chat ID, title, observation time and status for this check.
+  Agent Board checks reply controls in open Claude Desktop chats and matches
+  their IDs to the signed-in account. For regular chats it uses the chat ID,
+  title, observation time and status. For an open project thread it checks the
+  working indicator beside the thread composer and uses the channel ID, thread
+  ID and observation time. It does not read thread messages through Accessibility.
 - **ChatGPT reply status:** When regular ChatGPT monitoring is enabled, the
   direct app reads conversation IDs and titles from the desktop app's local
   catalog. It uses the existing Codex OAuth sign-in to make bounded HTTPS GET
@@ -152,6 +158,8 @@ TestFlight enrollment has been performed for the sandbox engineering build.
 See [Apple's description of developer analytics](https://developer.apple.com/app-store-connect/analytics/).
 
 ## Permissions and local connections
+
+The account permissions below refer to archived direct builds through 94. Build 96 uses local files and optional desktop Accessibility access.
 
 The Mac app asks for consent before it starts monitoring. The Store profile
 offers read-only source-folder selection, optional notifications and opening at

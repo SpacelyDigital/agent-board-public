@@ -13,6 +13,8 @@ final class LocalSessionDelegate: NSObject, URLSessionTaskDelegate {
 
 /// A launch marker is locked by both owner and collector. Only an orphaned
 /// marker grants startup cleanup rights; older unmarked launches are preserved.
+enum DesktopStatusProvider: String, CaseIterable { case claude, chatgpt }
+
 final class NativeLaunchLease {
     private let path: URL
     private var directory: Int32
@@ -93,7 +95,7 @@ final class NativeLaunchLease {
             let manifest = removePrivate(".source-bookmarks-" + instance + ".json", directory: directory, path: path, limit: 262_144)
             // Preserve the marker when any associated entry was substituted or
             // shared. Do not turn an uncertain leftover into an unmarked file.
-            let chatStatus = removeClaudeStatus(instance, directory: directory, path: path)
+            let chatStatus = removeStatusFiles(instance, directory: directory, path: path)
             if token && manifest && chatStatus && removePrivate(name, directory: directory, path: path, limit: 0) {
                 removed.append(instance)
             }
@@ -131,44 +133,53 @@ final class NativeLaunchLease {
         }
     }
 
-    private static func removeClaudeStatus(_ instance: String, directory: Int32, path: URL) -> Bool {
-        let snapshot = removePrivate("claude-chat-status-" + instance + ".json", directory: directory, path: path,
-                                     limit: Int64(maxChatStatusBytes))
-        let temporary = removePrivate(".claude-chat-status-" + instance + ".tmp", directory: directory, path: path,
-                                      limit: Int64(maxChatStatusBytes))
+    private static func removeStatusFiles(_ instance: String, directory: Int32, path: URL) -> Bool {
+        var clean = true
+        for provider in DesktopStatusProvider.allCases {
+            if !removeStatus(provider, instance: instance, directory: directory, path: path) { clean = false }
+        }
+        return clean
+    }
+
+    private static func removeStatus(_ provider: DesktopStatusProvider, instance: String, directory: Int32, path: URL) -> Bool {
+        let stem = provider.rawValue + "-chat-status-" + instance
+        let snapshot = removePrivate(stem + ".json", directory: directory, path: path, limit: Int64(maxChatStatusBytes))
+        let temporary = removePrivate("." + stem + ".tmp", directory: directory, path: path, limit: Int64(maxChatStatusBytes))
         return snapshot && temporary
     }
 
     #if AGENT_BOARD_DIRECT
-    private var lastPublishedChats: [[String: String]]?
-    private var lastPublishedAt: TimeInterval = 0
+    private var lastPublishedChats: [DesktopStatusProvider: [[String: String]]] = [:]
+    private var lastPublishedAt: [DesktopStatusProvider: TimeInterval] = [:]
 
-    var claudeStatusURL: URL { path.appendingPathComponent("claude-chat-status-" + instance + ".json") }
-
-    func clearClaudeStatus() {
-        lastPublishedChats = nil
-        lastPublishedAt = 0
-        if descriptor >= 0 {
-            _ = Self.removeClaudeStatus(instance, directory: directory, path: path)
-        }
+    func statusURL(_ provider: DesktopStatusProvider) -> URL {
+        path.appendingPathComponent(provider.rawValue + "-chat-status-" + instance + ".json")
     }
 
-    func writeClaudeStatus(_ chats: [[String: String]], observedAt: TimeInterval) throws {
+    func clearStatus(_ provider: DesktopStatusProvider) {
+        lastPublishedChats.removeValue(forKey: provider)
+        lastPublishedAt.removeValue(forKey: provider)
+        if descriptor >= 0 { _ = Self.removeStatus(provider, instance: instance, directory: directory, path: path) }
+    }
+
+    func writeStatus(_ provider: DesktopStatusProvider, chats: [[String: String]], observedAt: TimeInterval, publishEmpty: Bool = false) throws {
         guard descriptor >= 0, chats.count <= 64, observedAt.isFinite, observedAt > 0,
               Self.markerMatchesDescriptor(descriptor, directory: directory, name: name, path: path) else {
             throw CollectorRuntime.RuntimeError.unavailable
         }
-        // Absence and an empty set both carry no chat evidence. Drop the previous
-        // receipt once. A repeated positive observation renews before the 12s expiry.
-        if chats.isEmpty {
-            if lastPublishedChats != [] { clearClaudeStatus(); lastPublishedChats = [] }
+        // Positive evidence expires after 12s. A successful empty scan carries
+        // no chat data and needs only one heartbeat per minute.
+        if chats.isEmpty && !publishEmpty {
+            if lastPublishedChats[provider] != [] { clearStatus(provider); lastPublishedChats[provider] = [] }
             return
         }
-        if chats == lastPublishedChats, observedAt >= lastPublishedAt, observedAt - lastPublishedAt < 6 { return }
+        let renewAfter: TimeInterval = chats.isEmpty ? 60 : 6
+        if chats == lastPublishedChats[provider], let last = lastPublishedAt[provider],
+           observedAt >= last, observedAt - last < renewAfter { return }
         let encoded = try JSONSerialization.data(withJSONObject: ["observed_at": observedAt, "chats": chats])
         guard encoded.count <= Self.maxChatStatusBytes else { throw CollectorRuntime.RuntimeError.unavailable }
-        let target = claudeStatusURL.lastPathComponent
-        let temporary = ".claude-chat-status-" + instance + ".tmp"
+        let target = statusURL(provider).lastPathComponent
+        let temporary = "." + provider.rawValue + "-chat-status-" + instance + ".tmp"
         let file = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard file >= 0 else { throw CollectorRuntime.RuntimeError.unavailable }
         let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
@@ -194,8 +205,8 @@ final class NativeLaunchLease {
         } else if errno != ENOENT || renameatx_np(directory, temporary, directory, target, UInt32(RENAME_EXCL)) != 0 {
             throw CollectorRuntime.RuntimeError.unavailable
         }
-        lastPublishedChats = chats
-        lastPublishedAt = observedAt
+        lastPublishedChats[provider] = chats
+        lastPublishedAt[provider] = observedAt
     }
     #endif
 
@@ -210,7 +221,7 @@ final class NativeLaunchLease {
               Self.privateFile(opened, limit: 0), Self.sameFile(opened, current) else { return }
         let token = Self.removePrivate(".collector-access-" + instance, directory: directory, path: path, limit: 128)
         let manifest = Self.removePrivate(".source-bookmarks-" + instance + ".json", directory: directory, path: path, limit: 262_144)
-        let chatStatus = Self.removeClaudeStatus(instance, directory: directory, path: path)
+        let chatStatus = Self.removeStatusFiles(instance, directory: directory, path: path)
         if token && manifest && chatStatus { _ = Self.removePrivate(name, directory: directory, path: path, limit: 0) }
     }
 
@@ -280,6 +291,7 @@ final class CollectorRuntime {
     private let sourceRoots: (codex: URL, claude: URL)?
     let sandboxed: Bool
     let storeDistribution: Bool
+    let localSourcesOnly: Bool
     private(set) var sampleMode = false
     var grantedSourceURLs: [String: URL] = [:]
     private let legacyOverride: URL?
@@ -298,8 +310,9 @@ final class CollectorRuntime {
     var chatGPTChatsEnabled = false
     #if AGENT_BOARD_DIRECT
     var claudeDesktopChatReader: (@Sendable () -> [[String: String]]?)?
-    private var claudeDesktopChatPoll: DispatchWorkItem?
-    private let claudeDesktopChatQueue = DispatchQueue(label: "local.agentboard.claude-desktop", qos: .utility)
+    var chatGPTDesktopChatReader: (@Sendable () -> [[String: String]]?)?
+    private var desktopChatPolls: [DesktopStatusProvider: DispatchWorkItem] = [:]
+    private let desktopChatQueue = DispatchQueue(label: "local.agentboard.desktop-status", qos: .utility, attributes: .concurrent)
     #endif
     private var attempts = 0
     private var ready = false
@@ -318,6 +331,7 @@ final class CollectorRuntime {
          sandboxed: Bool? = nil, startupTiming: StartupTiming = .production,
          healthSession: URLSession? = nil, portProvider: (() -> Int)? = nil) {
         self.sandboxed = sandboxed ?? (bundle.object(forInfoDictionaryKey: "AgentBoardSandboxed") as? Bool ?? false)
+        self.localSourcesOnly = bundle.object(forInfoDictionaryKey: "AgentBoardLocalSourcesOnly") as? Bool ?? false
         self.storeDistribution = bundle.object(forInfoDictionaryKey: "AgentBoardStoreDistribution") as? Bool ?? false
         self.liveSupport = support ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Agent Board")
         executable = bundle.bundleURL.appendingPathComponent("Contents/Helpers/AgentBoardCollector.app/Contents/MacOS/agent-board-collector")
@@ -595,21 +609,22 @@ final class CollectorRuntime {
                                "--access-token-file", tokenFile.path, "--parent-lifetime-stdin"]
             if storeDistribution { child.arguments?.append("--store-profile") }
             if sampleMode { child.arguments?.append("--sample-mode") }
-            if sandboxed || !usageEnabled { child.arguments?.append("--no-usage") }
-            else { child.arguments?.append("--usage") }
-            if sandboxed || !projectsEnabled { child.arguments?.append("--no-projects") }
-            else { child.arguments?.append("--projects") }
+            if localSourcesOnly { child.arguments?.append("--local-sources-only") }
+            child.arguments?.append(contentsOf: ["--no-usage", "--no-projects"])
             if !sandboxed && !storeDistribution && !sampleMode && sourceRoots == nil {
                 if claudeChatsEnabled {
-                    child.arguments?.append("--claude-chats")
                     #if AGENT_BOARD_DIRECT
                     if claudeDesktopChatReader != nil, let launchLease {
-                        child.arguments?.append(contentsOf: ["--claude-chat-status-file", launchLease.claudeStatusURL.path])
+                        child.arguments?.append(contentsOf: ["--claude-chat-status-file", launchLease.statusURL(.claude).path])
                     }
                     #endif
                 }
                 if chatGPTChatsEnabled {
-                    child.arguments?.append("--chatgpt-chats")
+                    #if AGENT_BOARD_DIRECT
+                    if localSourcesOnly, chatGPTDesktopChatReader != nil, let launchLease {
+                        child.arguments?.append(contentsOf: ["--chatgpt-chat-status-file", launchLease.statusURL(.chatgpt).path])
+                    }
+                    #endif
                 }
             }
             if sandboxed {
@@ -632,6 +647,7 @@ final class CollectorRuntime {
             environment.removeValue(forKey: "AGENT_BOARD_SOURCE_BOOKMARKS")
             environment.removeValue(forKey: "AGENT_BOARD_SANDBOX")
             environment.removeValue(forKey: "AGENT_BOARD_STORE_PROFILE")
+            environment.removeValue(forKey: "AGENT_BOARD_LOCAL_SOURCES_ONLY")
             if sandboxed {
                 environment["AGENT_BOARD_SANDBOX"] = "1"
                 environment["AGENT_BOARD_SOURCE_BOOKMARKS"] = sourceManifestFile!.path
@@ -750,9 +766,9 @@ final class CollectorRuntime {
                         self.ownedGroup = pid
                     }
                     #if AGENT_BOARD_DIRECT
-                    if self.claudeChatsEnabled, !self.sandboxed, !self.storeDistribution, !self.sampleMode,
-                       self.sourceRoots == nil {
-                        self.pollClaudeDesktopChats(generation: expected)
+                    if !self.sandboxed && !self.storeDistribution && !self.sampleMode && self.sourceRoots == nil {
+                        if self.claudeChatsEnabled { self.pollDesktopChats(.claude, generation: expected) }
+                        if self.localSourcesOnly && self.chatGPTChatsEnabled { self.pollDesktopChats(.chatgpt, generation: expected) }
                     }
                     #endif
                     completion(.success(base))
@@ -772,21 +788,22 @@ final class CollectorRuntime {
     }
 
     #if AGENT_BOARD_DIRECT
-    private func pollClaudeDesktopChats(generation expected: UUID) {
-        guard expected == generation, ready, let read = claudeDesktopChatReader else { return }
-        claudeDesktopChatQueue.async { [weak self] in
+    private func pollDesktopChats(_ provider: DesktopStatusProvider, generation expected: UUID) {
+        let reader = provider == .claude ? claudeDesktopChatReader : chatGPTDesktopChatReader
+        guard expected == generation, ready, let read = reader else { return }
+        desktopChatQueue.async { [weak self] in
             let observed = Date().timeIntervalSince1970
             let chats = read()
             DispatchQueue.main.async { [weak self] in
                 guard let self, expected == self.generation, self.ready, self.process?.isRunning == true,
                       let launchLease = self.launchLease else { return }
                 if let chats, Date().timeIntervalSince1970 - observed < 8 {
-                    try? launchLease.writeClaudeStatus(chats, observedAt: observed)
+                    try? launchLease.writeStatus(provider, chats: chats, observedAt: observed, publishEmpty: self.localSourcesOnly)
                 } else {
-                    launchLease.clearClaudeStatus()
+                    launchLease.clearStatus(provider)
                 }
-                let work = DispatchWorkItem { [weak self] in self?.pollClaudeDesktopChats(generation: expected) }
-                self.claudeDesktopChatPoll = work
+                let work = DispatchWorkItem { [weak self] in self?.pollDesktopChats(provider, generation: expected) }
+                self.desktopChatPolls[provider] = work
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
             }
         }
@@ -798,9 +815,9 @@ final class CollectorRuntime {
         generation = UUID()
         ready = false
         #if AGENT_BOARD_DIRECT
-        claudeDesktopChatPoll?.cancel()
-        claudeDesktopChatPoll = nil
-        launchLease?.clearClaudeStatus()
+        for poll in desktopChatPolls.values { poll.cancel() }
+        desktopChatPolls.removeAll()
+        for provider in DesktopStatusProvider.allCases { launchLease?.clearStatus(provider) }
         #endif
         startupBegan = nil
         reportedWaiting = false

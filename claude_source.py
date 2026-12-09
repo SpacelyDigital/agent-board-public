@@ -18,10 +18,8 @@ import math
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
 import time
-import subprocess
 from typing import Any
 from datetime import datetime
 from urllib.parse import urlencode
@@ -406,19 +404,6 @@ def _process_alive(pid: Any) -> bool | None:
         return None
 
 
-def _find_claude() -> str | None:
-    candidates = [shutil.which("claude"), str(Path.home() / ".local/bin/claude"),
-                  "/opt/homebrew/bin/claude", "/usr/local/bin/claude"]
-    bundled = Path.home() / "Library/Application Support/Claude/claude-code"
-    try:
-        candidates.extend(str(p) for p in sorted(
-            bundled.glob("*/*/claude.app/Contents/MacOS/claude"),
-            key=lambda p: p.stat().st_mtime, reverse=True))
-    except OSError:
-        pass
-    return next((p for p in candidates if p and os.path.isfile(p) and os.access(p, os.X_OK)), None)
-
-
 class _TranscriptConsumer:
     def __init__(self, session_id: str, captions: bool):
         self.session_id = session_id
@@ -520,7 +505,10 @@ class _TranscriptConsumer:
                         background.unknown = True
             if event.get("isApiErrorMessage") or event.get("error"):
                 status, detail = "disconnected", "Claude recorded an error."
-            elif message.get("stop_reason") == "end_turn":
+            elif (message.get("stop_reason") == "end_turn" and text.strip()
+                  and not any(b.get("type") == "tool_use" for b in blocks)):
+                # Desktop can repeat end_turn on each physical content block
+                # of one message. Only a visible reply can finish the turn.
                 if background.pending:
                     status, detail = "cooking", "Claude has unresolved background work."
                 elif background.unknown or self.unknown:
@@ -532,7 +520,7 @@ class _TranscriptConsumer:
                     preview = _literal_preview(text)
                     if preview:
                         state.update(preview=preview, preview_kind="reply", preview_at=stamp)
-            elif message.get("stop_reason") in (None, "tool_use", "pause_turn"):
+            elif message.get("stop_reason") in (None, "tool_use", "pause_turn", "end_turn"):
                 tools = [b.get("name") for b in blocks if b.get("type") == "tool_use"]
                 if "AskUserQuestion" in tools or "ExitPlanMode" in tools:
                     status, detail = "needs_you", "Claude is waiting for your answer."
@@ -1226,7 +1214,7 @@ class ClaudeSource:
         self.confine_paths = confine_paths
         # Fixture/custom roots must never accidentally query the user's sessions.
         use_desktop = root is None or desktop_root is not None
-        self.command = _find_claude() if use_desktop and allow_commands else None
+        self.command = None
         self.app_available = use_desktop and any(path.is_dir() for path in
             (Path("/Applications/Claude.app"), Path.home() / "Applications/Claude.app"))
         self.desktop_root = (Path(desktop_root) if desktop_root is not None else
@@ -1237,9 +1225,6 @@ class ClaudeSource:
         self.background_reasons: dict[str, str] = {}
         self.classifications: dict[str, str] = {}
         self._desktop_index_complete = False
-        self._cli_at = float("-inf")
-        self._cli_rows: dict[str, dict] = {}
-        self._cli_ok = False
         self._tails: dict[Path, _TranscriptCursor] = {}
         self._scan_rotation = 0
         self._cursor_tick = 0
@@ -1350,40 +1335,7 @@ class ClaudeSource:
         return {ident: entry[1] for ident, entry in sessions.items()}
 
     def _live_sessions(self, now: float) -> tuple[dict[str, dict], bool]:
-        if not self.command:
-            return {}, False
-        if now - self._cli_at < CLI_POLL_SECONDS:
-            return self._cli_rows, self._cli_ok
-        self._cli_at = now
-        self._cli_ok = False
-        self._cli_rows = {}
-        try:
-            from process_reader import read_process
-
-            environment = {key: value for key, value in os.environ.items()
-                           if not key.startswith("OTEL_") and key != "CLAUDE_CODE_ENABLE_TELEMETRY"}
-            environment.update({"CLAUDE_CONFIG_DIR": str(self.root),
-                                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-                                "DISABLE_TELEMETRY": "1", "DISABLE_ERROR_REPORTING": "1",
-                                "DISABLE_AUTOUPDATER": "1", "OTEL_SDK_DISABLED": "true"})
-            result = read_process(
-                [self.command, "agents", "--json", "--all"],
-                timeout=3, max_output=8 * 1024 * 1024,
-                env=environment,
-            )
-            if result.returncode != 0 or len(result.stdout) > 8 * 1024 * 1024:
-                return {}, False
-            rows = json.loads(result.stdout)
-            if not isinstance(rows, list):
-                return {}, False
-            self._cli_rows = {
-                str(row.get("sessionId") or row.get("id")): row
-                for row in rows if isinstance(row, dict) and (row.get("sessionId") or row.get("id"))
-            }
-            self._cli_ok = True
-        except (OSError, ValueError, subprocess.SubprocessError, RecursionError):
-            pass
-        return self._cli_rows, self._cli_ok
+        return {}, False
 
     def _registry(self) -> dict[str, dict]:
         rows: dict[str, dict] = {}
@@ -1631,9 +1583,11 @@ class ClaudeSource:
                     status, detail = "disconnected", "Claude's background work could not be confirmed."
                 else:
                     detail = "Claude has unresolved background work. This is inferred from recent local activity."
-            elif (task_state == "done" and not transcript.get("background_pending")
-                  and not transcript.get("background_failed")
+            elif (task_state == "done" and (not transcript.get("event_id") or status == "ready")
+                  and not transcript.get("background_pending") and not transcript.get("background_failed")
                   and not transcript.get("background_history_unknown") and not history_checking):
+                # A retained CLI/registry task can still say done while its
+                # transcript is recording a later reply or waiting for input.
                 status, detail = "ready", "Claude finished responding."
             elif (process_status == "idle" and status in ("cooking", "needs_you")
                   and not transcript.get("background_pending")):

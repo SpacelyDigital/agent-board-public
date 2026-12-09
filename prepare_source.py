@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create an inspected, private source snapshot. Never uploads anything."""
+"""Create or verify an Agent Board source snapshot."""
 
 import argparse
 import hashlib
@@ -11,14 +11,12 @@ import time
 
 ROOT = Path(__file__).resolve().parent
 TOP_LEVEL = (
-    ".gitignore", "README.md", "PRIVACY.md", "DISTRIBUTION.md", "HARDENING.md", "REAL_ENVIRONMENT_TEST_PLAN.md",
+    ".gitignore", "SIGNED-ARTIFACT-PROVENANCE.json", "SIGNED-ARTIFACT-SOURCE-MANIFEST.json", "README.md", "PRIVACY.md", "DISTRIBUTION.md", "HARDENING.md", "REAL_ENVIRONMENT_TEST_PLAN.md",
     "APP_STORE_READINESS.md", "APP_STORE_PACKAGING.md", "ENGINEERING_CHECKPOINT.json",
     "MacApp.swift", "CollectorRuntime.swift", "ClaudeChatStatus.swift", "ChatGPTChatStatus.swift", "server.py", "board_store.py",
-    "codex_source.py", "claude_source.py", "claude_project_source.py",
-    "chatgpt_source.py", "chatgpt_status.py", "chatgpt_monitor.py", "chatgpt_reply_source.py",
-    "claude_chat_source.py", "claude_chat_monitor.py",
-    "chat_links.py", "usage_source.py", "collector_entry.py", "install.py",
-    "privacy_network.py", "source_access.py", "sandbox_sources.py",
+    "codex_source.py", "claude_source.py",
+    "chat_links.py", "collector_entry.py", "install.py",
+    "source_access.py", "sandbox_sources.py",
     "entitlements/sandbox-app.plist", "entitlements/sandbox-helper.plist", "entitlements/sandbox-collector-policy.json",
     "build_support.py", "build_release.py", "build_store.py", "bootstrap_build.py", "requirements-build.txt", "prepare_source.py", "THIRD_PARTY.md",
     "privacy/PrivacyInfo.xcprivacy", "privacy/CollectorPrivacyInfo.xcprivacy",
@@ -28,20 +26,20 @@ TOP_LEVEL = (
     "store-listing/REVIEW_NOTES.md", "store-listing/REVIEW_SAMPLES.md", "store-listing/site/privacy.html", "store-listing/site/direct-privacy.html", "store-listing/site/support.html", "store-listing/site/site.css",
 )
 TESTS = (
-    "test_board.py", "test_board_write_budget.py", "collector_disk_budget.py", "test_chat_links.py", "test_claude.py", "test_claude_project.py", "test_claude_project_retry.py", "test_project_fresh_status.py",
+    "test_board.py", "test_board_write_budget.py", "collector_disk_budget.py", "test_chat_links.py", "test_claude.py",
     "test_codex.py", "test_usage.py", "test_display_access.py", "fixture_control.py", "native_runtime_smoke.py",
     "test_adapter_redteam.py", "test_http_security.py", "test_store_redteam.py",
-    "reader_lifetime_smoke.py", "privacy_network_smoke.py", "stress_browser.py", "stress_browser.cjs",
+    "stress_browser.py", "stress_browser.cjs",
     "stress_browser.md", "native_state_smoke.py", "native_notification_smoke.py",
-    "native_parent_lifetime_smoke.py", "native_navigation_smoke.py", "native_menu_recovery_smoke.py",
+    "native_navigation_smoke.py", "native_menu_recovery_smoke.py",
     "native_sample_login_smoke.py", "native_sample_preferences_smoke.py",
     "packaged_workflow_smoke.py", "packaged_workflow_smoke.cjs",
     "test_history_notifications.py", "native_history_notification_smoke.py",
-    "test_privacy_network.py", "test_sandbox_policy.py", "test_claude_large_records.py",
+    "test_sandbox_policy.py", "test_claude_large_records.py",
     "native_sandbox_smoke.py", "SandboxRuntimeProof.swift",
     "native_chat_link_smoke.py",
     "build_native_ui_fixture.py",
-    "test_native_launch_cleanup.py", "test_source_opt_in.py",
+    "test_native_launch_cleanup.py",
     "test_sandbox_grant_health.py",
     "test_store_support.py", "native_store_support_smoke.py",
     "test_store_packaging.py", "test_store_branding.py", "test_store_privacy.py", "test_sample_board.py", "test_codex_history_store.py", "test_codex_history_verification.py", "test_codex_sqlite_snapshot.py", "test_source_discovery.py",
@@ -51,11 +49,11 @@ TESTS = (
     "native_startup_wait_smoke.py",
     "test_alert_sounds.py", "native_alert_sounds_smoke.py", "alert_sounds_ui_smoke.cjs",
     "test_claude_desktop_chats.py", "ClaudeChatStatusProof.swift", "ChatGPTChatStatusProof.swift",
-    "test_desktop_identity_migration.py", "test_chatgpt_catalog.py", "test_chatgpt_status.py", "test_chatgpt_monitor.py",
-    "test_claude_chat_source.py", "test_claude_chat_monitor.py", "test_chatgpt_reply_source.py",
+    "test_desktop_identity_migration.py",
     "test_collector_recovery.py", "test_release_provenance.py",
     "codex_concurrent_workflow.py", "process_tree_resources.py",
 )
+
 SENSITIVE = re.compile(
     r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|"
     r"\b(?:ghp_|github_pat_)[A-Za-z0-9_]{20,}|"

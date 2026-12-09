@@ -61,7 +61,7 @@ class CollectorRecoveryTests(unittest.TestCase):
         self.monitor.scan_projects()
         self.saved = self.monitor.store.get("codex:local-fixture")
         self.monitor.store.review(self.saved["key"], self.saved["event_id"])
-        self.addCleanup(self.monitor.stop.set)
+        self.addCleanup(self.monitor.request_stop)
 
     def health(self):
         return {row["id"]: row["available"] for row in self.monitor.snapshot()["sources"]}
@@ -146,7 +146,13 @@ class CollectorRecoveryTests(unittest.TestCase):
     def test_outer_local_and_project_workers_survive_unexpected_scan_exception(self):
         for method, runner, interval in (("scan", "run", .01), ("scan_projects", "run_projects", 15)):
             with self.subTest(method=method):
-                self.monitor.stop = FastStop()
+                self.monitor.stop = threading.Event()
+                self.monitor.project_recheck = threading.Event()
+                retry_timer = FastStop()
+                if method == "scan_projects":
+                    self.monitor.project_recheck = retry_timer
+                else:
+                    self.monitor.stop = retry_timer
                 original = getattr(self.monitor, method)
                 calls = []
                 def attempt():
@@ -154,16 +160,36 @@ class CollectorRecoveryTests(unittest.TestCase):
                     if len(calls) == 1:
                         raise sqlite3.OperationalError("PRIVATE worker failure")
                     original()
-                    self.monitor.stop.set()
+                    self.monitor.request_stop()
                 with patch.object(self.monitor, method, side_effect=attempt), \
                         self.assertLogs("agent-board", level="WARNING") as logs:
                     worker = threading.Thread(target=getattr(self.monitor, runner), daemon=True)
                     worker.start(); worker.join(2)
                 self.assertFalse(worker.is_alive())
                 self.assertEqual(len(calls), 2)
-                self.assertGreater(self.monitor.stop.delays[0], max(0, interval - .5))
+                self.assertGreater(retry_timer.delays[0], max(0, interval - .5))
                 self.assertNotIn("PRIVATE", " ".join(logs.output))
                 self.assertTrue(self.monitor.refresh_health()["status" if method == "scan" else "projects"])
+
+    def test_shutdown_wakes_the_project_worker_during_its_scheduled_wait(self):
+        waiting = threading.Event()
+        original_wait = self.monitor.project_recheck.wait
+
+        def wait_for_wakeup(timeout):
+            waiting.set()
+            return original_wait(timeout)
+
+        with patch.object(self.monitor.project_recheck, "wait", side_effect=wait_for_wakeup):
+            worker = threading.Thread(target=self.monitor.run_projects, daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(waiting.wait(2))
+                self.monitor.request_stop()
+                worker.join(1)
+                self.assertFalse(worker.is_alive())
+            finally:
+                self.monitor.request_stop()
+                worker.join(1)
 
     def test_monotonic_heartbeats_keep_local_and_project_health_independent(self):
         with self.monitor.refresh_lock:

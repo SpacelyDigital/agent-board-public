@@ -36,9 +36,9 @@ const updates = {_text:''};
 Object.defineProperty(updates, 'textContent', {
   get(){return this._text;}, set(value){this._text=value;announcements.push(value);}
 });
-const context = {state:null, historyCursors:[null], connected:true, previousStatuses:new Map(), previousAnnouncedCounts:null,
+const context = {state:null, historyCursors:[null], connected:true, handledSoundEvents:new Map(), soundBaseline:null, previousAnnouncedCounts:null,
   pending:new Map(), activeTab:'board', elements:{'rename-dialog':{open:false},'conversation-updates':updates},
-  request:async()=>response, isSnoozed:session=>Boolean(session.snoozed),
+  request:async()=>response, isSnoozed:session=>Number(session.snoozed_until||0)>response.now,
   playAttentionSound:()=>sounds++, render:()=>{},
   document:{activeElement:null,visibilityState:'visible',hasFocus:()=>true}, Date, Map};
 vm.createContext(context);
@@ -47,8 +47,8 @@ vm.runInContext(labels + '\n' + priority + '\n'
   + block('  function needsAttention(', '  function makeCard(')
   + source.slice(begin,end),context);
 const base = {key:'claude:fixture',status:'ready',event_id:'complete-1',notification_eligible:true};
-async function step(session) {
-  response={sessions:[session],history:[],csrf_token:'fixture',now:1};
+async function step(session, at=1) {
+  response={sessions:[session],history:[],csrf_token:'fixture',now:at};
   await context.refreshOnce();
   if (!context.connected) throw Error('Refresh failed');
 }
@@ -65,11 +65,21 @@ async function step(session) {
  await step({...base,event_id:'complete-2',status:'disconnected',history_checking:true,confirmed_status:'ready',notification_eligible:false});
  await step({...base,event_id:'complete-2',reconfirmation_silent:true});
  if(sounds!==1) throw Error('Warm reconfirmation replayed sound');
- await step({...base,event_id:'complete-2',snoozed:true});
- await step({...base,event_id:'complete-2'});
+ await step({...base,event_id:'complete-2',snoozed_until:3});
+ await step({...base,event_id:'complete-2',snoozed_until:3},4);
  if(sounds!==2) throw Error('Snooze reminder did not sound');
  if(announcements.length!==5) throw Error('Snooze or expiry failed to update actionable counts');
- process.stdout.write(JSON.stringify({sounds,announcements:announcements.length,passed:true}));
+ // Source disappearance followed by the same old reply cannot replay audio.
+ await step({...base,event_id:'complete-2',status:'cooking'},5);
+ await step({...base,event_id:'complete-2'},6);
+ await step({...base,event_id:'unverified-ready',notification_eligible:undefined},7);
+ await step({...base,event_id:'catalog-card',catalog_only:true},8);
+ await step({...base,event_id:'ineligible',attention_eligible:false},9);
+ if(sounds!==2) throw Error('An old or unconfirmed attention event played');
+ await step({...base,event_id:'valid-final'},10);
+ await step({...base,event_id:'valid-final'},11);
+ if(sounds!==3) throw Error('Verified final reply did not play exactly once');
+ process.stdout.write(JSON.stringify({sounds,passed:true}));
 })().catch(error=>{process.stderr.write(error.stack);process.exitCode=1;});
 """
         with tempfile.TemporaryDirectory() as home:
@@ -77,4 +87,4 @@ async function step(session) {
                 text=True, capture_output=True, timeout=10,
                 env={"HOME": home, "PATH": os.defpath, "LANG": "en_US.UTF-8"})
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), {"sounds": 2, "announcements": 5, "passed": True})
+        self.assertEqual(json.loads(result.stdout), {"sounds": 3, "passed": True})

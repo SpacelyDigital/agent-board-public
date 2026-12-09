@@ -124,6 +124,17 @@ class CodexSourceTests(unittest.TestCase):
             self.event(path, "task_started")
         self.assertEqual(self.scan(), [])
 
+    def test_only_a_matching_supported_completion_can_finish_an_identified_turn(self):
+        path = self.thread()
+        self.event(path, "task_started", turn="active", at=self.now - 10)
+        for fields in ({"turn_id": "older"}, {}, {"turn_id": "active", "status": "in_progress"},
+                       {"turn_id": "active", "status": {"unknown": True}}):
+            self.write(path, {"type": "event_msg", "timestamp": self.now - 1,
+                              "payload": {"type": "task_complete", **fields}})
+            self.assertEqual(self.scan()[0]["status"], "cooking")
+        self.event(path, "task_complete", turn="active", at=self.now)
+        self.assertEqual(self.scan()[0]["status"], "ready")
+
     def test_existing_recent_ready_is_returned_for_store_admission(self):
         path = self.thread()
         self.event(path, "task_started", at=self.cutoff - 20)

@@ -12,11 +12,14 @@
   <nav aria-label="Site"><strong>Agent Board</strong><a href="privacy.html">Privacy</a><a href="support.html">Support</a><a href="direct-privacy.html" aria-current="page">Direct-download privacy</a></nav>
   <main>
     <h1>Direct-download privacy</h1>
-    <p>This policy covers the Agent Board app distributed directly through GitHub. The Mac App Store edition has a separate policy and excludes the account features described here.</p>
+    <p>This policy covers the Agent Board app distributed directly through GitHub. The Mac App Store edition has a separate policy and reads coding-session folders you select.</p>
     <h2>Local board data</h2>
     <p>Agent Board reads existing local session metadata and records to show chat titles, project paths, identifiers, timestamps, status and short reply or permission previews. It stores these fields and your review, snooze, naming and display choices on this Mac. It does not copy complete local transcripts or tool output into its board database. Local recovery backups can contain the same saved board fields.</p>
     <p>There is no Agent Board account, analytics, advertising, crash uploader or developer-operated server. Chats, account details, usage statistics and diagnostics are not sent to Spacely Digital. The board is served only on this Mac at 127.0.0.1.</p>
-    <h2>Optional account connections</h2>
+    <h2>Direct build 96</h2>
+    <p>This version monitors local Codex and Claude Code sessions. With your permission it can also identify an open chat by its conversation link and check working indicators in supported Claude Desktop and ChatGPT windows. Visible-window status is temporary. A closed window or idle composer cannot confirm a finished reply.</p>
+    <p>Usage readings come from local records when available. This version does not request account balances, read another app's saved sign-in or connect to a provider account. Upgrading preserves earlier board history on this Mac.</p>
+    <h2>Optional account connections in builds through 94</h2>
     <p>Account monitoring uses the corresponding provider app's existing saved sign-in on this Mac. These features contact provider services even though the board stays local. They are optional, and disabling them stops their account polling. Agent Board does not submit prompts, run model turns, renew credentials or initiate sign-in.</p>
     <p>Claude usage and project reads contact api.anthropic.com. Regular Claude chat metadata comes from claude.ai. The reader accesses Claude Desktop's saved session-cookie database and local account cache. It uses the named Claude Safe Storage Keychain item to decrypt the existing credential in memory. Background reads do not open Keychain permission prompts. It does not read cookie stores from unrelated web browsers.</p>
     <p>Optional macOS Accessibility access lets Agent Board read the status controls of open Claude Desktop chats when Claude's account feed omits live status. Agent Board matches each window to an exact chat ID from the signed-in account and uses the ID, title, observation time and status locally.</p>
@@ -28,6 +31,6 @@
     <p>The support email link opens your mail app without sending or attaching anything automatically. If you send an email to Spacelydigital@gmail.com, Spacely Digital receives your address, message and any attachments you choose. The optional support link opens Ko-fi without chat, account or usage parameters. Ko-fi handles the visit and payment under its own policy and may share supporter contact and transaction details with Spacely Digital. No purchase unlocks features.</p>
     <p>The public privacy and support pages are hosted on GitHub Pages. GitHub records visitors' IP addresses for security, including visitors who are not signed in. Agent Board does not load those pages during monitoring or attach chat data to their links. OpenAI and Anthropic operate their own services under their own terms and privacy policies.</p>
   </main>
-  <footer>Updated November 12, 2026. Agent Board is independent of OpenAI and Anthropic.</footer>
+  <footer>Updated December 9, 2026. Agent Board is independent of OpenAI and Anthropic.</footer>
 </body>
 </html>

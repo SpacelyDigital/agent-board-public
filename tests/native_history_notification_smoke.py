@@ -24,6 +24,10 @@ final class Runtime { var sampleMode = false }
 final class Center {
     var requests: [UNNotificationRequest] = []
     var completions: [(Error?) -> Void] = []
+    var removedPending: [String] = []
+    var removedDelivered: [String] = []
+    func removePendingNotificationRequests(withIdentifiers ids: [String]) { removedPending += ids }
+    func removeDeliveredNotifications(withIdentifiers ids: [String]) { removedDelivered += ids }
     var automatic = true
     func add(_ request: UNNotificationRequest, withCompletionHandler completion: @escaping (Error?) -> Void) {
         requests.append(request)
@@ -52,6 +56,8 @@ final class Model: NSObject {
     var stateGeneration = UUID()
     var notificationIntent = UUID()
     var pendingNotifications: [String: AttentionDelivery] = [:]
+    var postedAttentionRequests: [String: String] = [:]
+    var lastAppliedStateRequest: UInt64 = 0
     var notificationClock: () -> TimeInterval = { 0 }
     var lastDeliveryFailed = false
     let notificationPrefix = "disposable-fixture"
@@ -83,6 +89,7 @@ delayed["refresh_pending"] = true
 delayed["attention_since"] = 52
 partial.applySnapshot(snapshot([delayed], now:53))
 delayed["source_unavailable"] = false
+delayed["refresh_pending"] = false
 partial.applySnapshot(snapshot([delayed], now:54))
 var coldRow = row("quiet-old-source")
 coldRow["attention_since"] = 40
@@ -289,6 +296,44 @@ slept.center.answer(failed:true); drain()
 clock = 5; slept.applySnapshot(snapshot([row("sleep")], now:1000))
 check(slept.alerts.count == 1 && slept.pendingNotifications.isEmpty,
       "long suspension expires retries even when the monotonic clock barely advances")
+let resumed = Model()
+resumed.center.automatic = false
+resumed.applySnapshot(snapshot([]))
+resumed.applySnapshot(snapshot([row("transient")]))
+let revokedRequest = resumed.center.requests[0].identifier
+let requestInfo = resumed.center.requests[0].content.userInfo
+check(resumed.mayPresentAttention(requestInfo, identifier:revokedRequest), "valid queued event may present")
+resumed.applySnapshot(snapshot([row("running", status:"cooking")]))
+check(!resumed.mayPresentAttention(requestInfo, identifier:revokedRequest), "late foreground banner is suppressed for a cooking chat")
+check(resumed.center.removedPending.contains(revokedRequest) && resumed.center.removedDelivered.contains(revokedRequest),
+      "restarted work withdraws a pending or already delivered macOS request")
+resumed.center.answer(failed:false); drain()
+check(resumed.center.removedPending.filter { $0 == revokedRequest }.count >= 2,
+      "a late accepted add is revoked even when the first withdrawal raced OS acceptance")
+resumed.applySnapshot(snapshot([row("final")]))
+resumed.applySnapshot(snapshot([row("final")]))
+check(resumed.alerts.filter { $0=="final" }.count==1, "one genuine final event posts exactly once")
+let overlapped = Model()
+func ordered(_ rows:[[String:Any]], order: UInt64, now: Double)->[String:Any] {
+    var state=snapshot(rows,now:now);state["_nativeRequestOrder"]=order;return state
+}
+overlapped.applySnapshot(ordered([], order:1, now:1))
+overlapped.applySnapshot(ordered([row("resumed",status:"cooking")], order:3, now:5))
+overlapped.applySnapshot(ordered([row("stale-completion")], order:2, now:4))
+check(overlapped.alerts.isEmpty && overlapped.chats.isEmpty, "late old snapshot cannot replace current Cooking or notify")
+overlapped.applySnapshot(ordered([row("final-completion")], order:4, now:3))
+check(overlapped.alerts == ["final-completion"], "a later request still notifies when the wall clock moves backward")
+let ambiguity = Model()
+ambiguity.applySnapshot(snapshot([]))
+var unqualified = row("unfinished")
+unqualified["history_checking"] = true
+ambiguity.applySnapshot(snapshot([unqualified]))
+var missingProof = row("missing-flag")
+missingProof.removeValue(forKey: "notification_eligible")
+ambiguity.applySnapshot(snapshot([missingProof]))
+check(ambiguity.alerts.isEmpty, "preview states or missing affirmative eligibility never post")
+ambiguity.applySnapshot(snapshot([row("real-finish")]))
+check(ambiguity.alerts == ["real-finish"], "confirmed completion remains available after an unconfirmed observation")
 print("PASS: production native queue and OS-add fault recovery; bounded retry, accepted delivery dedup, review/account/revision cancellation, relaunch suppression and snooze; no OS deliveries")
 '''.replace("__CHAT__", chat).replace("__METHODS__", methods)
     qa = ROOT / ".local/native-history-notification-qa" / uuid.uuid4().hex

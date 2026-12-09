@@ -520,12 +520,17 @@ class BoardStore:
             verified_live = (obs["provider"] == "codex" and obs["status"] == "cooking"
                              and bool(source_extra.get("turn_id")) and obs["updated_at"] > 0
                              and (source.get("codex_live_turn") is True or bool(revision)))
-            if verified_live and source.get("codex_live_turn") is True and not revision:
-                # A current explicit start does not replace the last fully
-                # verified history checkpoint. Keep it for replacement checks.
-                if prior_revision:
-                    source_extra["history_revision"] = prior_revision
-                source_extra["codex_live_turn"] = True
+            if verified_live:
+                # Set the rollback fence when the active suffix is first seen.
+                # A full check of the same turn keeps that fence. A different
+                # lifecycle or turn still establishes its own replacement rules.
+                if source.get("codex_live_turn") is True and not revision:
+                    if prior_revision:
+                        source_extra["history_revision"] = prior_revision
+                    source_extra["codex_live_turn"] = True
+                elif (previous and previous["event_id"] == obs["event_id"]
+                      and previous_extra.get("codex_live_turn") and previous["status"] == "cooking"):
+                    source_extra["codex_live_turn"] = True
                 obs["extra"] = json.dumps(source_extra)
             if (obs["provider"] == "codex" and previous_extra.get("codex_live_turn") is True
                     and obs["status"] == "ready" and obs["updated_at"] < previous["updated_at"]):
@@ -837,6 +842,8 @@ class BoardStore:
             value = source.get(field)
             if BoardStore._finite_number(value):
                 result[field] = value
+        if type(source.get("notification_eligible")) is bool:
+            result["notification_eligible"] = source["notification_eligible"]
         if type(source.get("status_inferred")) is bool:
             result["status_inferred"] = source["status_inferred"]
         if type(source.get("history_checking")) is bool:
@@ -909,7 +916,9 @@ class BoardStore:
         quiet_reconfirmation = (item.get("history_quiet_event") == item["event_id"]
             and (not item["snoozed_until"] or item["snoozed_until"] <= item.get("history_quiet_at", 0)))
         item["reconfirmation_silent"] = bool(quiet_reconfirmation)
-        item["notification_eligible"] = bool(not item.get("background_reason")
+        project = item.get("source_kind") == "project" and item.get("project_role") in ("thread", "overview")
+        source_allows_alert = item.pop("notification_eligible", not project) is True
+        item["notification_eligible"] = bool(source_allows_alert and not item.get("background_reason")
             and not item["history_checking"]
             and item["reviewed_event"] != item["event_id"]
             and item["status"] in ("ready", "needs_you")
@@ -926,8 +935,8 @@ class BoardStore:
         if hidden_desktop_providers:
             providers = tuple(sorted(hidden_desktop_providers))
             slots = ",".join("?" for _ in providers)
-            parts.append(f"""(s.provider NOT IN ({slots}) OR COALESCE(
-                CASE WHEN json_valid(s.extra) THEN json_extract(s.extra, '$.source_kind') END, '') <> 'desktop_chat')""")
+            parts.append(f"""(s.provider NOT IN ({slots}) OR (s.id NOT GLOB 'desktop_chat:*' AND COALESCE(
+                CASE WHEN json_valid(s.extra) THEN json_extract(s.extra, '$.source_kind') END, '') <> 'desktop_chat'))""")
             args.extend(providers)
         if scope is not False:
             parts.append("(s.provider <> 'claude' OR s.id NOT GLOB 'project:*' OR s.key GLOB ?)")
@@ -946,20 +955,28 @@ class BoardStore:
                 item["last_activity_at"] = latest
         return item
 
-    def snapshot(self, hidden_desktop_providers=(), reviewed_before=None, project_scope=False):
+    def snapshot(self, hidden_desktop_providers=(), reviewed_before=None, project_scope=False, working_keys=()):
         visible, args = self._visible_session(project_scope, hidden_desktop_providers)
         columns = """s.*,b.reason AS background_reason,p.title_override AS pref_title_override,
             p.placement AS pref_placement,p.snoozed_until AS pref_snoozed_until,p.snoozed_event AS pref_snoozed_event"""
         tables = """ FROM sessions s LEFT JOIN background_sessions b ON b.key=s.key
             LEFT JOIN session_preferences p ON p.key=s.key """
         on_board = "(COALESCE(p.placement, 'auto') <> 'background' AND (p.placement IS 'board' OR b.key IS NULL))"
+        current_filter = "s.reviewed_event IS NOT s.event_id OR NOT " + on_board
         reviewed = "s.reviewed_event = s.event_id AND " + on_board
+        if working_keys:
+            # An exact active thread's old review remains durable. Route it
+            # before paging so it is visible even beneath hundreds of reviews.
+            slots = ",".join("?" for _ in working_keys)
+            current_filter = f"s.key IN ({slots}) OR " + current_filter
+            reviewed += f" AND s.key NOT IN ({slots})"
+            args = [*working_keys, *args]
         history_query = tables + " WHERE " + reviewed + " AND " + visible
         with self.connect() as db:
             # Only current and background rows are decoded on every poll.
             current = [self._joined_item(row) for row in db.execute(
-                "SELECT " + columns + tables + " WHERE (s.reviewed_event IS NOT s.event_id OR NOT "
-                + on_board + ") AND " + visible + " ORDER BY s.updated_at DESC, s.key", args)]
+                "SELECT " + columns + tables + " WHERE (" + current_filter + ") AND " + visible
+                + " ORDER BY s.updated_at DESC, s.key", args)]
             total = db.execute("SELECT COUNT(*)" + history_query, args).fetchone()[0]
             cursor = " AND (COALESCE(s.reviewed_at, 0),s.key) < (?,?)" if reviewed_before else ""
             page = [self._joined_item(row) for row in db.execute(

@@ -21,10 +21,8 @@ SUPPORT = Path.home() / "Library" / "Application Support" / "Agent Board"
 INSTALLED_APP = Path("/Applications/Agent Board.app")
 ALERT_SOUND_IDS = ("soft-ding", "chime", "bell", "glass", "marimba", "arcade", "radar", "space-signal", "pop", "fart")
 RUNTIME_FILES = (
-    "server.py", "board_store.py", "codex_source.py", "claude_source.py", "claude_project_source.py", "chat_links.py", "usage_source.py", "process_reader.py",
-    "chatgpt_source.py", "chatgpt_status.py", "chatgpt_monitor.py", "chatgpt_reply_source.py",
-    "claude_chat_source.py", "claude_chat_monitor.py",
-    "privacy_network.py", "sandbox_sources.py", "source_access.py", "local_quota.py",
+    "server.py", "board_store.py", "codex_source.py", "claude_source.py", "chat_links.py",
+    "sandbox_sources.py", "source_access.py", "local_quota.py",
     "static/index.html", "static/app.js", "static/style.css", "static/palettes.css",
     "static/themes.js", "static/effects.js", "static/effects.css",
     "static/sounds/soft-ding.wav", "static/sounds/chime.wav", "static/sounds/bell.wav", "static/sounds/glass.wav",
@@ -41,7 +39,6 @@ RUNTIME_FILES = (
     "integrations/claude-local-usage/hooks/register.js",
     "integrations/claude-local-usage/README.md",
 )
-
 
 def copy_alert_sounds(resources):
     """Stage fixed original PCM files in the main bundle for native notifications."""
@@ -143,6 +140,8 @@ def build_app(signing_identity=None, *, sandboxed=False, build_root=None, config
         "LSApplicationCategoryType": "public.app-category.developer-tools",
         "NSHumanReadableCopyright": "Copyright © 2026 Spacely Digital.",
     }
+    if not sandboxed:
+        info["AgentBoardLocalSourcesOnly"] = True
     if source_manifest_sha256 is not None:
         if len(source_manifest_sha256) != 64 or any(c not in "0123456789abcdef" for c in source_manifest_sha256):
             raise ValueError("Invalid source manifest digest.")

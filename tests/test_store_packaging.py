@@ -1258,6 +1258,7 @@ class DirectReleaseIdentityTests(unittest.TestCase):
                 contents.mkdir(parents=True, exist_ok=True)
                 (contents / "Info.plist").write_bytes(plistlib.dumps({
                     "CFBundleIdentifier": identifier, "CFBundleVersion": "71",
+                    "AgentBoardLocalSourcesOnly": True,
                     "CFBundleShortVersionString": "0.2.5",
                 }))
             self.assertEqual(verify_release_identity(app, configuration)["CFBundleVersion"], "71")

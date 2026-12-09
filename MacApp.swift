@@ -123,9 +123,11 @@ struct AttentionChat {
         self.snoozedUntil = (value["snoozed_until"] as? NSNumber)?.doubleValue ?? 0
         let background = value["scope"] as? String == "background" || value["is_background"] as? Bool == true
         let sourceUnavailable = value["source_unavailable"] as? Bool == true
-        self.eligible = (value["attention_eligible"] as? Bool ?? true) && !background && !sourceUnavailable && self.snoozedUntil <= now
-            && (sample || (value["notification_eligible"] as? Bool ?? true))
-        self.refreshPending = value["refresh_pending"] as? Bool == true && sourceUnavailable
+        self.eligible = value["history_checking"] as? Bool != true && value["refresh_pending"] as? Bool != true
+            && value["catalog_only"] as? Bool != true && value["open_only"] as? Bool != true
+            && (value["attention_eligible"] as? Bool ?? true) && !background && !sourceUnavailable && self.snoozedUntil <= now
+            && (sample || value["notification_eligible"] as? Bool == true)
+        self.refreshPending = value["refresh_pending"] as? Bool == true
         self.attentionSince = (value["attention_since"] as? NSNumber)?.doubleValue
         self.reconfirmationSilent = value["reconfirmation_silent"] as? Bool ?? false
     }
@@ -269,6 +271,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     var notificationIntent = UUID()
     var lastDeliveryFailed = false
     var pendingNotifications: [String: AttentionDelivery] = [:]
+    var postedAttentionRequests: [String: String] = [:]
+    var stateRequestOrder: UInt64 = 0
+    var lastAppliedStateRequest: UInt64 = 0
     var notificationClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     var notificationToggleItems: [NSMenuItem] = []
     var notificationStatusItems: [NSMenuItem] = []
@@ -289,9 +294,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     var crashRecoveryTimes: [TimeInterval] = []
     var recoveryWork: DispatchWorkItem?
     var startingCollector = false
-    var authorizingClaude = false
     var sourceAccessChanged = false
-    var credentialHelper: Process?
     var setupLogin: NSButton?
     var setupNotifications: NSButton?
     var collectorRetryButton: NSButton?
@@ -331,6 +334,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         configuration.timeoutIntervalForResource = 6
         session = URLSession(configuration: configuration, delegate: LocalSessionDelegate(), delegateQueue: nil)
         super.init()
+        #if AGENT_BOARD_DIRECT
+        if runtime.localSourcesOnly && !fixtureMode && defaults.object(forKey: "visibleClaudeChatsEnabled") == nil {
+            // Previous direct builds already used the Claude window reader when
+            // regular Claude chats and macOS Accessibility were both enabled.
+            defaults.set(defaults.bool(forKey: "claudeDesktopChatsEnabled") && ClaudeChatStatus.isTrusted,
+                         forKey: "visibleClaudeChatsEnabled")
+        }
+        #endif
         restoreSelectedSampleMode()
         if startupModeError == nil { loadAttentionLedger() }
         let lastPort = defaults.integer(forKey: collectorPortKey)
@@ -655,6 +666,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         notificationIntent = UUID()
         requestingPermission = false
         defaults.set(false, forKey: "notificationsEnabled")
+        withdrawAttentionRequests()
         updateMenu()
     }
 
@@ -672,6 +684,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     func fetchState(_ completion: @escaping (Result<[String: Any], Error>) -> Void) {
         let generation = stateGeneration
+        stateRequestOrder += 1
+        let order = stateRequestOrder
         var request = URLRequest(url: boardURL.appendingPathComponent("api/state"))
         request.cachePolicy = .reloadIgnoringLocalCacheData
         #if AGENT_BOARD_DIRECT
@@ -685,7 +699,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             else if let http = response as? HTTPURLResponse, http.statusCode == 200,
                     let data, let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                     value["sessions"] is [[String: Any]], value["csrf_token"] is String {
-                result = .success(value)
+                var snapshot = value
+                snapshot["_nativeRequestOrder"] = order
+                result = .success(snapshot)
             } else { result = .failure(NSError(domain: "AgentBoard", code: 1)) }
             DispatchQueue.main.async {
                 guard let self, self.stateGeneration == generation else { return }
@@ -704,20 +720,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             self.polling = false
             switch result {
             case .success(let state): self.applySnapshot(state)
-            case .failure: self.collectorAvailable = false; self.updateMenu()
+            case .failure:
+                self.collectorAvailable = false
+                self.withdrawAttentionRequests()
+                self.updateMenu()
             }
         }
     }
 
     func applySnapshot(_ state: [String: Any]) {
-        csrfToken = state["csrf_token"] as? String
         let now = (state["now"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970
+        // An action can fetch state concurrently with the timer. A delayed
+        // older response must not re-queue an alert for work already resumed.
+        if let order = state["_nativeRequestOrder"] as? UInt64 {
+            guard order >= lastAppliedStateRequest else { return }
+            lastAppliedStateRequest = order
+        }
+        csrfToken = state["csrf_token"] as? String
         let lastScan = (state["last_scan"] as? NSNumber)?.doubleValue ?? now
         collectorAvailable = state["monitor_ready"] as? Bool ?? (now - lastScan < 15)
         let incoming = (state["sessions"] as? [[String: Any]] ?? []).compactMap { AttentionChat($0, now: now, sampleMode: runtime.sampleMode) }
         guard collectorAvailable else {
             // Retain the last known count without consuming attention events
             // that must still be considered when the collector recovers.
+            withdrawAttentionRequests()
             updateMenu()
             return
         }
@@ -729,6 +755,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                 result[chat.signature] = chat.snoozedUntil
             }
         }
+        let currentRequests = canNotify ? Set(incoming.filter { $0.eligible && (!$0.reconfirmationSilent || $0.snoozedUntil > 0) }.map(\.signature)) : []
+        withdrawAttentionRequests(except: currentRequests)
         // Retries belong to this exact attention event and reminder. They never
         // survive review, replacement, revoked access or a different board.
         pendingNotifications = pendingNotifications.filter { signature, delivery in
@@ -775,14 +803,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             defaults.set(seenOrder, forKey: seenLedgerKey)
             defaults.set(handledAt, forKey: handledLedgerKey)
         }
+        chats = incoming
         for chat in incoming where chat.eligible {
             if let delivery = pendingNotifications[chat.signature], !delivery.inFlight, delivery.retryAt <= deliveryNow {
                 notify(chat)
             }
         }
-        chats = incoming
         receivedInitialSnapshot = true
         updateMenu()
+    }
+
+    func withdrawAttentionRequests(except current: Set<String> = []) {
+        let retired = postedAttentionRequests.filter { !current.contains($0.key) }
+        guard !retired.isEmpty else { return }
+        let identifiers = Array(retired.values)
+        center.removePendingNotificationRequests(withIdentifiers: identifiers)
+        center.removeDeliveredNotifications(withIdentifiers: identifiers)
+        for signature in retired.keys { postedAttentionRequests.removeValue(forKey: signature) }
+    }
+
+    func mayPresentAttention(_ info: [AnyHashable: Any], identifier: String) -> Bool {
+        guard collectorAvailable, !runtime.sampleMode, notificationsEnabled, permissionAllowsNotifications,
+              !boardIsVisibleAndActive, let key = info["key"] as? String, let event = info["event_id"] as? String,
+              let chat = chats.first(where: { $0.key == key && $0.eventID == event }) else { return false }
+        return chat.eligible && (!chat.reconfirmationSilent || chat.snoozedUntil > 0)
+            && postedAttentionRequests[chat.signature] == identifier
     }
 
     func notify(_ chat: AttentionChat) {
@@ -801,9 +846,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         content.userInfo = ["key": chat.key, "event_id": chat.eventID, "can_open": chat.canOpen]
         let digest = SHA256.hash(data: Data(chat.signature.utf8)).map { String(format: "%02x", $0) }.joined()
         let identifier = notificationPrefix + "." + digest
+        postedAttentionRequests[chat.signature] = identifier
         center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil)) { [weak self] error in
             DispatchQueue.main.async {
-                guard let self, var pending = self.pendingNotifications[chat.signature],
+                guard let self else { return }
+                // The OS may accept an add after this chat returned to Cooking.
+                // Remove it again without revoking a newer reminder of the same reply.
+                if error == nil && self.postedAttentionRequests[chat.signature] != identifier {
+                    self.center.removePendingNotificationRequests(withIdentifiers: [identifier])
+                    self.center.removeDeliveredNotifications(withIdentifiers: [identifier])
+                }
+                guard var pending = self.pendingNotifications[chat.signature],
                       pending.generation == self.stateGeneration, pending.attempt == attempt,
                       pending.intent == self.notificationIntent else { return }
                 self.lastDeliveryFailed = error != nil
@@ -910,8 +963,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         DispatchQueue.main.async { [weak self] in
-            let test = notification.request.content.userInfo["test"] as? Bool == true
-            completionHandler(test || self?.boardIsVisibleAndActive == false ? [.banner, .sound] : [])
+            let request = notification.request
+            let info = request.content.userInfo
+            let test = info["test"] as? Bool == true
+            completionHandler(test || self?.mayPresentAttention(info, identifier: request.identifier) == true ? [.banner, .sound] : [])
         }
     }
 
@@ -993,7 +1048,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         content.spacing = 10
         let explanation = NSTextField(wrappingLabelWithString: runtime.sandboxed
             ? "Agent Board reads only the source folders you select below. Your board and preferences stay on this Mac. Codex usage uses local readings, without reading saved sign-ins or contacting OpenAI or Anthropic."
-            : "Agent Board reads local Codex and Claude Code sessions to build your review queue. Your board and preferences stay on this Mac.\n\nOptional account features read usage, chat titles and reply status directly from OpenAI or Anthropic using your existing sign-in. Regular chat monitoring includes web and desktop conversations in the signed-in account. A ChatGPT latest-reply check can include message text; Agent Board keeps only reply identifiers, timestamps and completion status, then discards the response. If Claude account access is unavailable, use Allow Claude Account Access below. Background reads do not show Keychain prompts.")
+            : "Agent Board reads Codex and Claude Code sessions on this Mac. You can also show visible chats in the desktop apps. A working control confirms a chat is active. An idle window cannot confirm that a reply is ready. For projects, Agent Board can show work in the visible Claude Desktop thread.")
         explanation.preferredMaxLayoutWidth = 440
         explanation.widthAnchor.constraint(equalToConstant: 440).isActive = true
         content.addArrangedSubview(explanation)
@@ -1001,35 +1056,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         notifications.state = notificationsEnabled ? .on : .off
         content.addArrangedSubview(notifications)
         setupNotifications = notifications
-        let usage = NSButton(checkboxWithTitle: "Read account usage from OpenAI and Anthropic", target: nil, action: nil)
-        usage.state = defaults.bool(forKey: "accountUsageEnabled") ? .on : .off
-        if runtime.sandboxed { usage.state = .off; usage.isEnabled = false }
-        if !runtime.sandboxed { content.addArrangedSubview(usage) }
-        let projects = NSButton(checkboxWithTitle: "Read Claude project status from Anthropic", target: nil, action: nil)
-        projects.state = defaults.bool(forKey: "cloudProjectsEnabled") ? .on : .off
-        if runtime.sandboxed { projects.state = .off; projects.isEnabled = false }
-        if !runtime.sandboxed { content.addArrangedSubview(projects) }
-        let ignoreClaudeChats = NSButton(checkboxWithTitle: "Ignore regular Claude chats", target: nil, action: nil)
-        let ignoreChatGPTChats = NSButton(checkboxWithTitle: "Ignore regular ChatGPT chats", target: nil, action: nil)
-        let supportsAccountChats = !runtime.sandboxed && !runtime.storeDistribution && !fixtureMode
-        if supportsAccountChats {
-            ignoreClaudeChats.state = defaults.bool(forKey: "claudeDesktopChatsEnabled") ? .off : .on
-            ignoreChatGPTChats.state = defaults.bool(forKey: "chatGPTDesktopChatsEnabled") ? .off : .on
-            ignoreClaudeChats.toolTip = "Uncheck to monitor web and desktop chats for the account signed in to Claude on this Mac."
-            ignoreChatGPTChats.toolTip = "Uncheck to monitor web and desktop chats for your existing OpenAI account on this Mac."
-            content.addArrangedSubview(ignoreClaudeChats)
-            content.addArrangedSubview(ignoreChatGPTChats)
+        let claudeChats = NSButton(checkboxWithTitle: "Show visible Claude Desktop chats", target: nil, action: nil)
+        let chatGPTChats = NSButton(checkboxWithTitle: "Show visible ChatGPT desktop chats", target: nil, action: nil)
+        let supportsDesktopChats = !runtime.sandboxed && !runtime.storeDistribution && !fixtureMode
+        let claudeKey = "visibleClaudeChatsEnabled"
+        let chatGPTKey = "visibleChatGPTChatsEnabled"
+        let enabledState: NSControl.StateValue = .on
+        let disabledState: NSControl.StateValue = .off
+        if supportsDesktopChats {
+            claudeChats.state = defaults.bool(forKey: claudeKey) ? enabledState : disabledState
+            chatGPTChats.state = defaults.bool(forKey: chatGPTKey) ? enabledState : disabledState
+            content.addArrangedSubview(claudeChats)
+            content.addArrangedSubview(chatGPTChats)
             #if AGENT_BOARD_DIRECT
             if !ClaudeChatStatus.isTrusted {
-                let desktopAccess = NSButton(title: "Allow Claude Desktop Status…", target: self,
+                let desktopAccess = NSButton(title: runtime.localSourcesOnly ? "Allow Desktop Status…" : "Allow Claude Desktop Status…", target: self,
                                              action: #selector(authorizeClaudeDesktopStatus))
-                desktopAccess.toolTip = "Detect replies in progress in open Claude Desktop chats when the account feed cannot report them."
+                desktopAccess.toolTip = "Allow Agent Board to read status controls in the desktop apps you select."
                 content.addArrangedSubview(desktopAccess)
             }
             #endif
-        }
-        if !runtime.sandboxed {
-            content.addArrangedSubview(NSButton(title: "Allow Claude Account Access…", target: self, action: #selector(authorizeClaude)))
         }
         let login = NSButton(checkboxWithTitle: "Open Agent Board at login", target: nil, action: nil)
         if #available(macOS 13.0, *) {
@@ -1039,6 +1085,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         setupLogin = login
         let permissions = NSTextField(wrappingLabelWithString: runtime.sandboxed
             ? "Select Codex’s folder and both Claude folders to monitor those apps. Sources remain disconnected until their folders are selected. Folder access is read only. Full Disk Access and Accessibility are not required."
+            : runtime.localSourcesOnly
+            ? "Visible desktop chats require macOS Accessibility access. Coding sessions use their local folders."
             : "If a source reports a folder access error, grant access below, then retry. Claude Desktop live status can use optional Accessibility access.")
         permissions.preferredMaxLayoutWidth = 440
         permissions.widthAnchor.constraint(equalToConstant: 440).isActive = true
@@ -1126,25 +1174,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             failure.addButton(withTitle: "Continue")
             failure.runModal()
         }
-        let networkChanged = defaults.bool(forKey: "accountUsageEnabled") != (usage.state == .on)
-            || defaults.bool(forKey: "cloudProjectsEnabled") != (projects.state == .on)
-        let claudeChatsEnabled = supportsAccountChats && ignoreClaudeChats.state == .off
-        let chatGPTChatsEnabled = supportsAccountChats && ignoreChatGPTChats.state == .off
-        let chatSourceChanged = supportsAccountChats && (
-            defaults.bool(forKey: "claudeDesktopChatsEnabled") != claudeChatsEnabled
-            || defaults.bool(forKey: "chatGPTDesktopChatsEnabled") != chatGPTChatsEnabled
+        let claudeChatsEnabled = claudeChats.state == enabledState
+        let chatGPTChatsEnabled = chatGPTChats.state == enabledState
+        let chatSourceChanged = supportsDesktopChats && (
+            defaults.bool(forKey: claudeKey) != claudeChatsEnabled
+            || defaults.bool(forKey: chatGPTKey) != chatGPTChatsEnabled
         )
-        defaults.set(usage.state == .on, forKey: "accountUsageEnabled")
-        defaults.set(projects.state == .on, forKey: "cloudProjectsEnabled")
-        if supportsAccountChats {
-            defaults.set(claudeChatsEnabled, forKey: "claudeDesktopChatsEnabled")
-            defaults.set(chatGPTChatsEnabled, forKey: "chatGPTDesktopChatsEnabled")
+        if supportsDesktopChats {
+            defaults.set(claudeChatsEnabled, forKey: claudeKey)
+            defaults.set(chatGPTChatsEnabled, forKey: chatGPTKey)
         }
         defaults.set(true, forKey: "setupCompletedV1")
         if notifications.state == .on && !(notificationsEnabled && permissionAllowsNotifications) { toggleNotifications() }
         else if notifications.state == .off { disableNotifications() }
         if fixtureMode { reload(); poll() }
-        else if networkChanged || chatSourceChanged || sourceAccessChanged || !collectorAvailable { startCollector() }
+        else if chatSourceChanged || sourceAccessChanged || !collectorAvailable { startCollector() }
     }
 
     @objc func grantCodexFolder() { grantFolder(name: "Codex", relative: ".codex", key: "codexSourceBookmark") }
@@ -1333,9 +1377,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         }
         runtime.grantedSourceURLs = runtime.sampleMode ? [:] : sourceURLs
         sourceAccessChanged = false
-        runtime.usageEnabled = !runtime.sandboxed && defaults.bool(forKey: "accountUsageEnabled")
-        runtime.projectsEnabled = !runtime.sandboxed && defaults.bool(forKey: "cloudProjectsEnabled")
-        runtime.claudeChatsEnabled = !runtime.sandboxed && !runtime.storeDistribution && defaults.bool(forKey: "claudeDesktopChatsEnabled")
+        runtime.usageEnabled = false
+        runtime.projectsEnabled = false
+        runtime.claudeChatsEnabled = !runtime.sandboxed && !runtime.storeDistribution && defaults.bool(forKey: "visibleClaudeChatsEnabled")
         #if AGENT_BOARD_DIRECT
         if runtime.claudeChatsEnabled {
             runtime.claudeDesktopChatReader = { ClaudeChatStatus.statusSnapshot() }
@@ -1343,7 +1387,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             runtime.claudeDesktopChatReader = nil
         }
         #endif
-        runtime.chatGPTChatsEnabled = !runtime.sandboxed && !runtime.storeDistribution && defaults.bool(forKey: "chatGPTDesktopChatsEnabled")
+        runtime.chatGPTChatsEnabled = !runtime.sandboxed && !runtime.storeDistribution && defaults.bool(forKey: "visibleChatGPTChatsEnabled")
+        #if AGENT_BOARD_DIRECT
+        if runtime.localSourcesOnly && runtime.chatGPTChatsEnabled {
+            runtime.chatGPTDesktopChatReader = { ChatGPTChatStatus.statusSnapshot() }
+        } else { runtime.chatGPTDesktopChatReader = nil }
+        #endif
         csrfToken = nil
         collectorAvailable = false
         updateMenu()
@@ -1378,6 +1427,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         recoveryWork?.cancel()
         recoveryWork = nil
         stateGeneration = UUID()
+        withdrawAttentionRequests()
         if preservingDeliveries {
             for key in Array(pendingNotifications.keys) { pendingNotifications[key]?.generation = stateGeneration }
         } else {
@@ -1470,8 +1520,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     @objc func authorizeClaudeDesktopStatus() {
         guard !runtime.sandboxed, !runtime.storeDistribution, !fixtureMode, !ClaudeChatStatus.isTrusted else { return }
         let explanation = NSAlert()
-        explanation.messageText = "Allow live status from Claude Desktop?"
-        explanation.informativeText = "macOS Accessibility access lets Agent Board read the status controls of open Claude chats and identify them by their chat links. This check runs locally and reads no message text. Enable regular Claude chats in Setup and Permissions to use it."
+        explanation.messageText = runtime.localSourcesOnly ? "Allow desktop chat status?" : "Allow live status from Claude Desktop?"
+        explanation.informativeText = runtime.localSourcesOnly
+            ? "With macOS Accessibility access, Agent Board can identify a visible chat by its verified link and read its working controls. Select the desktop apps you want to monitor in Setup and Permissions."
+            : "macOS Accessibility access lets Agent Board read the status controls of open Claude chats and identify them by their chat links. This check runs locally and reads no message text. Enable regular Claude chats in Setup and Permissions to use it."
         explanation.addButton(withTitle: "Continue")
         explanation.addButton(withTitle: "Cancel")
         guard explanation.runModal() == .alertFirstButtonReturn else { return }
@@ -1479,45 +1531,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
     #endif
 
-    @objc func authorizeClaude() {
-        guard runtime.hasBundle, !runtime.sandboxed, !fixtureMode, !authorizingClaude else { return }
-        let explanation = NSAlert()
-        explanation.messageText = "Allow access to your Claude sign-in?"
-        explanation.informativeText = "macOS may ask to let Agent Board read Claude’s saved sign-in from Keychain. This supports regular Claude chats, account usage and project status. This action only checks credential access; it does not send a request to Anthropic or modify your chats. If you decline, local Codex and Claude Code tracking still works."
-        explanation.addButton(withTitle: "Continue")
-        explanation.addButton(withTitle: "Cancel")
-        guard explanation.runModal() == .alertFirstButtonReturn else { return }
-        authorizingClaude = true
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-            let child = Process()
-            child.executableURL = self.runtime.executable
-            child.arguments = ["--authorize-claude"]
-            let output = Pipe()
-            child.standardOutput = output
-            child.standardError = FileHandle.nullDevice
-            self.credentialHelper = child
-            var success = false
-            do {
-                try child.run()
-                let bytes = output.fileHandleForReading.readDataToEndOfFile()
-                child.waitUntilExit()
-                let value = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any]
-                success = child.terminationStatus == 0 && value?["ok"] as? Bool == true
-            } catch { }
-            DispatchQueue.main.async {
-                self.credentialHelper = nil
-                self.authorizingClaude = false
-                let result = NSAlert()
-                result.messageText = success ? "Claude account access is available." : "Claude account access was not granted."
-                result.informativeText = success
-                    ? "You can enable regular Claude chats, account usage and Claude project status in Setup and Permissions."
-                    : "Regular Claude chats, account usage and project status require access to the account signed in to Claude. Confirm that Claude is installed and signed in, then try Allow Claude Account Access again. Local Codex and Claude Code tracking can continue."
-                result.addButton(withTitle: "OK")
-                result.runModal()
-            }
-        }
-    }
 
     func showCollectorFailurePage(_ error: Error) {
         let content = NSView(frame: window.contentView?.frame ?? .zero)
@@ -1828,7 +1841,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         invalidateStateRequests()
         pollTimer?.invalidate()
         runtime.stop()
-        if credentialHelper?.isRunning == true { credentialHelper?.terminate() }
         for url in accessURLs { url.stopAccessingSecurityScopedResource() }
         session.invalidateAndCancel()
     }

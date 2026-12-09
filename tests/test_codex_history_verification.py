@@ -420,6 +420,42 @@ class CodexHistoryVerificationTests(unittest.TestCase):
             self.assertEqual(receipt.signature[2], self.path.stat().st_size)
             self.assertFalse(state.live_check_deferred)
 
+    def test_alternating_turn_proofs_keep_one_card_and_durable_completion(self):
+        store = BoardStore(self.root / "fixture-board.sqlite3")
+        self.addCleanup(store.close)
+        key = "codex:" + self.identifier
+        self.source.revision_lookup = lambda ident: store.transcript_revision(ident, "codex")
+        self.append(self.event("task_started", "active"))
+        first = self.drain()
+        store.apply([first], self.now + 1)
+        writes = []
+        store._db.set_trace_callback(lambda sql: writes.append(sql) if sql.lstrip().startswith(
+            ("INSERT INTO sessions", "UPDATE sessions")) else None)
+        for tick in range(10):
+            self.append({"type": "turn_context", "payload": {"step": tick}})
+            with patch("claude_source.TRANSCRIPT_POLL_BYTES", 8):
+                suffix = self.scan()
+                self.assertTrue(suffix["codex_live_turn"])
+                self.assertEqual(suffix["event_id"], first["event_id"])
+                store.apply([suffix], self.now + 2 + tick)
+            full = self.drain()
+            self.assertTrue(full["history_verified"])
+            store.apply([full], self.now + 2 + tick)
+            self.assertEqual(store.transcript_revision(self.identifier, "codex"), full["history_revision"])
+        self.assertLessEqual(len(writes), 1)
+        self.append(self.event("task_complete", "active", timestamp=self.now + 14))
+        done = self.drain()
+        store.apply([done], self.now + 14)
+        final = store.get(key)
+        self.assertEqual(final["status"], "ready")
+        self.assertTrue(final["notification_eligible"])
+        self.assertEqual(final["event_id"], store.normalize(done, self.now + 14)["event_id"])
+        store.close()
+        reopened = BoardStore(store.path)
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.get(key)["event_id"], final["event_id"])
+        self.assertEqual(reopened.transcript_revision(self.identifier, "codex"), done["history_revision"])
+
     def test_cold_turn_larger_than_production_poll_budget_eventually_verifies(self):
         from codex_source import LIVE_POLL_BYTES
         self.append(self.event("task_started", "big"))

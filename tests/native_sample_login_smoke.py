@@ -381,6 +381,7 @@ final class Runtime {
     var startupWaiting: (() -> Void)?
     func recordStartupPhase(_ phase: StartupPhase) {}
     var storeDistribution = true
+    var localSourcesOnly = false
     var sampleMode = false
     var sandboxed = true
     var usageEnabled = false
@@ -456,6 +457,7 @@ final class Model: NSObject {
     var fetches = 0
     var nativeSnapshots = 0
     var actionErrors: [String] = []
+    func withdrawAttentionRequests() {}
     func updateMenu() {}
     func restoreSourceAccess() { restored += 1 }
     func installAccessScript() {}
