@@ -288,7 +288,7 @@ class ClaudeLocalQuota:
             result["error"] = "The local quota export is incomplete or unavailable."
             return result
         return {"id": "claude", "name": "Claude", "source": "local_export", "available": False,
-                "updated_at": None, "stale": False, "error": "Connect the local Claude usage exporter to show quota.",
+                "updated_at": None, "stale": False, "error": "To show weekly usage, open Setup and Permissions and choose Connect Claude Usage.",
                 "windows": [], "loading": False}
 
     scan = snapshot

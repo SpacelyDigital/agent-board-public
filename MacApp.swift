@@ -1104,7 +1104,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             content.addArrangedSubview(migration)
         }
         #if AGENT_BOARD_DIRECT
-        if runtime.sandboxed && !runtime.storeDistribution {
+        if runtime.localSourcesOnly && !runtime.sandboxed && !runtime.storeDistribution {
             content.addArrangedSubview(NSButton(title: "Connect Claude Usage…", target: self, action: #selector(connectClaudeUsage)))
         }
         #endif
@@ -1207,7 +1207,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         }
         let alert = NSAlert()
         alert.messageText = "Connect local Claude usage"
-        alert.informativeText = "The optional Claude plugin exports cached five-hour and weekly quota readings on this Mac. It does not export chats or sign-in details or make network requests.\n\nUse Show Plugin Files to reveal claude-local-usage. In Finder, copy that entire folder into ~/.claude/skills/. Stop if a folder with that name already exists; do not replace or merge it. Then start a new local Code session in Claude Desktop. This requires embedded Claude Code 2.1.299 or later. Review any trust request before enabling the plugin.\n\nKeep the Claude Sessions folder selected here. Readings may remain unavailable until Claude receives an ordinary response. Agent Board never sends a prompt to refresh them."
+        alert.informativeText = "The optional Claude plugin provides the weekly quota shown on your board from readings already on this Mac. It does not export chats or sign-in details or make network requests.\n\nUse Show Plugin Files to reveal claude-local-usage. In Finder, copy that entire folder into ~/.claude/skills/. Stop if a folder with that name already exists; do not replace or merge it. Then start a new local Code session in Claude Desktop. This requires embedded Claude Code 2.1.299 or later. Review any trust request before enabling the plugin.\n\nKeep the Claude Sessions folder selected here. Readings may remain unavailable until Claude receives an ordinary response. Agent Board never sends a prompt to refresh them."
         alert.addButton(withTitle: "Copy Plugin Path")
         alert.addButton(withTitle: "Show Plugin Files")
         alert.addButton(withTitle: "Cancel")

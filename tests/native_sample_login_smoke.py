@@ -225,6 +225,11 @@ def main():
     usage = usage.replace("NSPasteboard.general", "UsagePasteboard.general").replace("NSWorkspace.shared", "UsageWorkspace.shared")
     setup = method(source, "showSetup")
     buttons = setup[setup.index("        let alert = NSAlert()"):setup.index("        let content = NSStackView()")]
+    # Exercise the live Setup accessory and its actual target/action. The
+    # surrounding alert is hidden and the clipboard/Finder calls are recorded.
+    quota_button = setup.index('NSButton(title: "Connect Claude Usage…",')
+    controls = setup[setup.rindex("        #if AGENT_BOARD_DIRECT", 0, quota_button):setup.index("        #endif", quota_button)]
+    controls = controls.split("\n", 1)[1]
     qa = ROOT / ".local/native-sample-login-qa" / uuid.uuid4().hex
     qa.mkdir(parents=True)
     program = r'''import AppKit
@@ -469,6 +474,10 @@ final class Model: NSObject {
     func showActionError(_ value: String) { actionErrors.append(value) }
     func makeSetupAlert() -> NSAlert {
 __BUTTONS__
+        let content = NSStackView()
+__QUOTA_CONTROLS__
+        alert.accessoryView = content
+        alert.layout()
         return alert
     }
 __LEDGERS__
@@ -500,14 +509,30 @@ try FileManager.default.createDirectory(at: manifest.deletingLastPathComponent()
 try FileManager.default.createDirectory(at: hook.deletingLastPathComponent(), withIntermediateDirectories: true)
 try Data("{}".utf8).write(to: manifest)
 try Data("A fixture only; never executed.".utf8).write(to: hook)
-model.connectClaudeUsage()
+model.runtime.storeDistribution = false
+model.runtime.sandboxed = false
+model.runtime.localSourcesOnly = true
+func exporterButton(_ alert: NSAlert) -> NSButton? {
+    (alert.accessoryView as? NSStackView)?.arrangedSubviews.compactMap { $0 as? NSButton }
+        .first { $0.title == "Connect Claude Usage…" }
+}
+let directSetup = model.makeSetupAlert()
+guard let connect = exporterButton(directSetup), connect.isDescendant(of: directSetup.window.contentView!) else {
+    fatalError("The direct local-source Setup window must contain Connect Claude Usage")
+}
+UsageAlert.response = .alertThirdButtonReturn
+connect.performClick(nil)
+check(UsageAlert.latest != nil && UsagePasteboard.general.copied == nil && UsageWorkspace.shared.selected.isEmpty,
+      "Opening the exporter and cancelling leaves the clipboard and Finder alone")
+UsageAlert.response = .alertFirstButtonReturn
+connect.performClick(nil)
 check(UsagePasteboard.general.copied == plugin.path, "Copy Plugin Path targets actual plugin folder, not marketplace parent")
 check(UsageAlert.latest!.buttons == ["Copy Plugin Path", "Show Plugin Files", "Cancel"]
       && UsageAlert.latest!.informativeText.contains("~/.claude/skills/")
       && UsageAlert.latest!.informativeText.contains("do not replace or merge")
       && UsageAlert.latest!.informativeText.contains("new local Code session"), "local-only installation instructions and unchanged action names")
 UsageAlert.response = .alertSecondButtonReturn
-model.connectClaudeUsage()
+connect.performClick(nil)
 check(UsageWorkspace.shared.selected == [plugin], "Show Plugin Files selects actual plugin folder")
 try FileManager.default.removeItem(at: hook)
 model.connectClaudeUsage()
@@ -516,6 +541,11 @@ model.runtime.sampleMode = true
 model.connectClaudeUsage()
 check(model.actionErrors.count == 1, "sample mode cannot offer installation")
 model.runtime.sampleMode = false
+model.runtime.localSourcesOnly = false
+check(exporterButton(model.makeSetupAlert()) == nil, "unadvertised exporter capability stays hidden")
+model.runtime.sandboxed = true
+model.runtime.storeDistribution = true
+check(exporterButton(model.makeSetupAlert()) == nil, "Store setup never offers the direct exporter")
 model.defaults.values["setupCompletedV1"] = false
 check(model.makeSetupAlert().buttons.map { $0.title } == ["Start Monitoring", "Cancel", "Try Sample Board"],
       "first-run Store setup offers explicit sample board")
@@ -582,7 +612,7 @@ blocked.runtime.finishStop!()
 check(!blocked.sampleModeSelected && blocked.startupModeError == nil && blocked.runtime.starts == 1 && blocked.restored == 1,
       "explicit Return to Live Board recovers from invalid saved sample storage")
 print("PASS: native login status rereads/errors, first-run sample choice and isolated sample/live transitions")
-'''.replace("__LOGIN__", login).replace("__BUTTONS__", buttons.rstrip()).replace("__LEDGERS__", ledgers).replace("__METHODS__", methods).replace("__USAGE__", usage)
+'''.replace("__LOGIN__", login).replace("__BUTTONS__", buttons.rstrip()).replace("__QUOTA_CONTROLS__", controls).replace("__LEDGERS__", ledgers).replace("__METHODS__", methods).replace("__USAGE__", usage)
     compile_and_run(qa / "appdelegate", program)
     runtime = r'''import Foundation
 

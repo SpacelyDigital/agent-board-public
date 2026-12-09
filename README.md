@@ -6,7 +6,7 @@ Agent Board shows which coding chats are working, waiting for input or ready to 
 
 The direct Mac edition monitors local Codex and Claude Code sessions. With Accessibility permission, it can show activity in visible Claude and ChatGPT desktop windows that expose an exact conversation link. It can also show an active visible Claude project thread and local Codex usage when the source reports it. The Store edition uses read-only grants to the selected coding-session folders. Both editions run on Apple silicon with macOS 13 or later.
 
-[Direct build 100](https://github.com/SpacelyDigital/agent-board-public/releases/tag/full-0.2.5-build100-candidate) includes working status in the Claude Desktop split-pane project view. [Coding-only preview 101](https://github.com/SpacelyDigital/agent-board-public/releases/tag/coding-only-0.2.5-build101-preview) is the sandboxed Store engineering build. Both packages use this public source revision. The Store preview has a separate bundle identifier and has not been delivered to TestFlight or submitted for review.
+[Direct build 102](https://github.com/SpacelyDigital/agent-board-public/releases/tag/full-0.2.5-build102-candidate) includes working status in the Claude Desktop split-pane project view. In Setup and Permissions, choose **Connect Claude Usage…** for the optional local quota exporter. Claude supplies the percentage and reset time when available. [Coding-only preview 103](https://github.com/SpacelyDigital/agent-board-public/releases/tag/coding-only-0.2.5-build103-preview) is the sandboxed Store engineering build. Both packages use this public source revision. The Store preview has a separate bundle identifier and has not been delivered to TestFlight or submitted for review.
 
 ## Rebuilding the public source
 

@@ -15,6 +15,19 @@ from server import BoardHTTPServer, Handler, Monitor
 
 
 class LocalQuotaWorkflowTests(unittest.TestCase):
+    def test_empty_direct_export_points_to_its_setup_action(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            board = Monitor(root / "board", root / "codex", root / "claude", local_sources_only=True)
+            try:
+                board.scan()
+                reading = next(row for row in board.snapshot()["usage"] if row["id"] == "claude")
+                self.assertFalse(reading["available"])
+                self.assertIn("Setup and Permissions", reading["error"])
+                self.assertIn("Connect Claude Usage", reading["error"])
+            finally:
+                board.store.close()
+
     def test_verified_local_quotas_survive_restart_and_stop_at_revocation(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
