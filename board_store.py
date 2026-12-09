@@ -996,7 +996,10 @@ class BoardStore:
             args.extend(providers)
         if scope is not False:
             allow_index = " OR s.key IN (" + ",".join("?" for _ in index_keys) + ")" if index_keys else ""
-            parts.append("(s.provider <> 'claude' OR s.id NOT GLOB 'project:*' OR s.key GLOB ?" + allow_index + ")")
+            # Sidebar project threads keep their last listed state while their
+            # project is off screen; the server marks those rows as last seen.
+            parts.append("(s.provider <> 'claude' OR s.id NOT GLOB 'project:*' OR s.key GLOB ?"
+                         " OR s.key GLOB 'claude:index:*'" + allow_index + ")")
             args.append("claude:project:" + scope + ":*" if isinstance(scope, str) and re.fullmatch(r"[0-9a-f]{64}", scope) else "")
             args.extend(index_keys)
         return " AND ".join(parts), args

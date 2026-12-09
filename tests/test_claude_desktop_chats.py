@@ -105,6 +105,51 @@ class ClaudeDesktopChatTests(unittest.TestCase):
         self.assertFalse(show("index_resolved")["sessions"])
         self.assertFalse(show("index_idle")["sessions"])
 
+    def test_project_threads_stay_on_the_board_while_another_project_is_shown(self):
+        waiting = "project:chan_fixtureAAA:thread:cmsg_fixtureAAA"
+        working = "project:chan_fixtureAAA:thread:cmsg_fixtureBBB"
+        other = "project:chan_fixtureCCC:thread:cmsg_fixtureCCC"
+        self.publish(self.row(waiting, title="Audit the network Paused", status="index_needs_input"),
+                     self.row(working, title="Ship the TV app Not connected", status="index_working"))
+        first = {r["id"]: r for r in self.scan()["sessions"]}
+        # The sidebar's connection label is not part of the thread's title.
+        self.assertEqual(first[waiting]["title"], "Audit the network")
+        self.assertEqual(first[working]["title"], "Ship the TV app")
+        self.assertFalse(first[waiting].get("index_stale"))
+        # Claude now shows a different project: the first project's threads stay.
+        self.publish(self.row(other, title="Make stills", status="index_working"))
+        board = self.scan()
+        rows = {r["id"]: r for r in board["sessions"]}
+        self.assertEqual({waiting, working, other}, set(rows))
+        self.assertEqual((rows[waiting]["status"], rows[working]["status"]), ("needs_you", "cooking"))
+        self.assertTrue(rows[waiting]["index_stale"] and rows[working]["index_stale"])
+        self.assertIn("Last seen in Claude", rows[waiting]["detail"])
+        self.assertFalse(rows[waiting]["notification_eligible"])
+        self.assertEqual(rows[waiting]["event_id"], first[waiting]["event_id"])
+        self.assertEqual(board["counts"]["needs_you"], 1)
+        # Coming back to the project refreshes it; a resolved thread leaves the board.
+        self.publish(self.row(waiting, title="Audit the network", status="index_resolved"),
+                     self.row(working, title="Ship the TV app", status="index_working"))
+        board = self.scan()
+        rows = {r["id"]: r for r in board["sessions"]}
+        self.assertNotIn(waiting, rows)
+        self.assertFalse(rows[working].get("index_stale"))
+        self.assertEqual(board["counts"]["needs_you"], 0)
+        # A thread nobody has seen for INDEX_RETAIN moves to Background.
+        self.publish(self.row(other, title="Make stills", status="index_working"))
+        board = self.scan(elapsed=self.source.INDEX_RETAIN + 5)
+        self.assertNotIn(working, {r["id"] for r in board["sessions"]})
+        self.assertIn(working, {r["id"] for r in board["background"]})
+
+    def test_a_late_window_reading_keeps_the_board_until_the_grace_ends(self):
+        self.publish(self.row())
+        self.assertEqual([r["status"] for r in self.scan()["sessions"]], ["cooking"])
+        # The reader missed its deadline; the file is older than MAX_AGE.
+        self.assertEqual([r["status"] for r in self.scan(elapsed=20)["sessions"]], ["cooking"])
+        self.assertTrue(self.monitor.desktop_views["claude"].available)
+        self.assertFalse(self.scan(elapsed=self.source.DISPLAY_GRACE)["sessions"])
+        self.assertFalse(self.monitor.desktop_views["claude"].available)
+
     def test_new_project_thread_with_unknown_marker_remains_discoverable_and_quiet(self):
         self.publish()
         self.scan()

@@ -1190,15 +1190,28 @@ Build a dashboard showing aircraft near the TV.
             board._show_local_project_work(snap, time.time())
             self.assertIn(ordinary, snap["sessions"])
             self.assertIn(parent, snap["sessions"])
-            if parent_status == "cooking":
-                summary, = [r for r in snap["sessions"] if r.get("source_kind") == "project_worker_summary"]
-                self.assertEqual(summary["open_label"], "Show sessions")
-                self.assertFalse(summary["notification_eligible"])
-                worker, = snap["background"]
-                self.assertTrue(worker["active_project_worker"] and worker["can_open"])
-                self.assertEqual(worker["id"], "session-1")
-            else:
-                self.assertTrue(any(r.get("id") == "session-1" for r in snap["sessions"]))
+            # An unrelated working project no longer hides a titled worker, so
+            # the worker's card does not swap places as other projects start.
+            worker, = [r for r in snap["sessions"] if r.get("id") == "session-1"]
+            self.assertTrue(worker["active_project_worker"] and worker["can_open"])
+            self.assertFalse(snap["background"])
+        # The same thread already on the board hides its worker instead.
+        snap = board.store.snapshot()
+        same = {"key": "claude:index:project:chan_fixture:thread:cmsg_fixture", "provider": "claude",
+                "source_kind": "desktop_project_index", "status": "cooking", "title": " Prepare  release"}
+        snap["sessions"].append(same)
+        board._show_local_project_work(snap, time.time())
+        self.assertEqual(snap["sessions"], [same])
+        worker, = snap["background"]
+        self.assertEqual(worker["id"], "session-1")
+        # Untitled workers still fold into one summary card.
+        snap = board.store.snapshot()
+        snap["background"][0]["title"] = sys.modules[Monitor.__module__].UNTITLED_PROJECT_WORKER
+        board._show_local_project_work(snap, time.time())
+        summary, = snap["sessions"]
+        self.assertEqual(summary["source_kind"], "project_worker_summary")
+        self.assertEqual(summary["open_label"], "Show sessions")
+        self.assertFalse(summary["notification_eligible"])
         expired = board.store.snapshot()
         board._show_local_project_work(expired, time.time() + claude_source.INFERRED_ACTIVE_SECONDS)
         self.assertFalse(expired["sessions"])
@@ -1208,10 +1221,11 @@ Build a dashboard showing aircraft near the TV.
         second = self.path.with_name("session-2.jsonl")
         second.write_text(self.path.read_text().replace("session-1", "session-2"))
         both = scan()
-        self.assertEqual([r["source_kind"] for r in both["sessions"]], ["project_worker_summary"])
-        self.assertEqual(both["counts"]["cooking"], 1)
-        self.assertEqual({r["title"] for r in both["background"] if r["active_project_worker"]},
-                         {"Prepare release", "Review package"})
+        # Titled workers each keep their own card rather than collapsing into
+        # a summary that appears and disappears with the worker count.
+        self.assertEqual({r["title"] for r in both["sessions"]}, {"Prepare release", "Review package"})
+        self.assertEqual(both["counts"]["cooking"], 2)
+        self.assertTrue(all(r["active_project_worker"] for r in both["sessions"]))
         board.store.move("claude:session-2", "background")
         self.assertEqual([r["id"] for r in scan()["sessions"]], ["session-1"])
         board.store.move("claude:session-2", "auto")

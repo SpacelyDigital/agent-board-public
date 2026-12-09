@@ -36,6 +36,8 @@ from chat_links import (DESKTOP_CHAT_ID, DESKTOP_CHAT_ID_PREFIX, DESKTOP_CHAT_UR
 ROOT = Path(__file__).resolve().parent
 LOG = logging.getLogger("agent-board")
 SNAPSHOT_LOCK_TIMEOUT = 1.0
+# Claude Desktop names a project worker this until its thread gets a title.
+UNTITLED_PROJECT_WORKER = "Local session (from a project)"
 STATUS_HEARTBEAT_SECONDS = 15.0
 PROJECT_HEARTBEAT_SECONDS = 45.0
 
@@ -610,7 +612,7 @@ class Monitor:
             return set()
         view = self.desktop_views.get("claude")
         scope, observed, working = getattr(view, "project_work", (None, 0, ()))
-        if scope != desktop_scope or not 0 <= now - observed <= DesktopChatSource.MAX_AGE or not working:
+        if scope != desktop_scope or not 0 <= now - observed <= DesktopChatSource.DISPLAY_GRACE or not working:
             return set()
         keys = ("claude:project:" + scope + ":" + ident[len("project:"):] for ident in working)
         return {key for key, row in self.store.get_many(keys).items()
@@ -641,6 +643,38 @@ class Monitor:
                     snapshot["sessions"].append(row)
                     snapshot["counts"]["cooking"] += 1
 
+    @staticmethod
+    def _retain_project_index(snapshot, view, index_keys, now):
+        """Keep sidebar project threads steady while they are off screen.
+
+        Claude Desktop only exposes the sidebar of the project it is showing.
+        Switching projects, scrolling, or one slow read used to drop every other
+        project's thread from the board. Active rows now keep their last listed
+        state, labelled with when they were last seen, until Claude lists them
+        again, the owner reviews them, or INDEX_RETAIN passes.
+        """
+        seen = getattr(view, "index_seen", {}) if view is not None else {}
+        retain = getattr(view, "INDEX_RETAIN", DesktopChatSource.INDEX_RETAIN)
+        for group in ("sessions", "history", "background"):
+            for row in snapshot[group]:
+                if row.get("source_kind") == "desktop_project_index" and isinstance(row.get("title"), str):
+                    # Rows saved by earlier builds still carry the sidebar's label.
+                    row["title"] = DesktopChatSource.INDEX_TITLE_SUFFIX.sub("", row["title"]) or row["title"]
+        for row in list(snapshot["sessions"]):
+            if row.get("source_kind") != "desktop_project_index" or row["key"] in index_keys:
+                continue
+            last = seen.get(row["id"]) or row.get("observed_at") or row.get("updated_at") or 0
+            if row["status"] not in ("cooking", "needs_you", "ready") or not 0 <= now - last <= retain:
+                snapshot["sessions"].remove(row)
+                snapshot["counts"][row["status"]] -= 1
+                row["background_reason"] = "project_thread_not_listed"
+                snapshot["background"].append(row)
+                continue
+            stamp = time.strftime("%-I:%M %p", time.localtime(last)).lower()
+            row.update(index_stale=True, notification_eligible=False, last_listed_at=last,
+                       detail=f"{row.get('detail') or ''} Last seen in Claude at {stamp}; "
+                              "open the project in Claude to refresh it.".strip())
+
     def _show_local_project_work(self, snapshot, now):
         if not self.active_project_workers:
             return
@@ -656,24 +690,35 @@ class Monitor:
                 workers.append(row)
         if not workers:
             return
-        working_project = any(row.get("source_kind") in ("project", "visible_project")
-                              and row["status"] == "cooking" and not row.get("source_unavailable")
-                              for row in snapshot["sessions"])
-        if len(workers) == 1 and not working_project:
-            row = workers[0]
-            snapshot["background"].remove(row)
-            row.pop("background_reason", None)
-        else:
-            row = {"key": "summary:claude-project-workers", "id": "active-project-workers",
-                   "provider": "claude", "source_kind": "project_worker_summary",
-                   "title": "Claude is working in a local project session" if len(workers) == 1
-                            else f"Claude is working in {len(workers)} project sessions",
-                   "status": "cooking", "updated_at": max(item["updated_at"] for item in workers),
-                   "open_label": "Show sessions", "can_open": False,
-                   "detail": "Open Background to see the individual local project sessions.",
-                   "notification_eligible": False, "source_unavailable": False}
-        snapshot["sessions"].append(row)
-        snapshot["counts"]["cooking"] += 1
+        # A worker has no thread ID, but a titled worker shares its thread's
+        # title. Hide it only when that exact thread already shows on the board,
+        # so a card never swaps places because some other project is working.
+        def fold(title):
+            return " ".join(str(title or "").split()).casefold()
+        on_board = {fold(row.get("title")) for row in snapshot["sessions"]
+                    if row.get("source_kind") in ("project", "visible_project", "desktop_project_index")
+                    and row["status"] == "cooking"}
+        untitled = []
+        for row in workers:
+            title = fold(row.get("title"))
+            if not title or title == fold(UNTITLED_PROJECT_WORKER):
+                untitled.append(row)
+            elif title not in on_board:
+                snapshot["background"].remove(row)
+                row.pop("background_reason", None)
+                snapshot["sessions"].append(row)
+                snapshot["counts"]["cooking"] += 1
+        if untitled:
+            snapshot["sessions"].append({
+                "key": "summary:claude-project-workers", "id": "active-project-workers",
+                "provider": "claude", "source_kind": "project_worker_summary",
+                "title": "Claude is working in a local project session" if len(untitled) == 1
+                         else f"Claude is working in {len(untitled)} project sessions",
+                "status": "cooking", "updated_at": min(item["updated_at"] for item in untitled),
+                "open_label": "Show sessions", "can_open": False,
+                "detail": "Open Background to see the individual local project sessions.",
+                "notification_eligible": False, "source_unavailable": False})
+            snapshot["counts"]["cooking"] += 1
 
     def snapshot(self, reviewed_before=None):
         if not self.lock.acquire(timeout=SNAPSHOT_LOCK_TIMEOUT):
@@ -701,6 +746,7 @@ class Monitor:
                     idle = source.open_chats(now)
                     saved = self.store.session_ids(provider, candidates=idle)
                     snapshot["background"].extend(item for ident, item in idle.items() if ident not in saved)
+            self._retain_project_index(snapshot, view, index_keys, now)
             self._apply_visible_project_work(snapshot, working_keys)
             sources = self._health_snapshot()
             source_health = {source.get("id"): source for source in sources}
@@ -1415,11 +1461,22 @@ def validate_native_chat_launch(launch_files, instance_id):
         raise ValueError("Chat monitoring requires the native launch identity.")
 
 
+class LateDesktopStatus(ValueError):
+    """A well-formed status file that is late or repeats an older reading."""
+
+
 class DesktopChatSource:
     """Confirm only Cooking followed by Idle in consecutive observed snapshots."""
 
     MAX_AGE = 12
     EMPTY_MAX_AGE = 75
+    # Display state survives a slow or failed window read for this long. Only
+    # lifecycle confirmations (Cooking -> Ready, new waits) need MAX_AGE.
+    DISPLAY_GRACE = 60
+    # A project thread that scrolled out of the sidebar, or belongs to a
+    # project not shown right now, keeps its last listed state this long.
+    INDEX_RETAIN = 12 * 3600
+    INDEX_TITLE_SUFFIX = re.compile(r"\s+(?:Connected|Not connected|Disconnected|Paused|Offline)$")
     MAX_BYTES = 8_388_608
     MAX_CHATS = 4096
     DIAGNOSTIC_FLAGS = {"deadline_reached", "request_limit_reached"}
@@ -1453,6 +1510,7 @@ class DesktopChatSource:
         self.content_hash = None
         self.weekly_usage = None
         self.indexed = {}
+        self.index_seen = {}
         self.announced_waits = set()
         self.available = False
 
@@ -1495,6 +1553,8 @@ class DesktopChatSource:
         age_limit = self.EMPTY_MAX_AGE if self.visible_only and rows == [] else self.MAX_AGE
         if (not BoardStore._finite_number(observed) or not now - age_limit <= observed <= now + 2
                 or not isinstance(rows, list) or len(rows) > self.MAX_CHATS):
+            if BoardStore._finite_number(observed) and isinstance(rows, list) and len(rows) <= self.MAX_CHATS:
+                raise LateDesktopStatus("Expired desktop chat status.")
             raise ValueError("Invalid or expired desktop chat status.")
         chats = {}
         for row in rows:
@@ -1519,7 +1579,11 @@ class DesktopChatSource:
                                                                "index_idle", "index_resolved", "index_unconfirmed")
                 if (not index_state and status not in ("cooking", "open")) or len(title) > 160:
                     raise ValueError("Invalid desktop project thread.")
-                chats[ident] = (" ".join(title.split()) or "Claude project thread", status)
+                title = " ".join(title.split())
+                if index_state:
+                    # The sidebar row also carries the thread's connection label.
+                    title = self.INDEX_TITLE_SUFFIX.sub("", title)
+                chats[ident] = (title or "Claude project thread", status)
                 continue
             open_route = status == "open" and DESKTOP_CHAT_ID.fullmatch(ident)
             if not valid_desktop_chat_id(self.provider, ident) or (not open_route and status not in ("cooking", "idle")):
@@ -1546,7 +1610,7 @@ class DesktopChatSource:
             observed, content_hash, chats, weekly_usage = self.read_snapshot(now)
             if self.observed_at is not None:
                 if observed < self.observed_at or (observed == self.observed_at and content_hash != self.content_hash):
-                    raise ValueError("Desktop chat status is out of order.")
+                    raise LateDesktopStatus("Desktop chat status is out of order.")
                 if observed == self.observed_at:
                     return self.health()
             prior = (self.cooking if self.observed_at is not None
@@ -1609,20 +1673,33 @@ class DesktopChatSource:
             self.cooking, self.idle, self.listed = cooking, idle, listed
             self.announced_waits = announced_waits
             self.indexed = indexed
+            for ident in indexed:
+                self.index_seen[ident] = observed
             self.weekly_usage = weekly_usage
             self.observed_at, self.content_hash = observed, content_hash
             self.available = True
+        except LateDesktopStatus:
+            # A slow window read (the reader has a 2.2 s budget) must not empty
+            # the board. Keep the last good observation on display for
+            # DISPLAY_GRACE; it cannot confirm a new reply because observed_at
+            # does not advance. Unsafe or malformed files still fail closed.
+            if not (self.available and self.observed_at is not None
+                    and 0 <= now - self.observed_at <= self.DISPLAY_GRACE):
+                self._forget()
         except (OSError, ValueError, RecursionError, sqlite3.DatabaseError):
-            # Loss of observation breaks the lifecycle without rewriting a
-            # saved reply or its Review acknowledgement.
-            self.cooking.clear()
-            self.idle.clear()
-            self.listed.clear()
-            self.weekly_usage = None
-            self.indexed = {}
-            self.announced_waits = set()
-            self.available = False
+            self._forget()
         return self.health()
+
+    def _forget(self):
+        # Loss of observation breaks the lifecycle without rewriting a
+        # saved reply or its Review acknowledgement.
+        self.cooking.clear()
+        self.idle.clear()
+        self.listed.clear()
+        self.weekly_usage = None
+        self.indexed = {}
+        self.announced_waits = set()
+        self.available = False
 
     def record_index(self, store, indexed, observed, announced_waits):
         previous = store.get_many("claude:index:" + ident for ident in indexed)
@@ -1653,13 +1730,13 @@ class DesktopChatSource:
             store.apply(changes, observed)
 
     def current_index(self, now):
-        if not self.available or self.observed_at is None or not 0 <= now - self.observed_at <= self.MAX_AGE:
+        if not self.available or self.observed_at is None or not 0 <= now - self.observed_at <= self.DISPLAY_GRACE:
             return {}
         return {ident: state for ident, (_, state) in self.indexed.items()
                 if state in ("index_working", "index_needs_input", "index_ready")}
 
     def open_chats(self, now):
-        if not self.available or self.observed_at is None or not now - self.MAX_AGE <= self.observed_at <= now + 2:
+        if not self.available or self.observed_at is None or not now - self.DISPLAY_GRACE <= self.observed_at <= now + 2:
             return {}
         return {ident: {"key": self.provider + ":" + ident, "provider": self.provider, "id": ident,
                         "title": title, "open_only": True, "status": "disconnected",
@@ -1671,7 +1748,7 @@ class DesktopChatSource:
     def visible_chats(self, now):
         """Only the current local window can disclose its title and exact link."""
         if (not self.visible_only or not self.available or self.observed_at is None
-                or not 0 <= now - self.observed_at <= self.MAX_AGE):
+                or not 0 <= now - self.observed_at <= self.DISPLAY_GRACE):
             return {}
         rows = self.open_chats(now)
         for row in rows.values():
