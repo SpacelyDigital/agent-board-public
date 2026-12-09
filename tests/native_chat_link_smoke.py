@@ -43,11 +43,28 @@ def main():
                           + ") != nil) != " + str(expected).lower() + ' { fatalError("URL case ' + str(index) + ' failed") }')
     qa = ROOT / ".local/app-store-local-hardening/native-chat-links"
     qa.mkdir(parents=True, exist_ok=True)
-    swift = qa / "main.swift"
-    swift.write_text("import Foundation\n" + validator + "\n".join(assertions) + '\nprint("PASS: 24 native existing-chat URL cases, no application opened")\n')
-    binary = qa / "native-chat-links"
-    subprocess.run(["/usr/bin/swiftc", "-module-cache-path", str(ROOT / "build/swift-cache"), str(swift), "-o", str(binary)], check=True)
-    subprocess.run([str(binary)], check=True)
+    ident = "00000000-0000-4000-8000-000000000001"
+    for direct in (False, True):
+        checks = assertions.copy()
+        for provider, prefix in (("claude", "https://claude.ai/chat/"), ("chatgpt", "https://chatgpt.com/c/")):
+            valid = prefix + ident
+            other = "claude" if provider == "chatgpt" else "chatgpt"
+            routes = [(valid, provider, direct), (valid, other, False), (valid + "?prompt=hello", provider, False),
+                      (valid + "#fragment", provider, False), (valid + "/more", provider, False),
+                      (prefix.replace("https://", "https://user@") + ident, provider, False)]
+            for value, owner, expected in routes:
+                checks.append("precondition((existingChatURL(" + json.dumps(value) + ", provider: " + json.dumps(owner)
+                              + ") != nil) == " + str(expected).lower() + ")")
+        checks += ['precondition(existingChatBundle("claude") == "com.anthropic.claudefordesktop")',
+                   'precondition(existingChatBundle("codex") == "com.openai.codex")',
+                   'precondition(existingChatBundle("chatgpt") == ' + ('"com.openai.codex"' if direct else 'nil') + ')']
+        swift = qa / "main.swift"
+        swift.write_text("import Foundation\n" + validator + "\n".join(checks) + '\nprint("PASS: native conversation routes and app targets")\n')
+        binary = qa / ("direct-chat-links" if direct else "store-chat-links")
+        flags = ["-D", "AGENT_BOARD_DIRECT"] if direct else []
+        subprocess.run(["/usr/bin/swiftc", *flags, "-module-cache-path", str(ROOT / "build/swift-cache"),
+                        str(swift), "-o", str(binary)], check=True)
+        subprocess.run([str(binary)], check=True)
 
 
 if __name__ == "__main__":

@@ -22,6 +22,15 @@ STATUSES = {"cooking", "needs_you", "ready", "disconnected"}
 CHATGPT_WINDOW_ID = re.compile(r"window:[0-9a-f]{32}\Z")
 OBSERVATION_PERSIST_SECONDS = 60
 HISTORY_PAGE_SIZE = 100
+SAVED_PROJECT_ID = re.compile(r"project:chan_[A-Za-z0-9_]{6,120}(?::thread:cmsg_[A-Za-z0-9_]{6,120})?\Z")
+
+
+def saved_desktop_identity(provider, ident):
+    if provider not in ("chatgpt", "claude") or not isinstance(ident, str):
+        return False
+    if ident.startswith(DESKTOP_CHAT_ID_PREFIX):
+        return DESKTOP_CHAT_ID.fullmatch(ident[len(DESKTOP_CHAT_ID_PREFIX):]) is not None
+    return provider == "claude" and SAVED_PROJECT_ID.fullmatch(ident) is not None
 
 
 def valid_desktop_chat_id(provider, ident):
@@ -40,6 +49,7 @@ class BoardStore:
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.lock = threading.RLock()
         self._db = None
+        self._saved_count_cache = None
         self._closed = False
         self._observed_at = {}
         self._pending_observations = {}
@@ -267,6 +277,8 @@ class BoardStore:
                     reviewed_event TEXT, reviewed_at REAL, can_open INTEGER NOT NULL,
                     extra TEXT NOT NULL DEFAULT '{}'
                 );
+                CREATE INDEX IF NOT EXISTS sessions_saved_desktop_ids
+                ON sessions(provider, id) WHERE id GLOB 'desktop_chat:*' OR id GLOB 'project:*';
                 CREATE INDEX IF NOT EXISTS sessions_reviewed_order
                 ON sessions(COALESCE(reviewed_at, 0) DESC, key DESC)
                 WHERE reviewed_event = event_id;
@@ -330,6 +342,7 @@ class BoardStore:
             if self._db is None:
                 self._db = sqlite3.connect(self.path, timeout=5, check_same_thread=False)
                 self._db.row_factory = sqlite3.Row
+                self._db.create_function("saved_identity", 2, saved_desktop_identity, deterministic=True)
                 # A failed integrity check must not checkpoint or delete the
                 # original WAL before corruption recovery preserves its bytes.
                 if hasattr(self._db, "setconfig") and hasattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE"):
@@ -1010,6 +1023,78 @@ class BoardStore:
         return {"sessions": active, "history": history, "history_total": total,
                 "history_next": next_cursor, "background": background, "counts": counts,
                 "started_at": self.activated_at, "recovery_notice": self.recovery_notice}
+
+    def saved_desktop_archive(self, current=(), *, include_rows=False, provider=None, before=None, ident=None):
+        """Project private records into a read-only archive, outside the event and action feeds."""
+        current = tuple(sorted(set(current)))
+        reserved = "(id GLOB 'desktop_chat:*' OR id GLOB 'project:*')"
+        # Fetch identity and time only while the archive is closed. Never fetch
+        # titles, previews, account scope or event details for its collapsed count.
+        legacy = f"""FROM sessions s WHERE {reserved} AND saved_identity(provider,id)
+            AND CASE WHEN json_valid(extra) THEN COALESCE(json_extract(extra,'$.legacy_identity_unverified'),0)=0
+                ELSE 0 END"""
+        if provider:
+            legacy += " AND provider=?"
+        if ident:
+            legacy += " AND id=?"
+        visit_filter = " WHERE saved_identity(provider,id)" + (" AND provider=?" if provider else "")
+        if ident:
+            visit_filter += " AND id=?"
+        identities = f"""WITH candidates(provider,id,updated_at) AS
+            (SELECT provider,id,updated_at {legacy}
+             UNION ALL SELECT provider,id,last_seen FROM desktop_visits {visit_filter}),
+            saved AS (SELECT provider,id,MAX(updated_at) AS last_seen FROM candidates GROUP BY provider,id)"""
+        args = ([provider] if provider else []) + ([ident] if ident else [])
+        args *= 2
+        where = ""
+        if current:
+            pairs = ",".join("(?,?)" for _ in current)
+            where = f" WHERE (provider,id) NOT IN ({pairs})"
+            args.extend(value for pair in current for value in pair)
+        with self.connect() as db:
+            if not include_rows:
+                version = (db.total_changes, db.execute("PRAGMA data_version").fetchone()[0], current)
+                if self._saved_count_cache and self._saved_count_cache[0] == version:
+                    return self._saved_count_cache[1]
+                count = db.execute(identities + " SELECT COUNT(*) FROM saved" + where, args).fetchone()[0]
+                self._saved_count_cache = (version, count)
+                return count
+            if before:
+                where += (" AND " if where else " WHERE ") + "(last_seen,provider||':'||id) < (?,?)"
+                args.extend(before)
+            # Join only the selected page. Separate keys for different prior
+            # project scopes can share the same public ID. Never combine those
+            # private names, review flags or project names into one identity.
+            selected = (", page AS (SELECT * FROM saved" + where +
+                " ORDER BY last_seen DESC,provider||':'||id DESC LIMIT ?)")
+            page = db.execute(identities + selected + """
+                SELECT a.provider,a.id,a.last_seen,v.title AS visit_title,v.last_seen AS visited_at,
+                    COUNT(s.key) AS legacy_count, MAX(COALESCE(p.title_override,s.title)) AS prior_title,
+                    MAX(CASE WHEN json_valid(s.extra) THEN json_extract(s.extra,'$.project_name') END) AS project,
+                    MAX(s.reviewed_event=s.event_id) AS reviewed,
+                    MAX(CASE WHEN p.snoozed_event=s.event_id THEN p.snoozed_until END) AS snoozed_until
+                FROM page a LEFT JOIN desktop_visits v ON (v.provider,v.id)=(a.provider,a.id)
+                LEFT JOIN sessions s ON (s.provider,s.id)=(a.provider,a.id)
+                    AND (s.id GLOB 'desktop_chat:*' OR s.id GLOB 'project:*')
+                    AND CASE WHEN json_valid(s.extra) THEN COALESCE(json_extract(s.extra,'$.legacy_identity_unverified'),0)=0 ELSE 0 END
+                LEFT JOIN session_preferences p ON p.key=s.key
+                GROUP BY a.provider,a.id ORDER BY a.last_seen DESC,a.provider||':'||a.id DESC""",
+                [*args, HISTORY_PAGE_SIZE + 1]).fetchall()
+        rows = []
+        for item in page[:HISTORY_PAGE_SIZE]:
+            ident = item["id"]
+            unique = item["legacy_count"] <= 1
+            current_title = item["visit_title"] if item["visited_at"] == item["last_seen"] else None
+            default_title = "Saved chat"
+            if ident.startswith("project:"):
+                default_title = "Claude project thread" if ":thread:" in ident else "Claude project"
+            rows.append({"provider": item["provider"], "id": ident, "can_open": unique,
+                         "title": current_title or (unique and item["prior_title"]) or default_title,
+                         "project": item["project"] if unique and isinstance(item["project"], str) else None,
+                         "updated_at": item["last_seen"], "reviewed": bool(unique and item["reviewed"]),
+                         "snoozed_until": item["snoozed_until"] if unique else None})
+        last = page[HISTORY_PAGE_SIZE - 1] if len(page) > HISTORY_PAGE_SIZE else None
+        return {"rows": rows, "next": [last["last_seen"], last["provider"] + ":" + last["id"]] if last else None}
 
     def get(self, key):
         return self.get_many((key,)).get(key)

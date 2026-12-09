@@ -10,6 +10,22 @@ import Darwin
 func existingChatURL(_ value: String, provider: String) -> URL? {
     guard value.utf8.count <= 1000 else { return nil }
     let pattern: String
+    #if AGENT_BOARD_DIRECT
+    // Regular desktop chats expose exact HTTPS conversation links. Always
+    // route them to the named provider app, including the shared ChatGPT/Codex app.
+    if value.hasPrefix("https://") {
+        let prefix: String
+        switch provider {
+        case "claude": prefix = "https://claude.ai/chat/"
+        case "chatgpt": prefix = "https://chatgpt.com/c/"
+        default: return nil
+        }
+        let uuid = #"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"#
+        let exact = NSRegularExpression.escapedPattern(for: prefix) + uuid
+        guard value.range(of: exact, options: .regularExpression) == value.startIndex..<value.endIndex else { return nil }
+        return URL(string: value)
+    }
+    #endif
     if provider == "codex" {
         pattern = #"^codex://threads/(?!new$)[A-Za-z0-9_-]{1,200}$"#
     } else if provider == "claude" {
@@ -17,6 +33,17 @@ func existingChatURL(_ value: String, provider: String) -> URL? {
     } else { return nil }
     guard value.range(of: pattern, options: .regularExpression) == value.startIndex..<value.endIndex else { return nil }
     return URL(string: value)
+}
+
+func existingChatBundle(_ provider: String) -> String? {
+    switch provider {
+    case "codex": return "com.openai.codex"
+    case "claude": return "com.anthropic.claudefordesktop"
+    #if AGENT_BOARD_DIRECT
+    case "chatgpt": return "com.openai.codex"
+    #endif
+    default: return nil
+    }
 }
 
 protocol AgentBoardLoginService {
@@ -939,8 +966,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             showActionError("The conversation link is invalid.")
             return
         }
-        let bundleID = provider == "codex" ? "com.openai.codex" : "com.anthropic.claudefordesktop"
-        guard let application = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+        guard let bundleID = existingChatBundle(provider), let application = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
             showActionError("The provider app is not installed. Install it to open this conversation.")
             return
         }
@@ -1720,7 +1746,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         guard !startingCollector, message.frameInfo.isMainFrame, message.frameInfo.securityOrigin.host == boardURL.host,
               message.frameInfo.securityOrigin.port == boardURL.port,
               message.frameInfo.securityOrigin.protocol == "http" else { return }
-        if runtime.sandboxed, let body = message.body as? [String: Any], body.count == 3,
+        if (runtime.sandboxed || runtime.localSourcesOnly), let body = message.body as? [String: Any], body.count == 3,
            body["kind"] as? String == "openChat", let provider = body["provider"] as? String,
            let value = body["url"] as? String,
            let path = message.frameInfo.request.url?.path, path == "/" || path == "/index.html" {

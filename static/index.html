@@ -163,6 +163,17 @@
             <button id="history-older" class="quiet-button" type="button">Older reviews</button>
           </nav>
         </details>
+        <details id="saved-archive" class="history" hidden>
+          <summary><span>Saved on this Mac</span><span id="saved-count" class="history-count"></span><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="m5.5 3 5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></summary>
+          <p>These desktop chats and project threads were previously seen on this Mac. Their current status is unconfirmed.</p>
+          <label>Provider <select id="saved-provider"><option value="">All providers</option><option value="claude">Claude</option><option value="chatgpt">ChatGPT</option></select></label>
+          <p id="saved-message" role="status"></p>
+          <ul id="saved-list" class="saved-list"></ul>
+          <nav id="saved-pages" aria-label="Saved history pages" hidden>
+            <button id="saved-newer" class="quiet-button" type="button">Newer conversations</button>
+            <button id="saved-older" class="quiet-button" type="button">Older conversations</button>
+          </nav>
+        </details>
         </div>
 
         <section id="background-panel" class="background-panel" role="tabpanel" aria-labelledby="background-tab" hidden>

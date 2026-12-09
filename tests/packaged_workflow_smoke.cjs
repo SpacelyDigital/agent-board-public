@@ -18,9 +18,12 @@ const fs = require('node:fs');
       if (!route.request().url().startsWith(base + '/')) { external.push(route.request().url()); return route.abort(); }
       return route.continue();
     });
-    await page.addInitScript(({base,token}) => {
+    await page.addInitScript(({base,token,phase}) => {
       if (location.origin === base && location.pathname === '/') window.__agentBoardAccessToken = token;
-    }, {base,token});
+      if (phase === 'restart') Object.defineProperty(window, 'webkit', {value:{messageHandlers:{agentBoard:{
+        postMessage(value) { if (value?.kind === 'openChat') window.savedOpen = value; }
+      }}}});
+    }, {base,token,phase});
     await page.goto(base + '/');
     await page.locator('#connection-text').filter({hasText:'Monitoring locally'}).waitFor();
     assert.equal(await page.evaluate(() => '__agentBoardAccessToken' in window), false, 'access token global removed');
@@ -28,6 +31,24 @@ const fs = require('node:fs');
     assert.equal(await page.evaluate(async () => (await fetch('/api/state')).status),403, 'bare in-page fetch cannot read private state');
     const card = page.locator(`article[data-key="${key}"]`);
     if (phase === 'restart') {
+      assert.equal(await page.locator('#saved-count').textContent(), '103');
+      assert(!apiRequests.some(request => request.path === '/api/saved'));
+      assert.equal(await page.getByText('Saved Claude thread 0', {exact:true}).count(), 0);
+      await page.locator('#saved-archive > summary').click();
+      await page.locator('#saved-list li').first().waitFor();
+      await page.locator('#saved-provider').selectOption('claude');
+      await page.locator('#saved-older').click();
+      await page.getByText('Saved Claude thread 0',{exact:true}).waitFor();
+      assert.equal(await page.locator('#saved-list li').count(),2);
+      await page.locator('#saved-provider').selectOption('chatgpt');
+      await page.getByText('Saved ChatGPT chat',{exact:true}).waitFor();
+      assert.equal(await page.locator('#saved-list li').count(),1);
+      assert.equal(await page.locator('#saved-list [data-action]').count(),0);
+      await page.getByRole('button',{name:'Open Saved ChatGPT chat in ChatGPT'}).click();
+      await page.waitForFunction(()=>window.savedOpen?.url==='https://chatgpt.com/c/00000000-0000-0000-0000-000000000000');
+      assert.equal(await page.evaluate(()=>window.savedOpen.provider),'chatgpt');
+      await page.locator('#saved-archive > summary').click();
+      await page.waitForFunction(()=>document.querySelector('#saved-list').children.length === 0);
       await page.locator('#history > summary').click();
       assert.equal(await page.locator('#history-count').innerText(), '103');
       assert.equal(await page.locator('#history-list article').count(), 100);

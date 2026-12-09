@@ -135,6 +135,38 @@ class LocalHTTPSecurityTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_saved_archive_names_require_an_explicit_read_and_open_requires_verified_membership(self):
+        ident = "desktop_chat:00000000-0000-0000-0000-000000000001"
+        self.monitor.store.record_desktop_visits([("claude",ident,"Saved title",time.time())])
+        status, _, data = self.request()
+        self.assertEqual(status,200)
+        self.assertEqual(json.loads(data)["saved_count"],1)
+        self.assertNotIn(b"Saved title",data)
+        self.assertNotIn(ident.encode(),data)
+        self.assertEqual(self.request(path="/api/saved",access=False)[0],403)
+        row, = json.loads(self.request(path="/api/saved?provider=claude")[2])["rows"]
+        self.assertEqual(row["title"],"Saved title")
+        self.assertEqual(json.loads(self.request(path="/api/saved?provider=chatgpt")[2])["rows"],[])
+        body = {"provider":"claude","id":ident}
+        action = lambda values, **opts: self.request("POST","/api/saved/open",body=values,**opts)
+        self.assertEqual(action(body,csrf=False)[0],403)
+        self.assertEqual(action(dict(body,id=ident[:-1]+"2"))[0],404)
+        self.assertEqual(action(dict(body,url="https://invalid.example"))[0],400)
+        self.assertEqual(action(dict(body,id=ident+"?prompt=something"))[0],400)
+        project = "project:chan_archived123:thread:cmsg_archived123"
+        self.monitor.store.record_desktop_visits([("claude",project,"Project thread",time.time())])
+        self.assertEqual(json.loads(action(dict(body,id=project))[2])["native_open_url"],
+                         "claude://code/project/chan_archived123?thread=cmsg_archived123")
+        for scope in ("a"*64,"b"*64):
+            self.monitor.store.apply([dict(provider="claude",source_kind="project",id=project,project_scope=scope,
+                                          title="Private account",status="ready",event_id="done",updated_at=time.time())])
+        self.assertEqual(action(dict(body,id=project))[0],404)
+        self.assertEqual(json.loads(action(body)[2]),{"provider":"claude","native_open_url":"https://claude.ai/chat/"+ident.split(":")[1]})
+        self.assertEqual(self.request(path="/api/saved?before=bad")[0],400)
+        self.monitor.local_sources_only=False
+        self.assertEqual(self.request(path="/api/saved")[0],404)
+        self.assertEqual(action(body)[0],404)
+
     def test_private_reads_and_actions_need_exact_single_secret(self):
         for path in ("/api/state", "/api/health", "/api/missing"):
             self.assertEqual(self.request(path=path, access=False)[0], 403)

@@ -27,7 +27,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from local_quota import ClaudeLocalQuota, STALE_SECONDS, parse_codex_observation
 
-from board_store import BoardStore, Conflict, valid_desktop_chat_id
+from board_store import BoardStore, Conflict, saved_desktop_identity, valid_desktop_chat_id
 from claude_source import ClaudeSource
 from codex_source import CodexSource
 from chat_links import (DESKTOP_CHAT_ID, DESKTOP_CHAT_ID_PREFIX, DESKTOP_CHAT_URLS,
@@ -751,6 +751,10 @@ class Monitor:
                              "monitor_ready": any(src.get("available") is True for src in sources) or (self.last_scan is not None and self.refresh_health()["status"]),
                              "csrf_token": self.token, "poll_interval": self.interval, "sample_mode": self.sample_mode,
                              "store_profile": self.store_profile})
+            if self.local_sources_only:
+                current = {(row["provider"], row["id"]) for group in ("sessions", "background")
+                           for row in snapshot[group] if row.get("visible_only")}
+                snapshot["saved_count"] = self.store.saved_desktop_archive(current)
             with self.usage_lock:
                 snapshot["usage"] = copy.deepcopy(self.usage)
             return snapshot
@@ -762,6 +766,15 @@ class Monitor:
             raise
         finally:
             self.lock.release()
+
+    def saved_desktop_page(self, provider=None, before=None, ident=None):
+        if not self.local_sources_only or self.sample_mode:
+            raise KeyError("saved")
+        with self.lock:
+            now = time.time()
+            current = {(provider_id, key) for provider_id, view in self.desktop_views.items()
+                       for key in view.visible_chats(now)}
+            return self.store.saved_desktop_archive(current, include_rows=True, provider=provider, before=before, ident=ident)
 
     def open_desktop_chat(self, key):
         with self.lock:
@@ -904,6 +917,21 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
 
+    @staticmethod
+    def page_cursor(query, key):
+        if key not in query:
+            return None
+        values = query[key]
+        if len(values) != 1 or len(values[0]) > 2048:
+            raise ValueError()
+        cursor = json.loads(values[0])
+        if (not isinstance(cursor, list) or len(cursor) != 2
+                or not BoardStore._finite_number(cursor[0]) or not 0 <= cursor[0] < 253402300800
+                or not isinstance(cursor[1], str) or not 1 <= len(cursor[1]) <= 512
+                or any(0xd800 <= ord(c) <= 0xdfff for c in cursor[1])):
+            raise ValueError()
+        return cursor
+
     def do_GET(self):
         if not self.valid_host():
             return self.respond(403, {"error": "Use the local dashboard address."})
@@ -916,21 +944,18 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/health":
             return self.respond(200, {"ok": True, "app": "agent-board", "instance_id": getattr(self.server, "instance_id", None),
                                       "last_scan": self.monitor.last_scan, "collectors": self.monitor.refresh_health()})
-        if path == "/api/state":
+        if path in ("/api/state", "/api/saved"):
             try:
                 query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
-                if "reviewed_before" in query:
-                    values = query["reviewed_before"]
-                    if len(values) != 1 or len(values[0]) > 2048:
+                if path == "/api/saved":
+                    if not getattr(self.monitor, "local_sources_only", False):
+                        return self.respond(404, {"error": "Saved desktop history is unavailable."})
+                    provider = query.get("provider", [None])
+                    if set(query) - {"provider", "before"} or len(provider) != 1 or provider[0] not in (None, "claude", "chatgpt"):
                         raise ValueError()
-                    cursor = json.loads(values[0])
-                    if (not isinstance(cursor, list) or len(cursor) != 2
-                            or not BoardStore._finite_number(cursor[0]) or not 0 <= cursor[0] < 253402300800
-                            or not isinstance(cursor[1], str) or not 1 <= len(cursor[1]) <= 512
-                            or any(0xd800 <= ord(c) <= 0xdfff for c in cursor[1])):
-                        raise ValueError()
-                    return self.respond(200, self.monitor.snapshot(reviewed_before=cursor))
-                return self.respond(200, self.monitor.snapshot())
+                    return self.respond(200, self.monitor.saved_desktop_page(provider[0], self.page_cursor(query, "before")))
+                cursor = self.page_cursor(query, "reviewed_before")
+                return self.respond(200, self.monitor.snapshot(reviewed_before=cursor) if cursor else self.monitor.snapshot())
             except (ValueError, RecursionError):
                 return self.respond(400, {"error": "That history page could not be opened."})
             except SnapshotBusy:
@@ -1032,6 +1057,26 @@ class Handler(BaseHTTPRequestHandler):
             pieces = self.request_path().split("/")
         except ValueError:
             return self.respond(400, {"error": "Use a local dashboard path."})
+        if pieces == ["", "api", "saved", "open"]:
+            if not getattr(self.monitor, "local_sources_only", False):
+                return self.respond(404, {"error": "Saved desktop history is unavailable."})
+            provider, ident = body.get("provider"), body.get("id")
+            if set(body) != {"provider", "id"} or not saved_desktop_identity(provider, ident):
+                return self.respond(400, {"error": "Choose a saved conversation."})
+            try:
+                rows = self.monitor.saved_desktop_page(provider, ident=ident)["rows"]
+                if not rows or not rows[0]["can_open"]:
+                    return self.respond(404, {"error": "This saved conversation is no longer available."})
+                if ident.startswith(DESKTOP_CHAT_ID_PREFIX):
+                    data = {"id": ident, "provider": provider, "source_kind": "desktop_chat",
+                            "open_url": DESKTOP_CHAT_URLS[provider] + ident[len(DESKTOP_CHAT_ID_PREFIX):]}
+                else:
+                    parts = ident.split(":")
+                    url = "claude://code/project/" + parts[1] + ("?thread=" + parts[3] if len(parts) == 4 else "")
+                    data = {"id": ident, "provider": provider, "open_url": url}
+                return self.respond(200, {"provider": provider, "native_open_url": chat_url(data)})
+            except (sqlite3.DatabaseError, OSError):
+                return self.respond(503, {"error": "Saved desktop history is unavailable."})
         if pieces == ["", "api", "samples", "advance"]:
             if not self.monitor.sample_mode:
                 return self.respond(404, {"error": "Sample controls are unavailable on the live board."})
@@ -1082,7 +1127,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise KeyError(key)
                 if not session["can_open"]:
                     return self.respond(409, {"error": "Opening this conversation is not supported yet."})
-                if self.monitor.sandbox:
+                if self.monitor.sandbox or local_window is not None:
                     return self.respond(200, {"ok": True, "native_open_url": chat_url(session),
                                               "provider": session["provider"]})
                 if sys.platform != "darwin":

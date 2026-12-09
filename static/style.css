@@ -156,6 +156,11 @@ html[data-provider-marks="off"] .usage-logo { display: none !important; -webkit-
 .history > summary svg { margin-left: auto; }
 .history[open] > summary svg { transform: rotate(90deg); }
 .history-count { font-size: 11px; }
+.saved-list { list-style: none; padding: 0; }
+.saved-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px 12px; border-top: 1px solid var(--line); padding: 12px 0; }
+.saved-list .session-title { grid-column: 1; white-space: normal; margin: 0; }
+.saved-list .saved-meta { grid-column: 1; color: var(--muted); }
+.saved-list button { grid-column: 2; grid-row: 1 / span 2; }
 .history-list { padding-bottom: 4px; }
 .empty-state { padding: 62px 24px 85px; text-align: center; }
 .empty-mark { width: 39px; height: 39px; border: 1px solid #c8d1c1; border-radius: 50%; display: flex; align-items: center; justify-content: center; margin: 0 auto 20px; color: var(--green); font-size: 17px; }

@@ -158,6 +158,9 @@ def main():
             try:
                 store.apply([dict(provider='codex', id=f'archived-{i:03d}', title=f'Archived fixture {i}',
                                   status='ready', event_id='reply', updated_at=now+1) for i in range(102)])
+                visits = [('claude', 'desktop_chat:00000000-0000-0000-0000-' + format(i, '012x'),
+                           f'Saved Claude thread {i}', now+1) for i in range(102)]
+                store.record_desktop_visits(visits + [('chatgpt', visits[0][1], 'Saved ChatGPT chat', now+1)])
                 with patch('board_store.time.time', return_value=now-60):
                     for i in range(102):
                         item = store.get(f'codex:archived-{i:03d}')
@@ -169,6 +172,7 @@ def main():
             check('Reviewed persists across packaged collector restart',True)
             env['BOARD_QA_PHASE']='restart'
             subprocess.run(['node',str(ROOT/'tests/packaged_workflow_smoke.cjs')],env=env,check=True)
+            check('saved desktop archive opens on demand, filters and pages through reviewed and never-reviewed records', True)
             check('browser pages through 103 reviews, restores an older chat and returns to newer reviews after restart',True)
         report={'collector':str(args.collector) if args.collector else 'source server.py','base':base,'isolated_home':str(home),'passed':checks,'count':len(checks),'unverified':['native permission dialogs and notification delivery','native first-open setup controls','launch-at-login integration','actual provider reads and Keychain approval','quarantined Gatekeeper launch on clean Mac']}
         (run/'result.json').write_text(json.dumps(report,indent=2))

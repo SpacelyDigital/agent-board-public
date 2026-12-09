@@ -17,6 +17,7 @@
     "attention-section", "attention-list", "attention-count", "cooking-section", "cooking-list", "cooking-count",
     "snoozed-section", "snoozed-list", "unconfirmed-section", "unconfirmed-list",
     "open-desktop-section", "open-desktop-list",
+    "saved-archive", "saved-count", "saved-list", "saved-provider", "saved-message", "saved-pages", "saved-older", "saved-newer",
     "history", "history-count", "history-list", "history-pages", "history-newer", "history-older", "sources", "last-sync", "settings-toggle", "sound-toggle", "sound-select", "sound-preview", "fullscreen-toggle",
     "board-tab", "background-tab", "board-panel", "background-panel", "background-list", "background-empty", "background-count",
     "appearance-menu", "layout-select", "theme-select", "mode-select", "motion-toggle", "motion-option", "active-workspace", "layout-primary", "primary-heading", "primary-card", "layout-sections", "split-queue", "split-list",
@@ -46,6 +47,9 @@
   let soundBaseline = null;
   let previousAnnouncedCounts = null;
   let polling = null;
+  let savedPages = [null];
+  let savedNext = null;
+  let savedRevision = 0;
   let historyCursors = [null];
   let cardSequence = 0;
   let renameKey = null;
@@ -590,6 +594,17 @@
     elements["history-pages"].hidden = historyCursors.length <= 1 && !state.history_next;
     elements["history-newer"].disabled = !connected || historyCursors.length <= 1;
     elements["history-older"].disabled = !connected || !state.history_next;
+    const savedCount = state.saved_count || 0;
+    const savedArchive = elements["saved-archive"];
+    if (savedArchive) {
+      const liveKeys = [...sessions, ...(state.background || [])].filter(row => row.visible_only).map(row => row.key).sort();
+      const signature = JSON.stringify([savedCount, liveKeys]);
+      const archiveChanged = savedArchive.dataset.version !== signature;
+      savedArchive.dataset.version = signature;
+      savedArchive.hidden = !savedCount && !savedArchive.open;
+      setText(elements["saved-count"], savedCount);
+      if (savedArchive.open && archiveChanged) loadSaved();
+    }
     renderBackground();
     const retained = new Set([...sessions, ...history, ...(state.background || [])].map(session => session.key));
     for (const key of cards.keys()) if (!retained.has(key)) cards.delete(key);
@@ -777,6 +792,70 @@
       announceConversationCounts();
     }
   }
+
+  async function loadSaved() {
+    const revision = ++savedRevision;
+    const archive = elements["saved-archive"];
+    if (!archive.open) return;
+    const params = new URLSearchParams();
+    if (elements["saved-provider"].value) params.set("provider", elements["saved-provider"].value);
+    const before = savedPages[savedPages.length - 1];
+    elements["saved-older"].disabled = elements["saved-newer"].disabled = true;
+    if (before) params.set("before", JSON.stringify(before));
+    try {
+      const result = await request("/api/saved?" + params);
+      if (revision !== savedRevision || !archive.open) return;
+      const fragment = document.createDocumentFragment();
+      for (const row of result.rows) {
+        const li = make("li");
+        const name = providerNames[row.provider] || row.provider;
+        const info = [name, row.project, localTimestamp(row.updated_at), row.reviewed ? "Reviewed" : "",
+          row.snoozed_until > now() ? "Snoozed until " + localTimestamp(row.snoozed_until) : ""];
+        li.append(make("h3", "session-title", row.title), make("span", "saved-meta", info.filter(Boolean).join(" · ")));
+        if (nativeBoard && row.can_open) {
+          const button = make("button", "quiet-button", "Open " + name);
+          button.type = "button";
+          button.setAttribute("aria-label", "Open " + row.title + " in " + name);
+          button.addEventListener("click", async () => {
+            button.disabled = true;
+            try {
+              const link = await request("/api/saved/open", {method: "POST",
+                headers: {"Content-Type": "application/json", "X-Agent-Board-Token": state.csrf_token},
+                body: JSON.stringify({provider: row.provider, id: row.id})});
+              nativeBoard.postMessage({kind: "openChat", provider: link.provider, url: link.native_open_url});
+            } catch (error) { setText(elements["saved-message"], error.message); }
+            finally { button.disabled = false; }
+          });
+          li.append(button);
+        }
+        fragment.append(li);
+      }
+      elements["saved-list"].replaceChildren(fragment);
+      setText(elements["saved-message"], result.rows.length ? "" : "There are no saved conversations on this page.");
+      savedNext = result.next;
+      elements["saved-pages"].hidden = !savedNext && savedPages.length < 2;
+      elements["saved-older"].disabled = !savedNext;
+      elements["saved-newer"].disabled = savedPages.length < 2;
+    } catch (error) {
+      if (revision === savedRevision) {
+        elements["saved-list"].replaceChildren();
+        setText(elements["saved-message"], "Saved conversations could not be loaded. Close and reopen this section to retry.");
+      }
+    }
+  }
+  elements["saved-archive"]?.addEventListener("toggle", () => {
+    ++savedRevision;
+    savedPages = [null];
+    savedNext = null;
+    elements["saved-list"].replaceChildren();
+    elements["saved-pages"].hidden = true;
+    setText(elements["saved-message"], "");
+    if (elements["saved-archive"].open) loadSaved();
+    else elements["saved-archive"].hidden = !state?.saved_count;
+  });
+  elements["saved-provider"]?.addEventListener("change", () => { savedPages = [null]; loadSaved(); });
+  elements["saved-older"]?.addEventListener("click", () => { if (savedNext) { savedPages.push(savedNext); savedNext = null; loadSaved(); } });
+  elements["saved-newer"]?.addEventListener("click", () => { if (savedPages.length > 1) { savedPages.pop(); loadSaved(); } });
 
   async function changeHistoryPage(older) {
     if (!connected || (older ? !state?.history_next : historyCursors.length < 2)) return;

@@ -24,6 +24,49 @@ class BoardWorkflowTests(unittest.TestCase):
                     status=status, event_id=event, updated_at=stamp if stamp is not None else self.at + 1,
                     started_at=self.at, can_open=True)
 
+    def test_saved_archive_deduplicates_scopes_and_visits_without_reviving_events(self):
+        identity = "project:chan_archive01:thread:cmsg_thread001"
+        row = dict(self.observation("ready", "old", ident=identity), provider="claude",
+                   source_kind="project", project_scope="a"*64, project_name="Original project")
+        self.store.apply([row])
+        key = "claude:project:" + "a"*64 + ":" + identity.removeprefix("project:")
+        saved_event = self.store.get(key)["event_id"]
+        self.store.review(key, saved_event)
+        self.store.snooze(key, saved_event, now=self.at)
+        self.store.rename(key, "Local name")
+        before = self.store.get(key)
+        self.assertEqual(self.store.saved_desktop_archive(), 1)
+        page = self.store.saved_desktop_archive(include_rows=True)
+        saved, = page["rows"]
+        self.assertEqual((saved["title"],saved["reviewed"],saved["snoozed_until"]), ("Local name",True,self.at+600))
+        self.assertFalse(set(saved) & {"event_id","status","preview","detail","open_url","project_scope","notification_eligible"})
+        self.assertEqual(self.store.get(key), before)
+        self.store.record_desktop_visits([("claude",identity,"Name from the visible window",self.at+4)])
+        self.assertEqual(self.store.saved_desktop_archive(),1)
+        self.assertEqual(self.store.saved_desktop_archive([("claude",identity)]),0)
+        visited, = self.store.saved_desktop_archive(include_rows=True)["rows"]
+        self.assertEqual(visited["title"],"Name from the visible window")
+        self.assertTrue(visited["reviewed"])
+        self.store.apply([dict(row,project_scope="b"*64,title="Private second scope",updated_at=self.at+6)])
+        ambiguous, = self.store.saved_desktop_archive(include_rows=True)["rows"]
+        self.assertEqual(ambiguous["title"],"Claude project thread")
+        self.assertIsNone(ambiguous["project"])
+        self.assertFalse(ambiguous["reviewed"] or ambiguous["snoozed_until"] or ambiguous["can_open"])
+        self.assertEqual(self.store.saved_desktop_archive(),1)
+
+    def test_saved_archive_pages_stable_equal_timestamps_and_rejects_window_placeholders(self):
+        visits = [("claude","desktop_chat:00000000-0000-0000-0000-" + format(n,"012x"),f"Chat {n}",self.at) for n in range(107)]
+        self.store.record_desktop_visits(visits + [
+            ("chatgpt","desktop_chat:00000000-0000-0000-0000-000000000001","Separate provider",self.at),
+            ("chatgpt","desktop_chat:window:" + "a"*32,"Unverified",self.at)])
+        self.assertEqual(self.store.saved_desktop_archive(),108)
+        first = self.store.saved_desktop_archive(include_rows=True,provider="claude")
+        second = self.store.saved_desktop_archive(include_rows=True,provider="claude",before=first["next"])
+        self.assertEqual(len(first["rows"]),100)
+        self.assertEqual(len(second["rows"]),7)
+        self.assertIsNone(second["next"])
+        self.assertEqual(len({row["id"] for row in first["rows"]+second["rows"]}),107)
+
     def test_review_restore_resume_and_restart_are_persistent(self):
         self.store.apply([self.observation()])
         self.assertEqual(self.store.snapshot()["counts"]["cooking"], 1)
