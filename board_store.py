@@ -43,6 +43,7 @@ class BoardStore:
         self._closed = False
         self._observed_at = {}
         self._pending_observations = {}
+        self._pending_codex_activity = {}
         self._last_freshness_checkpoint = None
         self.recovery_notice = None
         # Independent app launches must not both quarantine the same database.
@@ -346,8 +347,23 @@ class BoardStore:
 
     def close(self):
         with self.lock:
+            if self._pending_codex_activity and not self._closed:
+                with self.connect() as db:
+                    self._persist_codex_activity(db, self._pending_codex_activity)
+                self._pending_codex_activity.clear()
             self._close_connection()
             self._closed = True
+
+    @staticmethod
+    def _persist_codex_activity(db, pending):
+        # Another collector may have updated even the same turn. Compare the
+        # original value before writing. Bind a JSON literal to keep exactly
+        # the Python float used by other row writes across SQLite versions.
+        db.executemany("""UPDATE sessions SET extra=json_set(extra, '$.last_activity_at', json(?))
+                          WHERE key=? AND event_id=?
+                            AND json_extract(extra, '$.last_activity_at') IS ?""",
+                       ((json.dumps(stamp), key, event, original)
+                        for key, (event, original, stamp) in pending.items()))
 
     @staticmethod
     def _changed(previous, values):
@@ -376,8 +392,9 @@ class BoardStore:
         now = now if now is not None else time.time()
         with self.lock:
             flush = self._last_freshness_checkpoint is not None and now - self._last_freshness_checkpoint >= OBSERVATION_PERSIST_SECONDS
+            pending_activity = self._pending_codex_activity.copy()
             with self.connect() as db:
-                observed = self._apply(db, observations, now)
+                observed = self._apply(db, observations, now, pending_activity)
                 if flush:
                     # A confirmation belongs to its own session. Never advance a
                     # missing or unavailable row when checkpointing its neighbors.
@@ -387,7 +404,10 @@ class BoardStore:
                     db.executemany("""INSERT INTO session_freshness VALUES (?,?)
                         ON CONFLICT(key) DO UPDATE SET observed_at=excluded.observed_at
                         WHERE excluded.observed_at > session_freshness.observed_at""", pending.items())
+                    self._persist_codex_activity(db, pending_activity)
+                    pending_activity.clear()
             # Failed transactions must neither advance confidence nor consume a retry.
+            self._pending_codex_activity = pending_activity
             for key, stamp in observed.items():
                 if stamp > self._observed_at.get(key, 0):
                     self._observed_at[key] = stamp
@@ -417,7 +437,7 @@ class BoardStore:
         elif prior is not None:
             db.execute("DELETE FROM transcript_checkpoints WHERE key=?", (key,))
 
-    def _apply(self, db, observations, now):
+    def _apply(self, db, observations, now, pending_activity):
         observed = {}
         background = {row["key"]: row["reason"] for row in db.execute("SELECT key,reason FROM background_sessions")}
         for source in observations:
@@ -613,6 +633,21 @@ class BoardStore:
                     if previous and previous["event_id"] == obs["event_id"] else obs["updated_at"])
             self._save_revision(db, obs["key"], extra, prior_revision, previous)
             obs["extra"] = json.dumps(extra)
+            if (previous and obs["provider"] == "codex" and obs["status"] == "cooking"
+                    and previous["status"] == "cooking" and previous["event_id"] == obs["event_id"]
+                    and "last_activity_at" in extra and "last_activity_at" in previous_extra
+                    and extra["last_activity_at"] != previous_extra["last_activity_at"]):
+                # A tool append advances file activity within an unchanged turn.
+                # Keep the exact live value and fold activity-only writes into
+                # the periodic transaction. Real card/confidence changes below
+                # still commit immediately, alongside the transcript checkpoint.
+                comparable = dict(extra, last_activity_at=previous_extra["last_activity_at"])
+                if not self._changed(previous, dict(obs, extra=json.dumps(comparable))):
+                    pending_activity[obs["key"]] = (obs["event_id"], previous_extra["last_activity_at"],
+                                                     extra["last_activity_at"])
+                    observed[obs["key"]] = now
+                    continue
+            pending_activity.pop(obs["key"], None)
             if self._changed(previous, obs):
                 db.execute("""
                     INSERT INTO sessions
@@ -903,7 +938,13 @@ class BoardStore:
         item = self._fresh_row(row)
         preference = {field: item.pop("pref_" + field) for field in
                       ("title_override", "placement", "snoozed_until", "snoozed_event")}
-        return self.decorate(item, {field: value for field, value in preference.items() if value is not None})
+        item = self.decorate(item, {field: value for field, value in preference.items() if value is not None})
+        pending = self._pending_codex_activity.get(item["key"])
+        if pending:
+            event, original, latest = pending
+            if item["event_id"] == event and item.get("last_activity_at") == original:
+                item["last_activity_at"] = latest
+        return item
 
     def snapshot(self, hidden_desktop_providers=(), reviewed_before=None, project_scope=False):
         visible, args = self._visible_session(project_scope, hidden_desktop_providers)
@@ -1087,4 +1128,12 @@ class BoardStore:
                 if row["key"] in present_keys:
                     continue
                 event = hashlib.sha256((row["event_id"] + ":disconnected").encode()).hexdigest()[:24]
-                db.execute("UPDATE sessions SET status='disconnected',detail=?,event_id=? WHERE key=?", (detail, event, row["key"]))
+                pending = self._pending_codex_activity.get(row["key"])
+                extra = row["extra"]
+                if pending:
+                    fields = self._extra(extra)
+                    active_event, original, latest = pending
+                    if row["event_id"] == active_event and fields.get("last_activity_at") == original:
+                        extra = json.dumps(dict(fields, last_activity_at=latest))
+                db.execute("UPDATE sessions SET status='disconnected',detail=?,event_id=?,extra=? WHERE key=?",
+                           (detail, event, extra, row["key"]))

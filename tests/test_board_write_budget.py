@@ -108,6 +108,104 @@ class BoardWriteBudgetTests(unittest.TestCase):
         self.assertEqual(reopened.get("codex:199")["observed_at"], saved_missing)
         self.assertEqual(reopened.get("codex:005")["observed_at"], self.now + 120)
 
+    def test_active_codex_activity_is_exact_without_rewriting_the_unchanged_turn(self):
+        start = self.now
+        stamp = start - 30
+        key = "codex:fixture"
+        row = self.observation(status="cooking", event_id="turn-one", last_activity_at=stamp)
+        self.store.apply([row], start)
+        db = self.store._db
+        initial_event = self.store.get(key)["event_id"]
+        def saved_activity():
+            return json.loads(db.execute("SELECT extra FROM sessions WHERE key=?", (key,)).fetchone()[0])["last_activity_at"]
+
+        statements = []
+        db.set_trace_callback(statements.append)
+        for tick in range(1, 30):
+            self.store.apply([dict(row, last_activity_at=stamp + 2*tick)], start + 2*tick)
+            self.assertEqual(self.store.get(key)["last_activity_at"], stamp + 2*tick)
+            self.assertEqual(self.store.snapshot()["sessions"][0]["last_activity_at"], stamp + 2*tick)
+        db.set_trace_callback(None)
+        self.assertEqual(saved_activity(), stamp)
+        self.assertFalse(any(text.lstrip().upper().startswith(("INSERT INTO SESSIONS", "UPDATE SESSIONS"))
+                             for text in statements))
+
+        # A different source can be the first scan to reach the checkpoint.
+        self.store.apply([], start + 60)
+        self.assertEqual(saved_activity(), stamp + 58)
+        self.store.apply([dict(row, last_activity_at=stamp + 62)], start + 62)
+        reopened = BoardStore(self.path)
+        try:
+            self.assertEqual(reopened.get(key)["last_activity_at"], stamp + 58)
+            self.assertEqual(reopened.get(key)["event_id"], initial_event)
+        finally:
+            reopened.close()
+        # A clean stop saves even the last partial interval.
+        self.store.close()
+        reopened = BoardStore(self.path)
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.get(key)["last_activity_at"], stamp + 62)
+
+    def test_coalescing_keeps_confidence_durable_and_never_applies_old_activity_to_new_event(self):
+        key = "codex:fixture"
+        row = self.observation(status="cooking", event_id="turn-one", last_activity_at=self.now)
+        self.store.apply([row], self.now)
+        self.store.apply([dict(row, last_activity_at=self.now+1)], self.now+1)
+        self.store.apply([dict(row, detail="Checking newer activity.", last_activity_at=self.now+2)], self.now+2)
+        db = self.store._db
+        detail, extra = db.execute("SELECT detail,extra FROM sessions WHERE key=?", (key,)).fetchone()
+        self.assertEqual(detail, "Checking newer activity.")
+        self.assertEqual(json.loads(extra)["last_activity_at"], self.now + 2)
+        self.store.apply([dict(row, detail=detail, last_activity_at=self.now+3)], self.now+3)
+        # Failed semantic writes do not discard the earlier committed live reading.
+        db.execute("CREATE TEMP TRIGGER stop_write BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT,'fixture error'); END")
+        done = dict(row, status="ready", event_id="done", detail="Completed.", updated_at=self.now+5,
+                    last_activity_at=self.now+5)
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.store.apply([done], self.now+5)
+        self.assertEqual(self.store.get(key)["last_activity_at"], self.now+3)
+        db.execute("DROP TRIGGER stop_write")
+        self.store.apply([done], self.now+6)
+        self.store.apply([], self.now+65)
+        self.assertEqual(self.store.get(key)["status"], "ready")
+        self.assertTrue(self.store.get(key)["notification_eligible"])
+        self.assertEqual(self.store.get(key)["last_activity_at"], self.now+5)
+        self.assertEqual(json.loads(db.execute("SELECT extra FROM sessions WHERE key=?", (key,)).fetchone()[0])["last_activity_at"], self.now+5)
+
+    def test_coalesced_activity_survives_disconnection_and_cannot_overwrite_other_collectors_turn(self):
+        key = "codex:fixture"
+        row = self.observation(status="cooking", event_id="turn-one", last_activity_at=self.now)
+        self.store.apply([row], self.now)
+        self.store.apply([dict(row, last_activity_at=self.now+1)], self.now+1)
+        self.store.mark_unavailable("codex", "Unavailable.")
+        self.assertEqual(self.store.get(key)["status"], "disconnected")
+        self.assertEqual(self.store.get(key)["last_activity_at"], self.now+1)
+        self.store.apply([dict(row, event_id="turn-two", last_activity_at=self.now+3)], self.now+3)
+        self.store.apply([dict(row, event_id="turn-two", last_activity_at=self.now+4)], self.now+4)
+        other = BoardStore(self.path)
+        try:
+            other.apply([dict(row, status="ready", event_id="new-completion", updated_at=self.now+5,
+                              last_activity_at=self.now+5)], self.now+5)
+            self.store.apply([], self.now+60)
+            self.assertEqual(self.store.get(key)["last_activity_at"], self.now+5)
+            self.assertEqual(other.get(key)["last_activity_at"], self.now+5)
+        finally:
+            other.close()
+
+    def test_pending_activity_cannot_replace_newer_durable_activity_for_the_same_event(self):
+        row = self.observation(status="cooking", event_id="turn-one", last_activity_at=self.now)
+        key = "codex:fixture"
+        self.store.apply([row], self.now)
+        self.store.apply([dict(row, last_activity_at=self.now+2)], self.now+2)
+        other = BoardStore(self.path)
+        try:
+            other.apply([dict(row, last_activity_at=self.now+4)], self.now+4)
+        finally:
+            other.close()
+        self.assertEqual(self.store.get(key)["last_activity_at"], self.now+4)
+        self.store.apply([], self.now+60)
+        self.assertEqual(self.store.get(key)["last_activity_at"], self.now+4)
+
     def test_legacy_checkpoint_migrates_atomically_and_newest_revision_survives_restart(self):
         original = {"file_id": "a" * 64, "size": 128, "sha256": "b" * 64, "generation": "c" * 64}
         row = self.observation(history_verified=True, history_revision=original)
