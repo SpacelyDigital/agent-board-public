@@ -16,6 +16,7 @@
     "connection", "connection-text", "summary", "monitor-message", "action-message", "conversation-updates", "loading", "empty", "empty-samples", "sample-controls", "usage",
     "attention-section", "attention-list", "attention-count", "cooking-section", "cooking-list", "cooking-count",
     "snoozed-section", "snoozed-list", "unconfirmed-section", "unconfirmed-list",
+    "open-desktop-section", "open-desktop-list",
     "history", "history-count", "history-list", "history-pages", "history-newer", "history-older", "sources", "last-sync", "settings-toggle", "sound-toggle", "sound-select", "sound-preview", "fullscreen-toggle",
     "board-tab", "background-tab", "board-panel", "background-panel", "background-list", "background-empty", "background-count",
     "appearance-menu", "layout-select", "theme-select", "mode-select", "motion-toggle", "motion-option", "active-workspace", "layout-primary", "primary-heading", "primary-card", "layout-sections", "split-queue", "split-list",
@@ -376,8 +377,10 @@
     // Items stay cached while another layout is shown, then reattach on return.
   }
 
+  function openOnDesktop(session) { return session.open_only === true && session.visible_only === true; }
+
   function renderBackground() {
-    const background = Array.isArray(state?.background) ? [...state.background] : [];
+    const background = (state?.background || []).filter(session => !openOnDesktop(session));
     setText(elements["background-count"], background.length);
     elements["background-count"].hidden = !background.length;
     if (activeTab !== "background") {
@@ -564,7 +567,10 @@
     const attention = sessions.filter(needsAttention);
     const cooking = sessions.filter(session => visibleStatus(session) === "cooking");
     const history = state.history || [];
-    elements.empty.hidden = !!sessions.length;
+    const openDesktop = (state.background || []).filter(openOnDesktop);
+    elements["open-desktop-section"].hidden = !openDesktop.length;
+    reconcileList(elements["open-desktop-list"], openDesktop, false);
+    elements.empty.hidden = !!(sessions.length || openDesktop.length);
     const noSources = !(state.sources || []).some(source => source.available === true);
     elements["empty-samples"].hidden = !(nativeBoard && connected && noSources && !sampleMode && state.store_profile === true);
     setText(elements.empty.querySelector("h2"), !connected ? "Waiting for your monitor." : noSources ? "No sources are connected." : "Your board is clear.");

@@ -1330,15 +1330,17 @@ class DesktopChatSource:
             if not isinstance(row, dict) or set(row) != {"id", "title", "status"}:
                 raise ValueError("Invalid desktop chat.")
             ident, title, status = row["id"], row["title"], row["status"]
-            if (self.provider == "claude" and isinstance(ident, str)
-                    and re.fullmatch(r"project:chan_[A-Za-z0-9_]{6,120}:thread:cmsg_[A-Za-z0-9_]{6,120}", ident)
-                    and title == "" and status == "cooking" and ident not in chats):
-                chats[ident] = ("", "cooking")
+            if (not isinstance(ident, str) or ident in chats or not isinstance(title, str)
+                    or len(title) > 500 or any(0xd800 <= ord(char) <= 0xdfff for char in title)):
+                raise ValueError("Invalid desktop chat.")
+            if (self.provider == "claude" and re.fullmatch(
+                    r"project:chan_[A-Za-z0-9_]{6,120}:thread:cmsg_[A-Za-z0-9_]{6,120}", ident)):
+                if status not in ("cooking", "open") or len(title) > 160:
+                    raise ValueError("Invalid desktop project thread.")
+                chats[ident] = (" ".join(title.split()) or "Claude project thread", status)
                 continue
-            if (not valid_desktop_chat_id(self.provider, ident) or ident in chats
-                    or not isinstance(title, str) or len(title) > 500
-                    or any(0xd800 <= ord(char) <= 0xdfff for char in title)
-                    or status not in ("cooking", "idle")):
+            open_route = self.provider == "claude" and status == "open" and DESKTOP_CHAT_ID.fullmatch(ident)
+            if not valid_desktop_chat_id(self.provider, ident) or (not open_route and status not in ("cooking", "idle")):
                 raise ValueError("Invalid desktop chat.")
             title = " ".join(title.split())
             if not title and not DESKTOP_CHAT_ID.fullmatch(ident):
@@ -1360,8 +1362,11 @@ class DesktopChatSource:
             for ident, (title, state) in chats.items():
                 if ident.startswith("project:"):
                     if self.visible_only:
-                        started = prior.get(ident, (observed, ""))[0]
-                        cooking[ident] = (started, "Claude project thread")
+                        if state == "cooking":
+                            started = prior.get(ident, (observed, ""))[0]
+                            cooking[ident] = (started, title)
+                        else:
+                            idle[ident] = title
                     continue
                 session_id = DESKTOP_CHAT_ID_PREFIX + ident
                 previous = prior.get(session_id)
@@ -1381,7 +1386,15 @@ class DesktopChatSource:
                                      "title": title, "status": status, "detail": detail, "started_at": started,
                                      "updated_at": updated, "event_id": f"desktop-chat:{ident}:{started}",
                                      "confirmed_live": state == "cooking", **self.link_fields(ident)})
-            if observations and not self.visible_only:
+            if self.visible_only:
+                # The archive retains exact identities and titles only. Activity and
+                # notification eligibility always come from the current receipt.
+                visits = [(self.provider, ident, title, observed)
+                          for ident, title in idle.items()]
+                visits.extend((self.provider, ident, title, observed)
+                              for ident, (_, title) in cooking.items())
+                store.record_desktop_visits(visits)
+            elif observations:
                 store.apply(observations, now)
             self.cooking, self.idle = cooking, idle
             self.observed_at, self.content_hash = observed, content_hash
@@ -1398,10 +1411,10 @@ class DesktopChatSource:
         if not self.available or self.observed_at is None or not now - self.MAX_AGE <= self.observed_at <= now + 2:
             return {}
         return {ident: {"key": self.provider + ":" + ident, "provider": self.provider, "id": ident,
-                        "title": title, "source_kind": "desktop_chat", "open_only": True, "status": "disconnected",
-                        "detail": f"This chat is open in {self.name}. No reply status was observed.",
+                        "title": title, "open_only": True, "status": "disconnected",
+                        "detail": f"This conversation is open in {self.name}.",
                         "updated_at": self.observed_at, "notification_eligible": False,
-                        **self.link_fields(ident[len(DESKTOP_CHAT_ID_PREFIX):])}
+                        **self.window_fields(ident)}
                 for ident, title in self.idle.items()}
 
     def visible_chats(self, now):
@@ -1413,18 +1426,19 @@ class DesktopChatSource:
         for row in rows.values():
             row["visible_only"] = True
         for ident, (started, title) in self.cooking.items():
-            if ident.startswith("project:"):
-                _, channel, _, thread = ident.split(":")
-                fields = {"source_kind": "visible_project", "can_open": True, "open_label": "Open Claude",
-                          "open_url": "claude://code/project/" + channel + "?thread=" + thread}
-            else:
-                fields = {"source_kind": "desktop_chat", **self.link_fields(ident[len(DESKTOP_CHAT_ID_PREFIX):])}
             rows[ident] = {"key": self.provider + ":" + ident, "id": ident, "provider": self.provider,
                            "title": title, "visible_only": True, "status": "cooking", "started_at": started,
                            "updated_at": started, "event_id": "visible:" + ident + ":" + str(started),
                            "detail": f"{self.name} shows this conversation is working.",
-                           "notification_eligible": False, **fields}
+                           "notification_eligible": False, **self.window_fields(ident)}
         return rows
+
+    def window_fields(self, ident):
+        if ident.startswith("project:"):
+            _, channel, _, thread = ident.split(":")
+            return {"source_kind": "visible_project", "can_open": True, "open_label": "Open Claude",
+                    "open_url": "claude://code/project/" + channel + "?thread=" + thread}
+        return {"source_kind": "desktop_chat", **self.link_fields(ident[len(DESKTOP_CHAT_ID_PREFIX):])}
 
     def link_fields(self, ident):
         if DESKTOP_CHAT_ID.fullmatch(ident):
@@ -1444,6 +1458,12 @@ class ClaudeDesktopChatSource(DesktopChatSource):
     provider = "claude"
     name = "Claude"
     open_label = "Open Claude chat"
+
+    def health(self):
+        health = super().health()
+        if self.available and not (self.cooking or self.idle):
+            health.update(waiting_for_chat=True, detail="No open Claude conversation was recognized in the latest check.")
+        return health
 
 
 class ChatGPTDesktopChatSource(DesktopChatSource):

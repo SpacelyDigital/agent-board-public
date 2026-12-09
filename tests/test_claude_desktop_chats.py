@@ -107,6 +107,45 @@ class ClaudeDesktopChatTests(unittest.TestCase):
         with patch.object(server.time, "time", return_value=self.now):
             self.assertIsNone(self.monitor.open_desktop_chat("claude:" + project))
 
+    def test_verified_open_project_survives_work_transitions_without_becoming_an_alert(self):
+        ident = "project:chan_fixture000:thread:cmsg_fixture000"
+        key = "claude:" + ident
+        for state, group in (("open", "background"), ("cooking", "sessions"), ("open", "background")):
+            self.publish(self.row(ident, status=state, title="My visible thread"))
+            snapshot = self.scan()
+            [row] = [r for group_name in ("sessions", "history", "background") for r in snapshot[group_name]
+                     if r["key"] == key]
+            self.assertIn(row, snapshot[group])
+            self.assertEqual(row["title"], "My visible thread")
+            self.assertEqual(row.get("open_only", False), state == "open")
+            self.assertEqual(snapshot["attention_count"], 0)
+            self.assertFalse(row["notification_eligible"])
+            self.assertEqual(server.chat_url(row), "claude://code/project/chan_fixture000?thread=cmsg_fixture000")
+        self.publish()
+        snapshot = self.scan()
+        self.assertFalse(snapshot["sessions"] or snapshot["background"])
+        self.assertTrue(snapshot["sources"][0]["waiting_for_chat"])
+        with self.monitor.store.connect() as db:
+            self.assertEqual([tuple(row) for row in db.execute("SELECT provider,id,title FROM desktop_visits")],
+                             [("claude", ident, "My visible thread")])
+            self.assertIsNone(self.monitor.store.get(key))
+
+    def test_regular_open_route_is_quiet_and_identical_visits_do_not_write_every_poll(self):
+        self.publish(self.row(status="open"))
+        snapshot = self.scan()
+        self.assertTrue(snapshot["background"][0]["open_only"])
+        with self.monitor.store.connect() as db:
+            first = db.total_changes
+        for _ in range(10):
+            self.publish(self.row(status="open"))
+            self.scan()
+        with self.monitor.store.connect() as db:
+            self.assertEqual(db.total_changes, first)
+        self.publish(self.row(status="open", title="Updated title"))
+        self.scan()
+        with self.monitor.store.connect() as db:
+            self.assertEqual(db.execute("SELECT title FROM desktop_visits").fetchone()[0], "Updated title")
+
     def test_local_empty_receipt_stays_healthy_without_extending_positive_evidence(self):
         self.source.visible_only = True
         self.publish()

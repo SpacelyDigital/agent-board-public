@@ -78,6 +78,10 @@ the app does not send a prompt to refresh them.
 
 This build reads local coding-session files and available local usage readings. With explicit permission it can read status controls in supported open Claude Desktop and ChatGPT windows and match them to exact conversation links. Window observations stay in memory and expire. They cannot establish a completed reply on their own. The shipped collector excludes the account, credential and provider-command readers used by earlier releases.
 
+## Saved conversations in the direct edition
+
+The direct edition keeps the title, exact conversation identifier and last observation time for recognized desktop windows. Saved on this Mac can also show earlier records that the same macOS user already has in the board database. Opening the local history does not contact the provider. Saved records cannot trigger notifications.
+
 ## Direct-download account requests in archived builds through 94
 
 Optional account features in the direct-download edition use existing saved sign-ins from the matching provider apps. These features make network requests even though the dashboard and its database are local. They are excluded from the Store edition. Their use of provider interfaces is separate from Apple notarization and does not imply provider authorization or a supported public API.

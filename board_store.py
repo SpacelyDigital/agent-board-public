@@ -242,6 +242,9 @@ class BoardStore:
             db.executescript("""
                 PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS desktop_visits (
+                    provider TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, last_seen REAL NOT NULL,
+                    PRIMARY KEY (provider, id));
                 CREATE TABLE IF NOT EXISTS background_sessions (
                     key TEXT PRIMARY KEY, reason TEXT NOT NULL, added_at REAL NOT NULL
                 );
@@ -387,6 +390,15 @@ class BoardStore:
         result = dict(row)
         result["observed_at"] = max(row["observed_at"], self._observed_at.get(row["key"], 0))
         return result
+
+    def record_desktop_visits(self, visits):
+        """Remember exact window identities independently of their transient activity."""
+        if visits:
+            with self.connect() as db:
+                db.executemany("""INSERT INTO desktop_visits (provider, id, title, last_seen) VALUES (?,?,?,?)
+                    ON CONFLICT(provider,id) DO UPDATE SET title=excluded.title,last_seen=excluded.last_seen
+                    WHERE excluded.last_seen >= desktop_visits.last_seen
+                    AND (excluded.title != desktop_visits.title OR excluded.last_seen >= desktop_visits.last_seen + 3600)""", visits)
 
     def apply(self, observations, now=None):
         now = now if now is not None else time.time()
