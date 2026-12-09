@@ -35,6 +35,8 @@ MAX_TAIL_BYTES = 8 * 1024 * 1024
 MAX_RECORD_BYTES = 1024 * 1024
 MAX_THREADS = 500
 RECENT_TRANSCRIPT_SECONDS = 60
+LIVE_SUFFIX_BYTES = 2 * 1024 * 1024
+LIVE_SUFFIX_SECONDS = .035
 # Reserve a small part of each existing poll budget for older histories. Recent
 # appends still get work on every poll, without starving cold history indexing.
 BACKGROUND_BUDGET_FRACTION = 1 / 8
@@ -337,6 +339,7 @@ class _FileState:
     history_checking: bool = False
     history_checking_detail: str = ""
     history_revision: dict[str, Any] | None = None
+    live_suffix: bool = False
     local_rate_limits: dict[str, Any] | None = None
     local_rate_limits_at: float = 0.0
 
@@ -544,6 +547,118 @@ class _CodexTranscriptConsumer:
         return {"background_history_unknown": self.unknown or not identity_known}
 
 
+@dataclass
+class _LiveReceipt:
+    signature: tuple
+    head_digest: bytes
+    turn_offset: int
+    turn_hash: Any
+    state: _FileState
+
+
+@dataclass
+class _LiveBudget:
+    deadline: float
+    remaining: int = 2
+
+
+def _live_suffix(path: Path, expected, identifier: str, deadline: float,
+                 previous: _LiveReceipt | None = None) -> _LiveReceipt | None:
+    """Confirm working from a complete recent suffix while the prefix indexes."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        signature = _TranscriptCursor.signature(expected)
+        if (_TranscriptCursor.signature(os.fstat(descriptor)) != signature
+                or expected.st_mtime_ns <= 0 or time.monotonic() >= deadline):
+            return None
+        if previous and previous.signature == signature:
+            return previous if _TranscriptCursor.signature(path.lstat()) == signature else None
+        head = os.pread(descriptor, min(expected.st_size, MAX_RECORD_BYTES), 0).partition(b"\n")
+        if not head[1]:
+            return None
+        head_digest = hashlib.sha256(head[0]).digest()
+        state = _FileState()
+        size = expected.st_size
+        offset = max(0, size - LIVE_SUFFIX_BYTES)
+        if previous and previous.signature[:2] == signature[:2] and previous.head_digest == head_digest:
+            old_size = previous.signature[2]
+            if 0 < size - old_size <= LIVE_SUFFIX_BYTES and size - previous.turn_offset <= MAX_TAIL_BYTES:
+                turn = os.pread(descriptor, size - previous.turn_offset, previous.turn_offset)
+                prefix_size = old_size - previous.turn_offset
+                turn_hash = hashlib.sha256(memoryview(turn)[:prefix_size])
+                if turn_hash.digest() == previous.turn_hash.digest():
+                    if len(turn) != size - previous.turn_offset or not turn.endswith(b"\n"):
+                        return None
+                    state = copy.deepcopy(previous.state)
+                    suffix = turn[prefix_size:]
+                    if not _consume_live_records(state, suffix.split(b"\n")[:-1], deadline):
+                        return None
+                    turn_hash.update(suffix)
+                    return _live_receipt(path, descriptor, signature, head_digest, previous.turn_offset, turn_hash, state)
+        metadata = json.loads(head[0], object_pairs_hook=_transcript_object,
+                              parse_constant=_transcript_constant, parse_float=_transcript_float)
+        if (not isinstance(metadata, dict) or metadata.get("type") != "session_meta"
+                or not state.consume_event(metadata) or state.metadata.get("id") != identifier
+                or _is_subagent(state.metadata)):
+            return None
+        tail = os.pread(descriptor, size - offset, offset)
+        if len(tail) != size - offset or not tail.endswith(b"\n"):
+            return None
+        # The first line may begin in the middle of a JSON object. The most
+        # recent explicit start safely bounds every later state transition.
+        lines = tail.split(b"\n")
+        following = []
+        turn_offset = size
+        for line in reversed(lines[1:-1] if offset else lines[:-1]):
+            turn_offset -= len(line) + 1
+            if time.monotonic() >= deadline or len(line) > MAX_RECORD_BYTES:
+                return None
+            if not line.strip():
+                continue
+            event = _live_record(line)
+            if not isinstance(event, dict) or not isinstance(event.get("payload"), dict):
+                return None
+            payload = event["payload"]
+            if event.get("type") == "event_msg" and isinstance(payload.get("type"), str) and payload["type"] in _START:
+                if not state.consume_event(event) or not state.turn_id:
+                    return None
+                for later in reversed(following):
+                    if time.monotonic() >= deadline or not state.consume_event(later):
+                        return None
+                turn_hash = hashlib.sha256(memoryview(tail)[turn_offset - offset:])
+                return _live_receipt(path, descriptor, signature, head_digest, turn_offset, turn_hash, state)
+            following.append(event)
+        return None
+    except (ValueError, TypeError, UnicodeError, OverflowError, RecursionError):
+        return None
+    finally:
+        os.close(descriptor)
+
+
+def _live_record(line):
+    return json.loads(line, object_pairs_hook=_transcript_object,
+                      parse_constant=_transcript_constant, parse_float=_transcript_float)
+
+
+def _consume_live_records(state, lines, deadline):
+    for line in lines:
+        if time.monotonic() >= deadline or len(line) > MAX_RECORD_BYTES:
+            return False
+        if line.strip() and not state.consume_event(_live_record(line)):
+            return False
+    return True
+
+
+def _live_receipt(path, descriptor, signature, head_digest, turn_offset, turn_hash, state):
+    if state.status != "cooking":
+        return None
+    if (_TranscriptCursor.signature(os.fstat(descriptor)) != signature
+            or _TranscriptCursor.signature(path.lstat()) != signature):
+        return None
+    state.live_suffix = True
+    return _LiveReceipt(signature, head_digest, turn_offset, turn_hash, state)
+
+
 class CodexSource:
     """Poll Codex's local database and append-only rollouts without writing them."""
 
@@ -554,6 +669,7 @@ class CodexSource:
         self.snapshot_parent = Path(snapshot_parent) if snapshot_parent is not None else None
         self._files: dict[Path, _FileState] = {}
         self._cursors: dict[Path, _TranscriptCursor] = {}
+        self._live_receipts: dict[Path, _LiveReceipt] = {}
         self._cursor_tick = 0
         self._scan_rotation = 0
         self.revision_lookup = None
@@ -707,7 +823,7 @@ class CodexSource:
             return require_source_path(path, self.root)
         return path
 
-    def _read(self, path: Path, budget=None, identifier=None) -> tuple[_FileState | None, float, str | None]:
+    def _read(self, path: Path, budget=None, identifier=None, live_budget=None) -> tuple[_FileState | None, float, str | None]:
         try:
             cache_key = path
             path = self._rollout_path(path)
@@ -739,6 +855,20 @@ class CodexSource:
             state.history_checking = result["history_checking"]
             state.history_checking_detail = result.get("history_checking_detail", "")
             state.history_revision = result.get("history_revision")
+            if (identifier and live_budget and live_budget.remaining and state.history_checking
+                    and cursor.phase != "idle" and time.monotonic() < live_budget.deadline):
+                live_budget.remaining -= 1
+                try:
+                    live = _live_suffix(path, stat, identifier, live_budget.deadline, self._live_receipts.get(cache_key))
+                except OSError:
+                    live = None
+                if live:
+                    self._live_receipts[cache_key] = live
+                    state = live.state
+                else:
+                    self._live_receipts.pop(cache_key, None)
+            elif cursor.phase == "idle":
+                self._live_receipts.pop(cache_key, None)
             self._files[cache_key] = state
             return state, stat.st_mtime, None
         except (OSError, ValueError):
@@ -829,6 +959,7 @@ class CodexSource:
         # before any history gets a chance to make progress.
         budget = _TranscriptBudget()
         full_deadline = budget.deadline
+        live_budget = _LiveBudget(full_deadline + LIVE_SUFFIX_SECONDS)
         reserved_bytes = 0
         if priority and background:
             reserved_bytes = int(budget.remaining * BACKGROUND_BUDGET_FRACTION)
@@ -843,7 +974,8 @@ class CodexSource:
                 budget.deadline = full_deadline
             if row.get("id") in seen:
                 continue
-            state, mtime, error = self._read(path, budget, row.get("id"))
+            live = live_budget if position < len(priority) or path in self._live_receipts else None
+            state, mtime, error = self._read(path, budget, row.get("id"), live)
             if error or state is None:
                 unreadable += 1
                 if row.get("id"):
@@ -892,6 +1024,7 @@ class CodexSource:
         candidate_paths = {path for _, path in candidates}
         self._files = {path: state for path, state in self._files.items() if path in candidate_paths}
         self._cursors = {path: state for path, state in self._cursors.items() if path in candidate_paths}
+        self._live_receipts = {path: receipt for path, receipt in self._live_receipts.items() if path in candidate_paths}
         available = bool(self.root.exists() and (not database_error or observations))
         if available:
             self._last_good_scan = now
@@ -942,6 +1075,8 @@ class CodexSource:
         last_activity = min(now, max(mtime, _timestamp(row.get("updated_at_ms") or row.get("updated_at")), state.transition_at if state else 0.0))
         status = state.status if state and state.status else "disconnected"
         detail = state.detail if state and state.status else error or "No supported turn lifecycle event was found in the recent log."
+        if state and state.live_suffix:
+            detail = "Codex recorded an active turn while earlier history is being checked."
         updated_at = state.transition_at if state and state.transition_at else last_activity
         event_id = state.event_id if state and state.event_id else f"unknown:{thread_id}"
         checking = bool(state and state.history_checking)
@@ -965,6 +1100,7 @@ class CodexSource:
             "history_checking": checking,
             "history_checking_detail": state.history_checking_detail if state else "",
             "history_verified": bool(state and state.history_revision and not checking),
+            **({"codex_live_turn": True} if state and state.live_suffix and status == "cooking" else {}),
             **({"history_revision": state.history_revision} if state and state.history_revision and not checking else {}),
             **({"local_rate_limits": state.local_rate_limits, "local_rate_limits_at": state.local_rate_limits_at}
                if state and state.local_rate_limits is not None and not checking else {}),

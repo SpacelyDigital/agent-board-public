@@ -33,6 +33,17 @@ class Reader:
         self.closed = True
 
 
+class DesktopReader:
+    def __init__(self):
+        self.observed_at = None
+        self.chats = {}
+
+    def read_snapshot(self, now):
+        if self.observed_at is None:
+            raise ValueError("No local receipt")
+        return self.observed_at, "fixture", self.chats
+
+
 class ClaudeChatMonitorTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -116,6 +127,113 @@ class ClaudeChatMonitorTests(unittest.TestCase):
         self.assertTrue(ready['notification_eligible'])
         self.scan(3)
         self.assertEqual(self.item()['event_id'], ready['event_id'])
+
+    def test_partial_account_metadata_counts_only_a_changed_settled_pair(self):
+        unavailable = dict(live_status='unavailable', status_omitted=True)
+        self.set_row(**unavailable)
+        self.reader.snapshot['error_code'] = 'incomplete_status'
+        health = self.scan()
+        self.assertTrue(health['available'])
+        self.assertTrue(health['coverage_limited'])
+        self.assertIsNone(self.item())
+        self.assertTrue(self.source.open_chats(self.now)['desktop_chat:' + CHAT_A]['catalog_only'])
+        self.set_row(current_leaf_message_uuid=LEAF_B, updated_at=self.now + 1, **unavailable)
+        self.scan(1)
+        self.assertIsNone(self.item())
+        self.set_row(current_leaf_message_uuid=LEAF_B, last_settled_at=self.now + 2, **unavailable)
+        self.scan(3)
+        ready = self.item()
+        self.assertEqual(ready['status'], 'ready')
+        self.store.review(ready['key'], ready['event_id'])
+        self.restart()
+        self.scan(4)
+        self.assertEqual(self.item()['event_id'], ready['event_id'])
+        self.assertFalse(self.item()['notification_eligible'])
+
+    def test_newly_discovered_settlements_recover_recent_replies_without_replaying_old_history(self):
+        self.reader.snapshot['observed_at'] = self.now - 86400 * 5
+        self.source.scan(self.store, self.now - 86400 * 5)
+        unavailable = dict(live_status='unavailable', status_omitted=True)
+        self.set_row(last_settled_at=self.now - 2, updated_at=self.now - 2, **unavailable)
+        self.set_row(CHAT_B, last_settled_at=self.now - 86400 * 2, **unavailable)
+        self.scan()
+        self.assertEqual(self.item()['status'], 'ready')
+        self.assertIsNone(self.item(CHAT_B))
+
+    def test_a_partial_or_unavailable_catalog_does_not_confirm_saved_needs_input(self):
+        self.set_row(needs_input=True)
+        self.scan()
+        attention = self.item()
+        ident = attention['id']
+        self.assertTrue(self.source.needs_input(ident))
+        self.set_row(live_status='unavailable', status_omitted=True)
+        health = self.scan(2)
+        self.assertTrue(health['coverage_limited'])
+        self.assertFalse(self.source.needs_input(ident))
+        self.assertEqual(self.item()['event_id'], attention['event_id'])
+        self.set_row(needs_input=True)
+        self.scan(3)
+        self.assertTrue(self.source.needs_input(ident))
+        self.reader.snapshot['available'] = False
+        self.scan(4)
+        self.assertFalse(self.source.needs_input(ident))
+
+    def test_exact_desktop_work_is_discovered_between_cloud_reads_and_idle_does_not_complete_it(self):
+        desktop = DesktopReader()
+        self.source.desktop_source = desktop
+        unavailable = dict(live_status='unavailable', status_omitted=True)
+        self.set_row(title='Same title', **unavailable)
+        self.scan()
+        self.assertIsNone(self.item())
+        desktop.observed_at = self.now + 1
+        desktop.chats = {CHAT_A: ('Desktop title', 'cooking'), CHAT_B: ('Same title', 'cooking')}
+        self.source.scan(self.store, self.now + 1)
+        active = self.item()
+        self.assertEqual(active['status'], 'cooking')
+        self.assertEqual(active['title'], 'Same title')
+        self.assertIsNone(self.item(CHAT_B))
+        desktop.observed_at = self.now + 2
+        desktop.chats[CHAT_A] = ('Desktop title', 'idle')
+        self.source.scan(self.store, self.now + 2)
+        self.assertFalse(self.source.cooking)
+        self.assertEqual(self.item()['status'], 'cooking')
+        self.set_row(last_settled_at=self.now + 3, current_leaf_message_uuid=LEAF_B, **unavailable)
+        desktop.chats[CHAT_A] = ('Desktop title', 'cooking')
+        self.scan(4)
+        self.assertEqual(self.item()['status'], 'ready')
+        self.assertEqual(self.item()['turn_id'], active['turn_id'])
+
+    def test_explicit_cloud_input_and_fresh_desktop_activity_take_precedence(self):
+        desktop = DesktopReader()
+        self.source.desktop_source = desktop
+        self.set_row()
+        self.scan()
+        desktop.observed_at = self.now + 1
+        desktop.chats = {CHAT_A: ('Desktop title', 'cooking')}
+        self.set_row(needs_input=True, live_status='running', updated_at=self.now + 1)
+        self.scan(1)
+        self.assertEqual(self.item()['status'], 'needs_you')
+        unavailable = dict(live_status='unavailable', status_omitted=True)
+        desktop.observed_at = self.now + 3
+        self.set_row(last_settled_at=self.now + 2, current_leaf_message_uuid=LEAF_B, **unavailable)
+        self.scan(3)
+        self.assertEqual(self.item()['status'], 'cooking')
+        self.assertEqual(self.source._state['chats'][CHAT_A]['leaf'], LEAF_A)
+        self.set_row(last_settled_at=self.now + 4, current_leaf_message_uuid=LEAF_C, **unavailable)
+        self.scan(5)
+        ready = self.item()
+        self.assertEqual(ready['status'], 'ready')
+        desktop.observed_at = self.now + 6
+        self.source.scan(self.store, self.now + 6)
+        self.assertEqual(self.item()['event_id'], ready['event_id'])
+        desktop.observed_at = self.now + 7
+        desktop.chats[CHAT_A] = ('Desktop title', 'idle')
+        self.source.scan(self.store, self.now + 7)
+        desktop.observed_at = self.now + 8
+        desktop.chats[CHAT_A] = ('Desktop title', 'cooking')
+        self.source.scan(self.store, self.now + 8)
+        self.assertEqual(self.item()['status'], 'cooking')
+        self.assertNotEqual(self.item()['turn_id'], ready['turn_id'])
 
     def test_expired_incomplete_status_explains_missing_metadata_and_recovers(self):
         self.set_row(live_status='running', live_status_started_at=self.now - 1)

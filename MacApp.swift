@@ -1000,6 +1000,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             ignoreChatGPTChats.toolTip = "Uncheck to monitor web and desktop chats for your existing OpenAI account on this Mac."
             content.addArrangedSubview(ignoreClaudeChats)
             content.addArrangedSubview(ignoreChatGPTChats)
+            #if AGENT_BOARD_DIRECT
+            if !ClaudeChatStatus.isTrusted {
+                let desktopAccess = NSButton(title: "Allow Claude Desktop Status…", target: self,
+                                             action: #selector(authorizeClaudeDesktopStatus))
+                desktopAccess.toolTip = "Detect replies in progress in open Claude Desktop chats when the account feed cannot report them."
+                content.addArrangedSubview(desktopAccess)
+            }
+            #endif
         }
         if !runtime.sandboxed {
             content.addArrangedSubview(NSButton(title: "Allow Claude Account Access…", target: self, action: #selector(authorizeClaude)))
@@ -1012,7 +1020,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         setupLogin = login
         let permissions = NSTextField(wrappingLabelWithString: runtime.sandboxed
             ? "Select Codex’s folder and both Claude folders to monitor those apps. Sources remain disconnected until their folders are selected. Folder access is read only. Full Disk Access and Accessibility are not required."
-            : "If a source reports an access error, grant access to its folder below, then retry. Full Disk Access and Accessibility are not required.")
+            : "If a source reports a folder access error, grant access below, then retry. Claude Desktop live status can use optional Accessibility access.")
         permissions.preferredMaxLayoutWidth = 440
         permissions.widthAnchor.constraint(equalToConstant: 440).isActive = true
         content.addArrangedSubview(permissions)
@@ -1291,6 +1299,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         runtime.usageEnabled = !runtime.sandboxed && defaults.bool(forKey: "accountUsageEnabled")
         runtime.projectsEnabled = !runtime.sandboxed && defaults.bool(forKey: "cloudProjectsEnabled")
         runtime.claudeChatsEnabled = !runtime.sandboxed && !runtime.storeDistribution && defaults.bool(forKey: "claudeDesktopChatsEnabled")
+        #if AGENT_BOARD_DIRECT
+        if runtime.claudeChatsEnabled {
+            runtime.claudeDesktopChatReader = { ClaudeChatStatus.statusSnapshot() }
+        } else {
+            runtime.claudeDesktopChatReader = nil
+        }
+        #endif
         runtime.chatGPTChatsEnabled = !runtime.sandboxed && !runtime.storeDistribution && defaults.bool(forKey: "chatGPTDesktopChatsEnabled")
         csrfToken = nil
         collectorAvailable = false
@@ -1404,6 +1419,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         """
         webView.configuration.userContentController.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
     }
+
+    #if AGENT_BOARD_DIRECT
+    @objc func authorizeClaudeDesktopStatus() {
+        guard !runtime.sandboxed, !runtime.storeDistribution, !fixtureMode, !ClaudeChatStatus.isTrusted else { return }
+        let explanation = NSAlert()
+        explanation.messageText = "Allow live status from Claude Desktop?"
+        explanation.informativeText = "macOS Accessibility access lets Agent Board read the status controls of open Claude chats and identify them by their chat links. This check runs locally and reads no message text. Enable regular Claude chats in Setup and Permissions to use it."
+        explanation.addButton(withTitle: "Continue")
+        explanation.addButton(withTitle: "Cancel")
+        guard explanation.runModal() == .alertFirstButtonReturn else { return }
+        ClaudeChatStatus.requestPermission()
+    }
+    #endif
 
     @objc func authorizeClaude() {
         guard runtime.hasBundle, !runtime.sandboxed, !fixtureMode, !authorizingClaude else { return }

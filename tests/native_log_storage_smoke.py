@@ -166,6 +166,31 @@ do {
     let liveMarker = launches.appendingPathComponent(".collector-launch-" + liveID + ".lock")
     let liveToken = try privateEntry(".collector-access-" + liveID, in: launches, text: String(repeating: "a", count: 64))
     let liveManifest = try privateEntry(".source-bookmarks-" + liveID + ".json", in: launches, text: "{}")
+    #if AGENT_BOARD_DIRECT
+    let chat = ["id": "11111111-1111-4111-8111-111111111111", "title": "Fixture chat", "status": "cooking"]
+    try lease.writeClaudeStatus([chat], observedAt: 100)
+    let status = lease.claudeStatusURL
+    let initial = try JSONSerialization.jsonObject(with: Data(contentsOf: status)) as! [String: Any]
+    try check(try mode(status) == 0o600 && initial["chats"] as? [[String: String]] == [chat],
+              "native snapshot is private and contains only exact chat metadata")
+    try lease.writeClaudeStatus([["id": chat["id"]!, "title": "Fixture chat", "status": "idle"]], observedAt: 104)
+    let next = try JSONSerialization.jsonObject(with: Data(contentsOf: status)) as! [String: Any]
+    try check(try mode(status) == 0o600 && next["observed_at"] as? Double == 104,
+              "atomic replacement retains private mode and publishes new observation")
+    let temporary = launches.appendingPathComponent(".claude-chat-status-" + liveID + ".tmp")
+    try check(!FileManager.default.fileExists(atPath: temporary.path), "snapshot replacement does not leave a temporary file")
+    lease.clearClaudeStatus()
+    try check(!FileManager.default.fileExists(atPath: status.path), "loss of native observation clears its snapshot")
+    let unrelatedStatus = try privateEntry("desktop-status-canary", in: launches, text: "untouched")
+    try FileManager.default.createSymbolicLink(at: status, withDestinationURL: unrelatedStatus)
+    var rejectedStatus = false
+    do { try lease.writeClaudeStatus([chat], observedAt: 105) } catch { rejectedStatus = true }
+    try check(rejectedStatus && (try String(contentsOf: unrelatedStatus, encoding: .utf8) == "untouched"),
+              "snapshot publisher rejects a symlink without touching the target")
+    try FileManager.default.removeItem(at: status)
+    try lease.writeClaudeStatus([chat], observedAt: 106)
+    _ = try privateEntry(temporary.lastPathComponent, in: launches, text: "partial")
+    #endif
     try check(try NativeLaunchLease.sweep(in: launches).isEmpty, "a second launch preserves the live owner's shared lock")
     let childLock = open(liveMarker.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
     guard childLock >= 0, flock(childLock, LOCK_SH | LOCK_NB) == 0 else { fatalError("fixture child lock") }
@@ -177,6 +202,10 @@ do {
     try check(!FileManager.default.fileExists(atPath: liveToken.path)
               && !FileManager.default.fileExists(atPath: liveManifest.path)
               && !FileManager.default.fileExists(atPath: liveMarker.path), "orphan token, bookmark and marker are removed")
+    #if AGENT_BOARD_DIRECT
+    try check(!FileManager.default.fileExists(atPath: status.path) && !FileManager.default.fileExists(atPath: temporary.path),
+              "orphan sweep removes only this launch's status snapshot and its staging file")
+    #endif
     let legacy = try privateEntry(".collector-access-" + UUID().uuidString, in: launches, text: String(repeating: "b", count: 64))
     let unrelated = try privateEntry("keep-this-file", in: launches, text: "Preserve the fixture.")
     try check(try NativeLaunchLease.sweep(in: launches).isEmpty
@@ -222,7 +251,7 @@ do {
     main_file = qa / "main.swift"
     main_file.write_text(program)
     binary = qa / "native-log-storage"
-    compile_command = ["/usr/bin/xcrun", "swiftc", "-module-cache-path", str(qa / "swift-cache"), str(runtime), str(main_file), "-o", str(binary)]
+    compile_command = ["/usr/bin/xcrun", "swiftc", "-D", "AGENT_BOARD_DIRECT", "-module-cache-path", str(qa / "swift-cache"), str(runtime), str(main_file), "-o", str(binary)]
     compiled = subprocess.run(compile_command, capture_output=True, text=True, timeout=90)
     (qa / "compile.stdout").write_text(compiled.stdout)
     (qa / "compile.stderr").write_text(compiled.stderr)

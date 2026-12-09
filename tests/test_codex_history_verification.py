@@ -11,6 +11,7 @@ import tracemalloc
 import unittest
 from unittest.mock import patch
 
+from board_store import BoardStore
 from codex_source import CodexSource
 from local_quota import parse_codex_observation
 
@@ -178,6 +179,63 @@ class CodexHistoryVerificationTests(unittest.TestCase):
         self.assertEqual(complete["turn_id"], "turn-2")
         self.append(self.event("task_complete", "turn-2"))
         self.assertEqual(self.drain()["status"], "ready")
+
+    def test_large_changing_indexed_history_keeps_a_verified_live_turn_visible(self):
+        previous = self.ready()
+        with patch("board_store.time.time", return_value=self.now - 100):
+            store = BoardStore(self.root / "board.sqlite3")
+        self.addCleanup(store.close)
+        store.apply([previous], self.now + 1)
+        key = "codex:" + self.identifier
+        store.review(key, store.get(key)["event_id"])
+        source = CodexSource(self.root, confine_paths=True)
+        source.revision_lookup = lambda identifier: store.transcript_revision(identifier, "codex")
+        padding = {"type": "response_item", "timestamp": self.now,
+                   "payload": {"type": "function_call_output", "output": "x" * 4096}}
+        self.append(*([padding] * 10), self.event("task_started", "live"))
+        with patch("claude_source.TRANSCRIPT_POLL_BYTES", 501), patch("codex_source.LIVE_SUFFIX_BYTES", 8192):
+            for poll in range(6):
+                self.append(padding)
+                observation = self.scan(source)
+                store.apply([observation], self.now + 1)
+                saved = store.get(key)
+                self.assertEqual(saved["status"], "cooking")
+                self.assertFalse(saved["history_checking"])
+                self.assertEqual(saved["turn_id"], "live")
+                self.assertEqual(store.transcript_revision(self.identifier, "codex"), previous["history_revision"])
+                self.assertTrue(observation["codex_live_turn"])
+                self.assertFalse(observation["history_verified"])
+            queued = dict(previous, updated_at=self.now - 20, event_id="old-token",
+                          history_revision=dict(previous["history_revision"], generation="a" * 64, sha256="b" * 64))
+            store.apply([queued], self.now + 1)
+            self.assertEqual(store.get(key)["status"], "cooking")
+            self.assertEqual(self.scan(source)["status"], "cooking")
+            self.append(self.event("task_complete", "live", timestamp=self.now + .2))
+            ended = self.scan(source)
+            self.assertFalse(ended.get("codex_live_turn"))
+            self.assertEqual(ended["status"], "disconnected")
+        finished = self.drain(source)
+        self.assertEqual(finished["status"], "ready")
+        self.assertTrue(finished["history_verified"])
+
+    def test_live_suffix_rejects_partial_wrong_identity_or_rewritten_current_turn(self):
+        self.ready()
+        self.append(self.event("task_started", "live"))
+        with patch("claude_source.TRANSCRIPT_POLL_BYTES", 100):
+            source = CodexSource(self.root, confine_paths=True)
+            self.assertTrue(self.scan(source)["codex_live_turn"])
+            started = self.path.read_bytes()
+            with self.path.open("ab") as file:
+                file.write(b'{"type":"event_msg"')
+            partial = self.scan(source)
+            self.assertFalse(partial.get("codex_live_turn"))
+            self.path.write_bytes(started.replace(self.identifier.encode(), b"0" * len(self.identifier)))
+            self.assertFalse(self.scan(source).get("codex_live_turn"))
+            self.path.write_bytes(started)
+            self.assertTrue(self.scan(source)["codex_live_turn"])
+            self.path.write_bytes(started.replace(b"task_started", b"task_aborted"))
+            self.append({"type": "turn_context", "payload": {"padding": "x" * 8000}})
+            self.assertFalse(self.scan(source).get("codex_live_turn"))
 
     def test_large_metadata_image_and_tool_records_are_bounded_and_preserve_identity(self):
         with self.path.open("wb") as stream:

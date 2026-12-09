@@ -124,6 +124,13 @@ enum ClaudeChatStatus {
         readWithDiagnostics().readings
     }
 
+    /// Only publish recognized chat identities and controls. A missing grant
+    /// is distinct from a successful scan with no eligible chat windows.
+    static func statusSnapshot() -> [[String: String]]? {
+        guard isTrusted else { return nil }
+        return read().map { ["id": $0.id, "title": $0.title, "status": $0.status.rawValue] }
+    }
+
     static func readWithDiagnostics() -> Scan {
         #if AGENT_BOARD_DIRECT
         guard isTrusted else { return Scan(readings: [], diagnostics: Diagnostics()) }
@@ -210,7 +217,7 @@ final class DesktopChatAccessibilityReader {
             .init(bundleID: "com.anthropic.claudefordesktop",
                   chatID: ClaudeChatStatus.chatID(from:), displayTitle: ClaudeChatStatus.displayTitle(from:),
                   fallbackTitle: "Claude chat", composerLabels: ["Write your prompt to Claude"],
-                  stopLabels: ["Stop response"], idleLabels: ["Send message", "Use voice mode"],
+                  stopLabels: ["Stop response"], idleLabels: ["Send", "Send message", "Use voice mode"],
                   responseLabels: ["Claude is responding"], windowLimit: 4, searchNestedWebAreas: false,
                   shellIdentity: nil)
         }

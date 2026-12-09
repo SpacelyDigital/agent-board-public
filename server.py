@@ -511,6 +511,12 @@ class Monitor:
                             and item["id"] not in desktop_chat.cooking):
                         unavailable = True
                         detail = f"This chat was not observed in the latest {desktop_chat.name} status check."
+                    needs_input = getattr(desktop_chat, "needs_input", None)
+                    if (not unavailable and item["status"] == "needs_you" and callable(needs_input)
+                            and not needs_input(item["id"])):
+                        unavailable = True
+                        detail = "Claude did not confirm that this chat still needs input."
+                        item["notification_eligible"] = False
                     item["source_unavailable"] = unavailable
                     item["source_unavailable_detail"] = (
                         " ".join(detail.split())[:240] if isinstance(detail, str) and detail.strip()
@@ -1002,7 +1008,8 @@ class NativeLaunchFiles:
                     current = self.path.lstat()
                     captured = self._read(self.launch_lock_name, 0)
                     instance_id = self.launch_lock_name[len(".collector-launch-"):-len(".lock")]
-                    names = (".collector-access-" + instance_id, ".source-bookmarks-" + instance_id + ".json")
+                    names = (".collector-access-" + instance_id, ".source-bookmarks-" + instance_id + ".json",
+                             "claude-chat-status-" + instance_id + ".json", ".claude-chat-status-" + instance_id + ".tmp")
                     def absent(name):
                         try:
                             os.stat(name, dir_fd=self.directory, follow_symlinks=False)
@@ -1270,8 +1277,6 @@ def main():
         parser.exit(2, "Desktop chat status requires a direct native launch.\n")
     if args.chatgpt_chats and args.chatgpt_chat_status_file is not None:
         parser.exit(2, "Choose one ChatGPT conversation source.\n")
-    if args.claude_chats and args.claude_chat_status_file is not None:
-        parser.exit(2, "Choose one Claude conversation source.\n")
     if args.sample_mode and (not args.sandbox or not args.store_profile or args.usage_enabled or args.projects_enabled
                              or getattr(sys, "frozen", False) and os.environ.get("AGENT_BOARD_STORE_PROFILE") != "1"):
         parser.exit(2, "Sample mode requires the Store sandbox with account helpers disabled.\n")
@@ -1351,7 +1356,7 @@ def main():
             if args.claude_chats:
                 validate_native_chat_launch(launch_files, args.instance_id)
                 claude_chat_source = ClaudeChatConversationSource(ClaudeChatAccountReader(),
-                    state_path=args.data_dir / "claude-chat-baseline.json")
+                    state_path=args.data_dir / "claude-chat-baseline.json", desktop_source=claude_chat_source)
         except ValueError:
             parser.exit(2, "Desktop chat status requires this launch's private file.\n")
         LOG.info("startup phase=construct_readers")

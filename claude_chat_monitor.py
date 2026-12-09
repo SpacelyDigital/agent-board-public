@@ -20,6 +20,7 @@ from chat_links import DESKTOP_CHAT_ID, DESKTOP_CHAT_ID_PREFIX, DESKTOP_CHAT_URL
 
 MAX_STATE_BYTES = 2 * 1024 * 1024
 MAX_CHATS = 5000
+RECENT_UNSEEN_REPLY_SECONDS = 86400
 ACCOUNT_SCOPE = re.compile(r"[0-9a-f]{64}\Z")
 
 
@@ -104,14 +105,19 @@ class ClaudeChatConversationSource:
     name = "Claude"
     source_id = "claude_chats"
 
-    def __init__(self, reader, state_path):
+    def __init__(self, reader, state_path, *, desktop_source=None):
         self.reader = reader
+        self.desktop_source = desktop_source
         self.checkpoint = None
         self._loaded = None
         self._state = None
         self._processed_at = None
+        self._processed_desktop_work = frozenset()
+        self._desktop_observed_at = None
+        self._desktop_settled = set()
         self._checkpoint_error = False
         self._transient_error = None
+        self._partial_status = False
         self.available = False
         self.observed_at = None
         self.cooking = {}
@@ -169,6 +175,7 @@ class ClaudeChatConversationSource:
                 "settled_at": _timestamp(row.get("last_settled_at"), now),
                 "leaf": _chat_id(row.get("current_leaf_message_uuid")),
                 "live_status": row.get("live_status", "unavailable"),
+                "status_omitted": row.get("status_omitted") is True and row.get("live_status") == "unavailable",
                 "live_started_at": _timestamp(row.get("live_status_started_at"), now),
                 "needs_input": row.get("needs_input") is True,
                 "needs_input_kind": row.get("needs_input_kind") if isinstance(row.get("needs_input_kind"), str)
@@ -186,10 +193,36 @@ class ClaudeChatConversationSource:
         digest = hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()[:24]
         return f"claude-chat:{scope}:{ident}:{kind}:{digest}"
 
+    def _desktop_activity(self, metadata, now):
+        if self.desktop_source is None:
+            return {}
+        try:
+            observed, _, chats = self.desktop_source.read_snapshot(now)
+        except (OSError, ValueError, RecursionError):
+            return {}
+        if (_timestamp(observed, now) is None or not 0 <= now - observed <= 12
+                or self._desktop_observed_at is not None and observed < self._desktop_observed_at):
+            return {}
+        self._desktop_observed_at = observed
+        self._desktop_settled.intersection_update(metadata)
+        # Exact IDs in the fresh, scoped account catalog authorize the join.
+        # Seeing the composer idle can delimit Desktop work but cannot prove
+        # a reply. Closing a window likewise confirms no lifecycle transition.
+        active = {}
+        for item in metadata.values():
+            reading = chats.get(item["uuid"])
+            if reading is not None:
+                if reading[1] == "cooking":
+                    active[item["id"]] = observed
+                elif reading[1] == "idle":
+                    self._desktop_settled.discard(item["id"])
+        return active
+
     def scan(self, store, now):
         self.available = False
         self.cooking = {}
         self._transient_error = None
+        self._partial_status = False
         if self._closed or self._checkpoint_error:
             return self.health()
         try:
@@ -222,6 +255,8 @@ class ClaudeChatConversationSource:
             if initial_snapshot:
                 self._state = {"version": 1, "account_scope": scope, "initialized_at": observed, "chats": {}}
                 self._processed_at = None
+                self._processed_desktop_work = frozenset()
+                self._desktop_settled.clear()
                 self.latest_metadata = {}
             metadata = {item["id"]: item for ident, row in rows.items()
                         if (item := self._metadata(ident, row, now)) is not None}
@@ -229,40 +264,55 @@ class ClaudeChatConversationSource:
                 return self.health()
             self.latest_metadata = metadata
             self.observed_at = observed
+            self._partial_status = any(item["status_omitted"] for item in metadata.values())
+            desktop_activity = self._desktop_activity(metadata, now)
+            desktop_work = {ident: stamp for ident, stamp in desktop_activity.items()
+                            if ident not in self._desktop_settled and not metadata[ident]["needs_input"]
+                            and metadata[ident]["live_status"] != "running"
+                            and not (metadata[ident]["leaf"] and metadata[ident]["settled_at"] is not None
+                                     and metadata[ident]["settled_at"] >= stamp)}
+            same_cloud_snapshot = observed == self._processed_at
             current_cooking = {}
             for item in metadata.values():
-                if item["live_status"] == "running" and not item["needs_input"]:
+                if (item["live_status"] == "running" or item["id"] in desktop_work) and not item["needs_input"]:
                     previous = self._state["chats"].get(item["uuid"], {})
-                    started = previous.get("pending_started_at") or item["live_started_at"] or observed
+                    started = previous.get("pending_started_at") or item["live_started_at"] or desktop_work.get(item["id"], observed)
                     current_cooking[item["id"]] = (started, item["title"])
-            if observed == self._processed_at:
+            if same_cloud_snapshot and desktop_work.keys() == self._processed_desktop_work:
                 self.cooking = current_cooking
                 self.available = True
                 return self.health()
 
-            tracked = store.session_ids("claude")
+            tracked = store.session_ids("claude") if not same_cloud_snapshot else set()
             observations = [{**self._fields(item), "status": "disconnected", "metadata_only": True,
                 "discovery_eligible": False, "updated_at": item["updated_at"],
                 "event_id": "claude-chat-metadata:" + item["uuid"],
                 "detail": "No new reply has been confirmed."}
                 for item in metadata.values() if item["id"] in tracked]
             records = {ident: dict(record) for ident, record in self._state["chats"].items()}
+            desktop_settled = set()
             for item in metadata.values():
+                desktop_at = desktop_work.get(item["id"])
+                if same_cloud_snapshot and desktop_at is None:
+                    continue
                 ident = item["uuid"]
                 prior = records.get(ident)
                 record = dict(prior or {"leaf": None, "settled_at": None, "pending_started_at": None})
                 started = record["pending_started_at"]
                 status = None
-                if item["needs_input"] or item["live_status"] == "running":
-                    began = item["live_started_at"] or observed
-                    started = max(started, began) if started is not None and item["live_started_at"] is not None else started or began
+                if item["needs_input"] or item["live_status"] == "running" or desktop_at is not None:
+                    began = item["live_started_at"] if desktop_at is None else None
+                    if began is None:
+                        began = desktop_at if desktop_at is not None else observed
+                    started = max(started, began) if (started is not None and desktop_at is None
+                                and item["live_started_at"] is not None) else started or began
                     record["pending_started_at"] = started
                     status = "needs_you" if item["needs_input"] else "cooking"
                     turn = self._event("turn", scope, ident, started)
                     event = (self._event("input", scope, ident, started, item["leaf"], item["needs_input_kind"])
                              if item["needs_input"] else turn)
                     updated = max(started, item["updated_at"])
-                elif item["live_status"] is None and item["settled_at"] is not None and item["leaf"] is not None:
+                elif (item["live_status"] is None or item["status_omitted"]) and item["settled_at"] is not None and item["leaf"] is not None:
                     changed = (prior is not None and prior["settled_at"] is not None
                                and item["settled_at"] > prior["settled_at"] and item["leaf"] != prior["leaf"])
                     first_pending_reply = (prior is not None and prior["settled_at"] is None
@@ -281,6 +331,8 @@ class ClaudeChatConversationSource:
                         item["settled_at"] > self._state["initialized_at"] or
                         item["created_at"] is not None and item["created_at"] > self._state["initialized_at"]
                         and item["settled_at"] >= math.floor(item["created_at"])))
+                    if item["status_omitted"] and now - item["settled_at"] > RECENT_UNSEEN_REPLY_SECONDS:
+                        newly_settled = False
                     attributable_pair = started is None or item["settled_at"] >= math.floor(started)
                     if (changed and attributable_pair) or first_pending_reply or saved_pending_reply or newly_settled:
                         status = "ready"
@@ -288,16 +340,20 @@ class ClaudeChatConversationSource:
                         turn = self._event("turn", scope, ident, started) if started is not None else event
                         updated = item["settled_at"]
                         record["pending_started_at"] = None
+                        if item["id"] in desktop_activity:
+                            desktop_settled.add(item["id"])
                 # Keep a settled pair together. A lone leaf change (for example
-                # branch selection), a lone timestamp, or an unknown live state
-                # must not consume the later confirmed completion marker.
-                known_state = item["live_status"] is None or item["live_status"] == "running" or item["needs_input"]
+                # branch selection), a lone timestamp, or an unrecognized
+                # provider state cannot consume the later completion marker.
+                known_state = (item["live_status"] in (None, "running") or item["needs_input"]
+                               or item["status_omitted"] or desktop_at is not None)
                 # Settlement and live status can arrive in separate snapshots.
                 # Keep a new pair unconsumed while it belongs to the active
                 # turn, so the subsequent idle snapshot can confirm Ready.
                 # A settlement before a later turn began is only that turn's
                 # baseline. First-seen same-second history is also ambiguous.
                 advanced_pending_start = (prior is not None and prior["pending_started_at"] is not None
+                    and desktop_at is None
                     and item["live_started_at"] is not None
                     and item["live_started_at"] > prior["pending_started_at"])
                 same_pending_turn = (prior is not None and prior["pending_started_at"] is not None
@@ -319,7 +375,7 @@ class ClaudeChatConversationSource:
                             and isinstance(saved.get("turn_id"), str)
                             and saved["turn_id"].startswith(scope_prefix)
                             and _timestamp(saved.get("observed_at"), now) is not None
-                            and observed >= saved["observed_at"]
+                            and max(observed, desktop_at or 0) >= saved["observed_at"]
                             and _timestamp(saved.get("updated_at"), now) is not None):
                         # Claude's settled/start times have whole-second
                         # precision, while metadata updates include fractions.
@@ -347,6 +403,8 @@ class ClaudeChatConversationSource:
                     return self.health()
             self._state = checkpoint
             self._processed_at = observed
+            self._processed_desktop_work = frozenset(desktop_work)
+            self._desktop_settled.update(desktop_settled)
             self.cooking = current_cooking
             self.available = True
         except Exception:
@@ -370,6 +428,9 @@ class ClaudeChatConversationSource:
         prefix = f"claude-chat:{scope}:{uuid}:"
         return turn.startswith(prefix) and len(turn) > len(prefix)
 
+    def needs_input(self, ident):
+        return self.available and self.latest_metadata.get(ident, {}).get("needs_input") is True
+
     def open_chats(self, now):
         if (not self.available or self.observed_at is None or not 0 <= now - self.observed_at <= 15):
             return {}
@@ -381,7 +442,9 @@ class ClaudeChatConversationSource:
     def health(self):
         return {"id": self.source_id, "name": "Claude chats", "available": self.available,
                 "last_seen": self.observed_at,
+                "coverage_limited": self.available and self._partial_status,
                 "detail": ("The local Claude chat checkpoint could not be read or saved." if self._checkpoint_error or self._transient_error == "checkpoint" else
+                           "Claude chat reply and live status coverage is limited. Some conversations may be missing activity." if self._partial_status and self.available else
                            "Claude did not include current chat status. Using the previous reading while retrying." if self._transient_error == "incomplete_status" and self.available else
                            "Claude did not include current chat status. Retrying automatically." if self._transient_error == "incomplete_status" else
                            "Monitoring Claude chats using their account identities." if self.available else

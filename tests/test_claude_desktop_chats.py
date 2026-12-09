@@ -112,6 +112,12 @@ class AccountEventSnapshotTests(unittest.TestCase):
                     self.assertFalse(restarted["notification_eligible"])
                     self.change_account(fixture, provider, "a" * 64)
                     restored = self.snapshot(fixture, provider, 8)
+                    if provider == "claude" and status == "needs_you":
+                        self.assertTrue(restored["source_unavailable"])
+                        self.assertFalse(restored["notification_eligible"])
+                        fixture.set_row(live_status="running", live_status_started_at=fixture.now + 1,
+                                        updated_at=fixture.now + 1, needs_input=True)
+                        restored = self.snapshot(fixture, provider, 9)
                     self.assertEqual(restored["event_id"], before["event_id"])
                     self.assertFalse(restored["source_unavailable"])
                     self.assertTrue(restored["notification_eligible"])

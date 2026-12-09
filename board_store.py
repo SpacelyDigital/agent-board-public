@@ -202,6 +202,8 @@ class BoardStore:
             revision = BoardStore._history_revision(result.get("history_revision"))
             if revision:
                 normalized["history_revision"] = revision
+            if result.get("codex_live_turn") is True:
+                normalized["codex_live_turn"] = True
             attention = result.get("attention_since")
             if BoardStore._finite_number(attention):
                 normalized["attention_since"] = attention
@@ -444,6 +446,20 @@ class BoardStore:
             obs["extra"] = json.dumps(source_extra)
             revision = source_extra.get("history_revision")
             prior_revision = previous_extra.get("history_revision")
+            if (source.get("codex_live_turn") is True and obs["provider"] == "codex"
+                    and obs["status"] == "cooking" and source_extra.get("turn_id")
+                    and obs["updated_at"] > 0 and not revision):
+                # A current explicit start does not replace the last fully
+                # verified history checkpoint. Keep it for replacement checks.
+                if prior_revision:
+                    source_extra["history_revision"] = prior_revision
+                source_extra["codex_live_turn"] = True
+                obs["extra"] = json.dumps(source_extra)
+            if (obs["provider"] == "codex" and previous_extra.get("codex_live_turn") is True
+                    and obs["status"] == "ready" and obs["updated_at"] < previous["updated_at"]):
+                # A rebased, fully read history can expose an older completion
+                # while a newer observed turn is still running. Do not replay it.
+                continue
             same_history_bytes = bool(revision and prior_revision
                 and revision["size"] == prior_revision.get("size")
                 and revision["sha256"] == prior_revision.get("sha256"))
@@ -754,6 +770,7 @@ class BoardStore:
         item = dict(row)
         item.update(BoardStore._extra(item.pop("extra")))
         item.pop("history_revision", None)  # Internal file checkpoint, not board content.
+        item.pop("codex_live_turn", None)
         item["can_open"] = bool(item["can_open"])
         item["automatic_title"] = item["title"]
         item["source_background_reason"] = item.get("background_reason")

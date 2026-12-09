@@ -103,6 +103,10 @@ Optional account features in the direct-download edition use existing saved sign
   A private local checkpoint stores an opaque account scope and completion
   markers so restarting the app does not repeat reviewed alerts. The Store
   profile excludes this reader.
+- **Claude Desktop live status:** With optional macOS Accessibility permission,
+  Agent Board checks the reply controls in open Claude Desktop chats. It uses
+  the chat link to match each reading to the signed-in account’s chat list.
+  It uses only the chat ID, title, observation time and status for this check.
 - **ChatGPT reply status:** When regular ChatGPT monitoring is enabled, the
   direct app reads conversation IDs and titles from the desktop app's local
   catalog. It uses the existing Codex OAuth sign-in to make bounded HTTPS GET
@@ -158,9 +162,11 @@ The direct Mac app lets you include regular ChatGPT and Claude chats in
 **Setup and Permissions**. Both are optional. The direct app uses the account
 status requests described above for regular chats, whether used in a browser
 or the desktop app. It requires the corresponding account to be signed in on
-this Mac. Regular chat monitoring does not require Accessibility permission or
-a visible provider window. These readers do not control the provider apps and
-store board status on this Mac.
+this Mac. Account-based reply monitoring works without Accessibility permission
+or an open provider window. When Claude’s account feed omits live status,
+**Allow Claude Desktop Status** in Setup and Permissions can confirm replies
+in progress in open Claude Desktop windows. These readers store board status
+on this Mac.
 
 If you choose **Allow Claude Account Access**, the app requests access to the
 named existing Claude Keychain item through macOS. Background credential reads

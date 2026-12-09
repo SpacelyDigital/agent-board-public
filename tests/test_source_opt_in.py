@@ -59,6 +59,7 @@ class SourceOptInTests(unittest.TestCase):
 
     def test_account_chats_reject_untrusted_launch_before_reading_credentials(self):
         for flags in (["--claude-chats"], ["--claude-chats", "--sandbox"],
+                      ["--claude-chats", "--claude-chat-status-file", "/tmp/fixture.json"],
                       ["--claude-chats", "--sample-mode"], ["--claude-chats", "--codex-root", "/tmp/fixture"]):
             with self.subTest(flags=flags), patch("sys.argv", ["server.py", *flags]), \
                     patch("server.ClaudeChatAccountReader", side_effect=AssertionError("Credential read before launch validation")), \

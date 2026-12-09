@@ -354,6 +354,41 @@ do {
     check(failed && runtime.process == nil, "invalid Sample path still fails before launching")
     check(try! FileManager.default.contentsOfDirectory(atPath: outside.path).isEmpty, "failed Sample startup cannot write diagnostic outside its data root")
 }
+
+#if AGENT_BOARD_DIRECT
+// A live opt-in can receive local evidence and account metadata together.
+do {
+    FakeHealth.reset()
+    let support = root.appendingPathComponent("claude-status")
+    let runtime = CollectorRuntime(bundle: Bundle(url: root.appendingPathComponent("hold.app"))!,
+        support: support, legacyPlist: root.appendingPathComponent("no-legacy.plist"), sandboxed: false,
+        startupTiming: .init(softAttempts: 2, hardSeconds: 1.5, retrySeconds: 0.02, requestSeconds: 0.05),
+        healthSession: session, portProvider: { 19999 })
+    let chat = ["id": "11111111-1111-4111-8111-111111111111", "title": "Test chat", "status": "cooking"]
+    runtime.claudeChatsEnabled = true
+    runtime.claudeDesktopChatReader = { [chat] in
+        precondition(!Thread.isMainThread)
+        return [chat]
+    }
+    var ready = false
+    FakeHealth.handler = { _ in Reply(value: valid(runtime), delay: 0.02) }
+    runtime.start { if case .success = $0 { ready = true } }
+    let child = runtime.process!
+    let arguments = child.arguments!
+    let flag = arguments.firstIndex(of: "--claude-chat-status-file")!
+    let snapshot = URL(fileURLWithPath: arguments[flag + 1])
+    check(arguments.contains("--claude-chats"), "local evidence and account catalog pass to the same collector")
+    check(snapshot.path.hasPrefix(support.path + "/data/claude-chat-status-"), "native snapshot has this launch's private location")
+    check(!FileManager.default.fileExists(atPath: snapshot.path), "no desktop polling before authenticated startup")
+    until(2) { ready && FileManager.default.fileExists(atPath: snapshot.path) }
+    let json = try! JSONSerialization.jsonObject(with: Data(contentsOf: snapshot)) as! [String: Any]
+    check(json["chats"] as? [[String: String]] == [chat], "post-start poll publishes exact chat evidence")
+    runtime.stop(); cleaned(runtime, "claude-status", child)
+    check(!FileManager.default.fileExists(atPath: snapshot.path), "stop removes the desktop snapshot")
+    pump(2.1)
+    check(!FileManager.default.fileExists(atPath: snapshot.path), "stopped generation cannot recreate the snapshot")
+}
+#endif
 session.invalidateAndCancel()
 print("STARTUP_WAIT_CHECKS=\(count)")
 '''
@@ -365,7 +400,7 @@ def helper_phase_checks(qa):
     import io
     import logging
     import sys
-    from unittest.mock import patch
+    from unittest.mock import Mock, patch
     sys.path.insert(0, str(ROOT))
     spec = importlib.util.spec_from_file_location("startup_wait_server", ROOT / "server.py")
     server = importlib.util.module_from_spec(spec)
@@ -382,6 +417,9 @@ def helper_phase_checks(qa):
             assert not args[4] and not args[5], "account reads disabled"
             assert "startup phase=construct_readers" in output.getvalue()
             self.stop = server.threading.Event()
+            self.desktop_chat_sources = {}
+            self.sources = []
+            self.store = Mock()
             events.append("monitor")
         def scan(self):
             assert "startup phase=initial_scan" in output.getvalue()
@@ -473,7 +511,7 @@ def main():
     swift = qa / "main.swift"
     swift.write_text(SWIFT)
     binary = qa / "startup-wait-checks"
-    compile_command = ["xcrun", "swiftc", "-module-cache-path", str(qa / "module-cache"),
+    compile_command = ["xcrun", "swiftc", "-D", "AGENT_BOARD_DIRECT", "-module-cache-path", str(qa / "module-cache"),
                        str(ROOT / "CollectorRuntime.swift"), str(swift), "-o", str(binary)]
     compiled = subprocess.run(compile_command, capture_output=True, text=True, timeout=90)
     (qa / "compile.stdout").write_text(compiled.stdout)

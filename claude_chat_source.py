@@ -78,7 +78,7 @@ def _session_id(value: object) -> str | None:
     return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) else None
 
 
-def parse_conversations(data: object, now: float) -> dict[str, dict]:
+def parse_conversations(data: object, now: float, *, allow_incomplete: bool = False) -> dict[str, dict]:
     """Keep identity and lifecycle metadata; discard summaries and settings."""
     if not isinstance(data, list) or len(data) > MAX_CHATS:
         raise ProviderRequestError("response")
@@ -101,13 +101,13 @@ def parse_conversations(data: object, now: float) -> dict[str, dict]:
             continue
         if row.get("platform") != "CLAUDE_AI":
             continue
-        if "live_status" not in row or "needs_input" not in row:
-            # A list can contain every chat while omitting its activity fields.
-            # This is an incomplete reading, not an empty account or idle turn.
+        complete_status = "live_status" in row and "needs_input" in row
+        if not complete_status and not allow_incomplete:
             raise ProviderRequestError("incomplete_status")
-        needs_input = row["needs_input"]
+        needs_input = row.get("needs_input")
         if needs_input is not None and type(needs_input) is not bool:
             raise ProviderRequestError("response")
+        live_status = _enum(row.get("live_status"))
         updated = _timestamp(row.get("updated_at"), now)
         if updated is None:
             continue
@@ -119,14 +119,17 @@ def parse_conversations(data: object, now: float) -> dict[str, dict]:
             "updated_at": updated,
             "last_settled_at": _timestamp(row.get("last_settled_at"), now),
             "current_leaf_message_uuid": _uuid(row.get("current_leaf_message_uuid")),
-            "live_status": _enum(row["live_status"]),
+            # Missing activity fields affect only this chat. Its identity can
+            # still be displayed, while no missing flag can prove an idle turn.
+            "live_status": live_status if complete_status else "unavailable",
             "live_status_started_at": _timestamp(row.get("live_status_started_at"), now),
-            "needs_input": needs_input,
+            "needs_input": needs_input if complete_status else None,
             "needs_input_kind": _enum(row.get("needs_input_kind")),
             # Ordinary web chats can have workspace IDs. Keep the exact ID for
             # overlap resolution, without guessing that it is a Code project.
             "workspace_session_id": _session_id(row.get("workspace_session_id")),
             "project_uuid": _uuid(row.get("project_uuid")),
+            **({"status_omitted": True} if not complete_status else {}),
         }
     return result
 
@@ -242,18 +245,13 @@ def read_account_chats(folder: Path = CLAUDE_DESKTOP, *, now: float | None = Non
     # The installed desktop client requests strong consistency for this list.
     data = _read_json("/api/organizations/" + org + "/chat_conversations?limit=100&is_archived=false&consistency=strong",
                       org, cookie, max_bytes=MAX_METADATA_BYTES)
-    try:
-        conversations = parse_conversations(data, now)
-    except ProviderRequestError as error:
-        if error.reason != "incomplete_status":
-            raise
-        conversations = None
+    conversations = parse_conversations(data, now, allow_incomplete=True)
     del data
     if credential_revision(folder) != revision:
         raise ProviderRequestError("authentication")
     scope = hashlib.sha256((account + "\0" + org).encode()).hexdigest()
-    return {"account_scope": scope, **({"error_code": "incomplete_status"} if conversations is None
-                                      else {"conversations": conversations})}
+    return {"account_scope": scope, "conversations": conversations,
+            **({"error_code": "incomplete_status"} if _has_unavailable_status(conversations) else {})}
 
 
 def helper_main() -> None:
@@ -300,7 +298,16 @@ def _validated_result(data: object, now: float) -> tuple[str, dict[str, dict]]:
     parsed = parse_conversations(raw, now)
     if len(parsed) != len(rows):
         raise ValueError
+    for ident, row in rows.items():
+        if "status_omitted" in row:
+            if row["status_omitted"] is not True or parsed[ident]["live_status"] != "unavailable" or parsed[ident]["needs_input"] is not None:
+                raise ValueError
+            parsed[ident]["status_omitted"] = True
     return data["account_scope"], parsed
+
+
+def _has_unavailable_status(conversations: dict[str, dict]) -> bool:
+    return any(row.get("status_omitted") is True for row in conversations.values())
 
 
 class ClaudeChatAccountReader:
@@ -394,6 +401,7 @@ class ClaudeChatAccountReader:
             if self._closed or generation != self._generation or current_revision != revision:
                 return
             if (isinstance(data, dict) and data.get("error_code") == "incomplete_status"
+                    and "conversations" not in data
                     and self._retain_incomplete(data.get("account_scope"), now)):
                 return
             try:
@@ -417,7 +425,7 @@ class ClaudeChatAccountReader:
                 self._next_at = now + max(delay, hint, self._rate_floor)
                 return
             self._scope, self._conversations, self._at = scope, conversations, now
-            self._error = None
+            self._error = "incomplete_status" if _has_unavailable_status(conversations) else None
             self._failures = 0
             active = any(row["live_status"] == "running" or row["needs_input"] is True for row in conversations.values())
             self._next_at = now + max(ACTIVE_POLL_SECONDS if active else IDLE_POLL_SECONDS, self._rate_floor)

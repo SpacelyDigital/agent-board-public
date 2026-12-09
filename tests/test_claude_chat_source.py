@@ -92,6 +92,18 @@ class MetadataParserTests(unittest.TestCase):
             bad["is_archived"] = True
             self.assertEqual(parse_conversations([bad], NOW), {})
 
+    def test_partial_account_list_preserves_catalog_and_complete_sibling_observations(self):
+        for missing in ("live_status", "needs_input"):
+            with self.subTest(missing=missing):
+                unknown = row(uuid=ACCOUNT, name="Unconfirmed chat", live_status="running", needs_input=True)
+                del unknown[missing]
+                active = row(live_status="running", live_status_started_at=NOW - 2)
+                observations = parse_conversations([unknown, active], NOW, allow_incomplete=True)
+                self.assertEqual(observations[ACCOUNT]["title"], "Unconfirmed chat")
+                self.assertEqual(observations[ACCOUNT]["live_status"], "unavailable")
+                self.assertIsNone(observations[ACCOUNT]["needs_input"])
+                self.assertEqual(observations[CHAT]["live_status"], "running")
+
     def test_rejects_transcripts_duplicate_ids_bad_status_and_unbounded_lists(self):
         for bad in ({}, [None], [row()] * (MAX_CHATS + 1), [row(), row()],
                     [row(uuid="../secret")], [row(messages=[{"text": "PRIVATE"}])],
@@ -184,7 +196,9 @@ class TransportTests(unittest.TestCase):
         incomplete = row()
         del incomplete["live_status"]
         del incomplete["needs_input"]
-        for raw, expected in (([incomplete], {"error_code": "incomplete_status"}), ([], {"conversations": {}})):
+        partial = parse_conversations([incomplete], NOW, allow_incomplete=True)
+        for raw, expected in (([incomplete], {"error_code": "incomplete_status", "conversations": partial}),
+                              ([], {"conversations": {}})):
             with patch("claude_chat_source.credential_revision", return_value="revision") as revision, \
                  patch("claude_chat_source._credentials", return_value=(ACCOUNT, ORG, "fixture")), \
                  patch("claude_chat_source._read_json", side_effect=[{"uuid": ACCOUNT}, raw]):
@@ -288,6 +302,25 @@ class CachedReaderTests(unittest.TestCase):
         self.assertTrue(current["available"])
         self.assertEqual(current["conversations"], {})
         self.assertEqual(current["retry_at"], NOW + 10)
+
+    def test_fresh_partial_status_keeps_verified_catalog_and_new_sibling_turn(self):
+        missing = row()
+        del missing["live_status"], missing["needs_input"]
+        active = row(uuid=ACCOUNT, live_status="running", live_status_started_at=NOW - 2)
+        data = {"account_scope": SCOPE, "error_code": "incomplete_status",
+                "conversations": parse_conversations([missing, active], NOW, allow_incomplete=True)}
+        results = iter((snapshot(live_status="running"), data))
+        reader = self.make_reader(lambda: next(results))
+        reader.scan(self.now); self.settle(reader)
+        self.now += 5
+        reader.scan(self.now); self.settle(reader)
+        current = reader.scan(self.now)
+        self.assertTrue(current["fresh"])
+        self.assertEqual(current["observed_at"], self.now)
+        self.assertEqual(current["error_code"], "incomplete_status")
+        self.assertEqual(current["conversations"][CHAT]["live_status"], "unavailable")
+        self.assertEqual(current["conversations"][ACCOUNT]["live_status"], "running")
+        self.assertEqual(current["retry_at"], self.now + 5)
 
     def test_incomplete_status_retains_original_receipt_then_recovers_at_normal_cadence(self):
         results = iter((snapshot(live_status="running", live_status_started_at=NOW - 1),

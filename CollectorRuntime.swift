@@ -20,6 +20,7 @@ final class NativeLaunchLease {
     private let identity: (dev_t, ino_t)
     private let name: String
     private let instance: String
+    private static let maxChatStatusBytes = 65_536
 
     private static func privateFile(_ value: stat, limit: Int64) -> Bool {
         value.st_mode & S_IFMT == S_IFREG && value.st_mode & 0o7777 == 0o600
@@ -92,7 +93,8 @@ final class NativeLaunchLease {
             let manifest = removePrivate(".source-bookmarks-" + instance + ".json", directory: directory, path: path, limit: 262_144)
             // Preserve the marker when any associated entry was substituted or
             // shared. Do not turn an uncertain leftover into an unmarked file.
-            if token && manifest && removePrivate(name, directory: directory, path: path, limit: 0) {
+            let chatStatus = removeClaudeStatus(instance, directory: directory, path: path)
+            if token && manifest && chatStatus && removePrivate(name, directory: directory, path: path, limit: 0) {
                 removed.append(instance)
             }
         }
@@ -129,6 +131,60 @@ final class NativeLaunchLease {
         }
     }
 
+    private static func removeClaudeStatus(_ instance: String, directory: Int32, path: URL) -> Bool {
+        let snapshot = removePrivate("claude-chat-status-" + instance + ".json", directory: directory, path: path,
+                                     limit: Int64(maxChatStatusBytes))
+        let temporary = removePrivate(".claude-chat-status-" + instance + ".tmp", directory: directory, path: path,
+                                      limit: Int64(maxChatStatusBytes))
+        return snapshot && temporary
+    }
+
+    #if AGENT_BOARD_DIRECT
+    var claudeStatusURL: URL { path.appendingPathComponent("claude-chat-status-" + instance + ".json") }
+
+    func clearClaudeStatus() {
+        if descriptor >= 0 {
+            _ = Self.removeClaudeStatus(instance, directory: directory, path: path)
+        }
+    }
+
+    func writeClaudeStatus(_ chats: [[String: String]], observedAt: TimeInterval) throws {
+        guard descriptor >= 0, chats.count <= 64, observedAt.isFinite, observedAt > 0,
+              Self.markerMatchesDescriptor(descriptor, directory: directory, name: name, path: path) else {
+            throw CollectorRuntime.RuntimeError.unavailable
+        }
+        let encoded = try JSONSerialization.data(withJSONObject: ["observed_at": observedAt, "chats": chats])
+        guard encoded.count <= Self.maxChatStatusBytes else { throw CollectorRuntime.RuntimeError.unavailable }
+        let target = claudeStatusURL.lastPathComponent
+        let temporary = ".claude-chat-status-" + instance + ".tmp"
+        let file = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard file >= 0 else { throw CollectorRuntime.RuntimeError.unavailable }
+        let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
+        defer {
+            try? handle.close()
+            _ = Self.removePrivate(temporary, directory: directory, path: path, limit: Int64(Self.maxChatStatusBytes))
+        }
+        guard fchmod(file, 0o600) == 0 else { throw CollectorRuntime.RuntimeError.unavailable }
+        try handle.write(contentsOf: encoded)
+        var opened = stat(), named = stat(), previous = stat()
+        guard Self.markerMatchesDescriptor(descriptor, directory: directory, name: name, path: path),
+              fstat(file, &opened) == 0,
+              fstatat(directory, temporary, &named, AT_SYMLINK_NOFOLLOW) == 0,
+              Self.privateFile(opened, limit: Int64(Self.maxChatStatusBytes)), Self.sameFile(opened, named) else {
+            throw CollectorRuntime.RuntimeError.unavailable
+        }
+        let existing = fstatat(directory, target, &previous, AT_SYMLINK_NOFOLLOW)
+        if existing == 0 {
+            guard Self.privateFile(previous, limit: Int64(Self.maxChatStatusBytes)),
+                  renameat(directory, temporary, directory, target) == 0 else {
+                throw CollectorRuntime.RuntimeError.unavailable
+            }
+        } else if errno != ENOENT || renameatx_np(directory, temporary, directory, target, UInt32(RENAME_EXCL)) != 0 {
+            throw CollectorRuntime.RuntimeError.unavailable
+        }
+    }
+    #endif
+
     func finish() {
         guard descriptor >= 0 else { return }
         defer { Darwin.close(descriptor); Darwin.close(directory); descriptor = -1; directory = -1 }
@@ -140,7 +196,8 @@ final class NativeLaunchLease {
               Self.privateFile(opened, limit: 0), Self.sameFile(opened, current) else { return }
         let token = Self.removePrivate(".collector-access-" + instance, directory: directory, path: path, limit: 128)
         let manifest = Self.removePrivate(".source-bookmarks-" + instance + ".json", directory: directory, path: path, limit: 262_144)
-        if token && manifest { _ = Self.removePrivate(name, directory: directory, path: path, limit: 0) }
+        let chatStatus = Self.removeClaudeStatus(instance, directory: directory, path: path)
+        if token && manifest && chatStatus { _ = Self.removePrivate(name, directory: directory, path: path, limit: 0) }
     }
 
     deinit { finish() }
@@ -225,6 +282,11 @@ final class CollectorRuntime {
     var projectsEnabled = false
     var claudeChatsEnabled = false
     var chatGPTChatsEnabled = false
+    #if AGENT_BOARD_DIRECT
+    var claudeDesktopChatReader: (@Sendable () -> [[String: String]]?)?
+    private var claudeDesktopChatPoll: DispatchWorkItem?
+    private let claudeDesktopChatQueue = DispatchQueue(label: "local.agentboard.claude-desktop", qos: .utility)
+    #endif
     private var attempts = 0
     private var ready = false
     private var ownedGroup: pid_t?
@@ -526,6 +588,11 @@ final class CollectorRuntime {
             if !sandboxed && !storeDistribution && !sampleMode && sourceRoots == nil {
                 if claudeChatsEnabled {
                     child.arguments?.append("--claude-chats")
+                    #if AGENT_BOARD_DIRECT
+                    if claudeDesktopChatReader != nil, let launchLease {
+                        child.arguments?.append(contentsOf: ["--claude-chat-status-file", launchLease.claudeStatusURL.path])
+                    }
+                    #endif
                 }
                 if chatGPTChatsEnabled {
                     child.arguments?.append("--chatgpt-chats")
@@ -668,6 +735,12 @@ final class CollectorRuntime {
                     if let pid = self.process?.processIdentifier, getpgid(pid) == pid, pid != getpgrp() {
                         self.ownedGroup = pid
                     }
+                    #if AGENT_BOARD_DIRECT
+                    if self.claudeChatsEnabled, !self.sandboxed, !self.storeDistribution, !self.sampleMode,
+                       self.sourceRoots == nil {
+                        self.pollClaudeDesktopChats(generation: expected)
+                    }
+                    #endif
                     completion(.success(base))
                 } else {
                     let retry = DispatchWorkItem { [weak self] in
@@ -684,10 +757,37 @@ final class CollectorRuntime {
         startupTask?.resume()
     }
 
+    #if AGENT_BOARD_DIRECT
+    private func pollClaudeDesktopChats(generation expected: UUID) {
+        guard expected == generation, ready, let read = claudeDesktopChatReader else { return }
+        claudeDesktopChatQueue.async { [weak self] in
+            let observed = Date().timeIntervalSince1970
+            let chats = read()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, expected == self.generation, self.ready, self.process?.isRunning == true,
+                      let launchLease = self.launchLease else { return }
+                if let chats, Date().timeIntervalSince1970 - observed < 8 {
+                    try? launchLease.writeClaudeStatus(chats, observedAt: observed)
+                } else {
+                    launchLease.clearClaudeStatus()
+                }
+                let work = DispatchWorkItem { [weak self] in self?.pollClaudeDesktopChats(generation: expected) }
+                self.claudeDesktopChatPoll = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
+            }
+        }
+    }
+    #endif
+
     func stop() {
         if startupBegan != nil { recordStartupPhase(.cancelled) }
         generation = UUID()
         ready = false
+        #if AGENT_BOARD_DIRECT
+        claudeDesktopChatPoll?.cancel()
+        claudeDesktopChatPoll = nil
+        launchLease?.clearClaudeStatus()
+        #endif
         startupBegan = nil
         reportedWaiting = false
         startupDeadline?.cancel()

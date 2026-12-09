@@ -9,6 +9,8 @@ struct ClaudeChatStatusProof {
             URL(string: url).flatMap(ClaudeChatStatus.chatID(from:))
         }
         precondition(chatID("https://claude.ai/chat/\(id.uppercased())?view=example#footer") == id)
+        precondition(chatID("https://claude.ai/chat/\(id)?artifact=\(id)") == id,
+                     "A side-panel artifact must not replace the owning chat identity")
         for url in [
             "http://claude.ai/chat/\(id)", "https://app.claude.ai/chat/\(id)",
             "https://claude.ai.example/chat/\(id)", "https://claude.ai@other.example/chat/\(id)",
@@ -44,6 +46,7 @@ struct ClaudeChatStatusProof {
         #if AGENT_BOARD_DIRECT
         let profile = DesktopChatAccessibilityReader.Profile.claude
         precondition(profile.composerLabels.contains("Write your prompt to Claude"))
+        precondition(profile.idleLabels.contains("Send"), "An exact Claude chat can expose the shorter Send label")
         precondition(profile.idleLabels.contains("Send message"), "The observed finished chat exposes Send message")
         precondition(profile.idleLabels.contains("Use voice mode"), "The finished composer also exposes voice mode")
         precondition(!profile.idleLabels.contains("Dictate"), "Dictate also appears while a response is active")
@@ -64,7 +67,8 @@ struct ClaudeChatStatusProof {
         #endif
 
         #if !AGENT_BOARD_DIRECT
-        precondition(!ClaudeChatStatus.isTrusted && !ClaudeChatStatus.requestPermission() && ClaudeChatStatus.read().isEmpty,
+        precondition(!ClaudeChatStatus.isTrusted && !ClaudeChatStatus.requestPermission() && ClaudeChatStatus.read().isEmpty
+                     && ClaudeChatStatus.statusSnapshot() == nil,
                      "Store builds must not inspect other apps or request accessibility access")
         #endif
         print("Claude chat identity, title bounds, and explicit status evidence passed.")

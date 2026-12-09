@@ -223,6 +223,7 @@ class CodexSourceTests(unittest.TestCase):
             old.append(path)
         return active, old
 
+    @patch("codex_source.LIVE_SUFFIX_BYTES", 4096)
     @patch("claude_source.TRANSCRIPT_POLL_SECONDS", 10)
     @patch("claude_source.TRANSCRIPT_POLL_BYTES", 8192)
     def test_newest_cold_history_finishes_before_old_history_rotation(self):
@@ -316,11 +317,11 @@ class CodexSourceTests(unittest.TestCase):
             calls[0] += 1
             return rows, error
 
-        def read(path, budget, ident):
+        def read(path, budget, ident, live=None):
             if first_in_poll[0]:
                 first_read.append(ident)
                 first_in_poll[0] = False
-            return original_read(path, budget, ident)
+            return original_read(path, budget, ident, live)
 
         with patch.object(self.source, "_thread_rows", side_effect=changing_recency), patch.object(self.source, "_read", side_effect=read):
             for poll in range(6):
@@ -368,9 +369,9 @@ class CodexSourceTests(unittest.TestCase):
         original = self.source._read
         background_started = []
 
-        def read(path, budget, ident):
+        def read(path, budget, ident, live=None):
             before = (clock[0], budget.deadline, budget.remaining)
-            result = original(path, budget, ident)
+            result = original(path, budget, ident, live)
             if path in active:
                 clock[0] = budget.deadline
             elif not background_started:
@@ -385,6 +386,7 @@ class CodexSourceTests(unittest.TestCase):
         self.assertGreaterEqual(remaining, 1024)
         self.assertTrue(any(self.source._cursors[path].offset > 0 for path in old))
 
+    @patch("codex_source.LIVE_SUFFIX_BYTES", 4096)
     @patch("claude_source.TRANSCRIPT_POLL_SECONDS", 10)
     @patch("claude_source.TRANSCRIPT_POLL_BYTES", 8192)
     def test_over_budget_continuous_change_never_retains_unverified_cooking(self):
@@ -417,9 +419,9 @@ class CodexSourceTests(unittest.TestCase):
         used = []
         budgets = []
 
-        def read(path, budget, ident):
+        def read(path, budget, ident, live=None):
             before = budget.remaining
-            result = original(path, budget, ident)
+            result = original(path, budget, ident, live)
             used.append(before - budget.remaining)
             budgets.append(id(budget))
             return result
@@ -436,6 +438,7 @@ class CodexSourceTests(unittest.TestCase):
                 self.assertEqual(len(set(budgets)), 1)
         self.assertTrue(all(self.source._cursors[path].offset > 0 for path in old))
 
+    @patch("codex_source.LIVE_SUFFIX_BYTES", 4096)
     def test_concurrent_over_budget_histories_report_limited_then_recover_exact_replies(self):
         paths = [self.thread(f"private-fixture-{index}") for index in range(2)]
         for index, path in enumerate(paths):
