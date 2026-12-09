@@ -1123,8 +1123,19 @@ class CodexSource:
                 else:
                     self._live_receipts.pop(cache_key, None)
             elif cursor.phase == "idle":
-                self._live_receipts.pop(cache_key, None)
-                self._cold_turns.pop(cache_key, None)
+                # Full prefix verification may finish between tool steps.
+                # Keep the independently verified active-turn anchor so the
+                # next append can validate its bytes before switching to live
+                # mode. An earlier turn or a terminal row has no authority.
+                prior = self._live_receipts.get(cache_key)
+                same_turn = (prior is not None and cursor.indexed_signature is not None
+                             and not state.history_checking and state.status == "cooking"
+                             and prior.state.metadata.get("id") == identifier
+                             and prior.signature[:2] == cursor.indexed_signature[:2]
+                             and state.turn_id == prior.state.turn_id and state.event_id == prior.state.event_id)
+                if not same_turn:
+                    self._live_receipts.pop(cache_key, None)
+                    self._cold_turns.pop(cache_key, None)
             self._files[cache_key] = state
             return state, stat.st_mtime, None
         except (OSError, ValueError) as error:

@@ -298,6 +298,52 @@ class CodexHistoryVerificationTests(unittest.TestCase):
                 self.assertFalse(obs.get("codex_live_turn"))
                 self.assertNotEqual(obs["status"], "ready")
 
+    def test_quiet_fully_verified_long_turn_stays_cooking_on_append_but_not_on_rewrite(self):
+        store = BoardStore(self.root / "fixture-board.sqlite3")
+        self.addCleanup(store.close)
+        source = self.source
+        source.revision_lookup = lambda ident: store.transcript_revision(ident, "codex")
+        self.append(self.event("task_started", "quiet-resume"),
+                    {"type": "compacted", "payload": {"saved": "x" * 1_400_077}},
+                    *[{"type": "turn_context", "payload": {"padding": "x" * 61440}} for _ in range(55)])
+        key = "codex:" + self.identifier
+        def apply():
+            observation = self.scan()
+            store.apply([observation], self.now + 1)
+            return observation, store.get(key)
+
+        with patch("claude_source.TRANSCRIPT_POLL_BYTES", 256):
+            for _ in range(16):
+                observation, saved = apply()
+                if observation.get("codex_live_turn"):
+                    break
+            self.assertTrue(observation.get("codex_live_turn"))
+            self.assertEqual(saved["status"], "cooking")
+        for _ in range(18):
+            observation, saved = apply()
+            self.assertEqual(saved["status"], "cooking")
+            if observation.get("history_verified"):
+                break
+        self.assertTrue(observation.get("history_verified"))
+        self.assertEqual(source._cursors[self.path].phase, "idle")
+        step = {"type": "turn_context", "payload": {"new_tool": True}}
+        with patch("claude_source.TRANSCRIPT_POLL_BYTES", 256):
+            self.append(step)
+            observation, saved = apply()
+            self.assertTrue(observation.get("codex_live_turn"))
+            self.assertEqual(saved["status"], "cooking")
+            self.assertFalse(saved["history_checking"])
+            self.assertFalse(saved["notification_eligible"])
+            changed = self.path.read_bytes().replace(b'"task_started"', b'"task_aborted"')
+            with self.path.open("r+b") as handle:
+                handle.write(changed)
+            self.append(step)
+            for _ in range(6):
+                observation, saved = apply()
+                self.assertFalse(observation.get("codex_live_turn"))
+                self.assertEqual(saved["status"], "disconnected")
+                self.assertFalse(saved["notification_eligible"])
+
     def test_append_racing_history_and_suffix_checks_preserves_the_actual_turn(self):
         from claude_source import _TranscriptCursor
         from codex_source import _live_suffix
