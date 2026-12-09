@@ -1,49 +1,26 @@
 {
-  "backup_date": "2026-12-08",
   "product": "Agent Board",
-  "kind": "tested source backup for full and coding-only Store editions",
+  "date": "2026-12-08",
+  "kind": "source backup for the full and coding-only Store editions",
   "source_files": 203,
-  "source_manifest_sha256": "23954e7a562e171fa1c0d2bdc82c91ef52a46fca0ba8ab2425dbe358063262b2",
-  "pre_change_backup": "source-backup-2026-12-06",
-  "local_preview": {
-    "version": "0.2.5",
-    "build": 74,
-    "full_compiled": true,
-    "store_compiled": true,
-    "signatures": "ad-hoc previews; not a signed release or TestFlight upload"
-  },
+  "source_manifest_sha256": "3b4edcb2c3da64041ad44eabdcc7c1f3a143d6bb789dbf0ecd6fb2f9dff8d60d",
+  "previous_backup": "source-backup-2026-12-08",
   "changes": [
-    "Prioritize verified active Claude Code histories while retaining bounded progress for cold histories, including recently restored files.",
-    "Keep existing folder access and its saved bookmark if replacement activation fails.",
-    "Reject pinned provisioning profiles that expire during compilation or final package verification.",
-    "Keep current edition and Apple-state documentation distinct from historical observations."
+    "Balance the temporary scope from the Store folder picker. Validate and activate the separately resolved read-only bookmark before replacing saved access.",
+    "Repair the native navigation test and cover eleven WebKit usage-link policy cases."
   ],
   "validation": {
-    "unit_tests": 753,
-    "unit_result": "passed",
-    "full_packaged_collector_checks": 38,
-    "idle_fixture": {
-      "seconds": 120.006,
-      "disk_bytes_written": 376832,
-      "bytes_per_second": 3140.11,
-      "budget_bytes_per_second": 10240,
-      "passed": true,
-      "scope": "disposable idle fixture, including final checkpoint"
-    },
-    "store_package": "independent payload, sandbox, module/asset exclusion and binary checks passed",
-    "native": "optimized Store/direct compiles and folder-access fault fixtures passed; interactive workflow pending"
+    "automated_tests_passed": 753,
+    "native_scope_transaction_fixture": "passed for Store and direct profiles",
+    "web_kit_navigation_cases_passed": 11,
+    "local_preview_builds": {
+      "version": "0.2.5",
+      "build": 76,
+      "full": "passed",
+      "store": "passed"
+    }
   },
-  "release_state": {
-    "signed_full_download": "engineering-0.2.5-build68",
-    "store_last_observed_build": 70,
-    "store_observation_date": "2026-11-12",
-    "apple_changed_for_this_backup": false,
-    "production_install_changed": false
-  },
-  "limitations": [
-    "Source backup; local preview binaries are not attached or promoted as production downloads.",
-    "TestFlight requires a matching profile and resolved export-compliance classification.",
-    "Final native user workflows, live provider handoffs, final macOS13 and accessibility checks remain unverified.",
-    "Idle-fixture result does not establish installed Store one-hour or 24-hour resource acceptance."
-  ]
+  "live_desktop_workflow": "The separate build 74 fixture started and reached Setup. Desktop control stalled while inspecting the app. Interactive folder selection and restart remain unverified.",
+  "signed_full_download": "engineering-0.2.5-build68",
+  "store_release": "TestFlight provisioning and export classification remain pending."
 }

@@ -60,8 +60,8 @@
     },
     {
       "path": "MacApp.swift",
-      "bytes": 93829,
-      "sha256": "27096667aba3034e59cb0de3fac24df9700e17afdbad10a08a0e90b9b995239d",
+      "bytes": 94817,
+      "sha256": "e3c4d89222352b10881275a184ce18a250296c3713a2f200301b5241f0eab672",
       "mode": 420
     },
     {
@@ -72,8 +72,8 @@
     },
     {
       "path": "README.md",
-      "bytes": 18135,
-      "sha256": "19b3222227a5bc40a7768b71db2115a98e07425974c5629b847bafa22e7fbf18",
+      "bytes": 18400,
+      "sha256": "2c240e79437cbf84d67e735fb662ede2293548d1aa319a44554a0b2993cb04e0",
       "mode": 420
     },
     {
@@ -840,8 +840,8 @@
     },
     {
       "path": "tests/native_navigation_smoke.py",
-      "bytes": 3568,
-      "sha256": "a7a528c61b44e3bcee731e49635b26894855ca208833a4c6b5074c6db4533d3c",
+      "bytes": 9173,
+      "sha256": "3f5f24507abc1d9b208f17ba64da09519cf07b0bef0c7537fa6765434cf0b769",
       "mode": 420
     },
     {
@@ -864,8 +864,8 @@
     },
     {
       "path": "tests/native_sample_login_smoke.py",
-      "bytes": 35337,
-      "sha256": "92fd249cedd191d81fd7ebe83e5d3f914e629a00f30f63096e8ce19ce16351f3",
+      "bytes": 38886,
+      "sha256": "05c97e5ad1357dae696cfd95bac8e208f0d4fdf291e8764ad74694f814ad1a0e",
       "mode": 420
     },
     {

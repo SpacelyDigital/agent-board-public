@@ -38,7 +38,11 @@ def compile_and_run(directory, program, *, runtime=False, compiler_flags=(), arg
 
 def grant_transaction_program(source):
     grant = method(source, "grantFolder")
-    transaction = grant[grant.index("        do {"):].replace("NSAlert()", "GrantAlert()")
+    begin = grant.index("        guard panel.runModal()")
+    transaction = grant[grant.index("\n", begin) + 1:]
+    transaction = transaction.replace("NSAlert()", "GrantAlert()")
+    transaction = transaction.replace("let retained: URL", "let retained: Scope")
+    transaction = transaction.replace("URL(resolvingBookmarkData:", "Scope.resolve(bookmarkData:")
     return r'''import Foundation
 func check(_ value: @autoclosure () -> Bool, _ label: String) {
     if !value() { print("FAIL: " + label); exit(1) }
@@ -46,26 +50,43 @@ func check(_ value: @autoclosure () -> Bool, _ label: String) {
 final class Scope: Equatable {
     static func == (lhs: Scope, rhs: Scope) -> Bool { lhs.path == rhs.path }
     static var events: [String] = []
-    let path: String
+    static var bookmarks: [Data: Scope] = [:]
+    let path: String, label: String
     let bookmark: Data
-    var activation = true
-    var bookmarkFails = false
-    var starts = 0
-    var stops = 0
-    var active = 0
-    init(_ path: String, _ bookmark: String) { self.path = path; self.bookmark = Data(bookmark.utf8) }
+    var canonicalPath: String
+    var redirectDuringBookmark: String?
+    var standardizedFileURL: URL { URL(fileURLWithPath: path).standardizedFileURL }
+    func resolvingSymlinksInPath() -> URL { URL(fileURLWithPath: canonicalPath) }
+    var activation = true, bookmarkFails = false, resolutionFails = false, stale = false, valid = true
+    var starts = 0, stops = 0, active = 0, resolutions = 0
+    var resolved: Scope?
+    init(_ path: String, _ label: String) {
+        self.path = path; self.canonicalPath = path; self.label = label; self.bookmark = Data(label.utf8)
+    }
     func bookmarkData(options: URL.BookmarkCreationOptions,
                       includingResourceValuesForKeys: [URLResourceKey]?, relativeTo: URL?) throws -> Data {
+        check(options == [.withSecurityScope, .securityScopeAllowOnlyReadAccess], "saved grant is read-only and scoped")
         if bookmarkFails { throw CocoaError(.fileReadNoPermission) }
+        if let redirectDuringBookmark { canonicalPath = redirectDuringBookmark }
+        Scope.bookmarks[bookmark] = self
         return bookmark
     }
+    static func resolve(bookmarkData: Data, options: URL.BookmarkResolutionOptions,
+                        relativeTo: URL?, bookmarkDataIsStale: inout Bool) throws -> Scope {
+        check(options == [.withSecurityScope, .withoutUI, .withoutMounting], "resolve cannot show another prompt or mount a volume")
+        let selected = Scope.bookmarks[bookmarkData]!
+        selected.resolutions += 1
+        if selected.resolutionFails { throw CocoaError(.fileReadNoPermission) }
+        bookmarkDataIsStale = selected.stale
+        return selected.resolved ?? selected
+    }
     func startAccessingSecurityScopedResource() -> Bool {
-        starts += 1; Scope.events.append("start")
+        starts += 1; Scope.events.append("start:" + label)
         if activation { active += 1 }
         return activation
     }
     func stopAccessingSecurityScopedResource() {
-        stops += 1; active -= 1; Scope.events.append("stop")
+        stops += 1; active -= 1; Scope.events.append("stop:" + label)
         check(active >= 0, "a scope cannot be released more often than it was acquired")
     }
 }
@@ -76,96 +97,122 @@ final class Preferences {
 }
 final class GrantAlert {
     static var shown = 0
-    var messageText = ""
-    var informativeText = ""
+    var messageText = "", informativeText = ""
     func addButton(withTitle: String) {}
     func runModal() { GrantAlert.shown += 1 }
 }
 final class Runtime { var sandboxed = true }
 final class Grants {
-    let defaults = Preferences()
-    let runtime = Runtime()
+    let defaults = Preferences(), runtime = Runtime()
     var sourceURLs: [String: Scope] = [:]
     var accessURLs: [Scope] = []
     var sourceAccessChanged = false
-    func validSourceGrant(_ scope: Scope, provider: String) -> Bool { true }
-    func grant(selected: Scope, key: String, provider: String?) {
+    let sourceBookmarkKeys = [(key: "claudeDesktopSessionsBookmarkV2", provider: "claude_desktop")]
+    func validSourceGrant(_ scope: Scope, provider: String) -> Bool { scope.valid }
+    func grant(selected: Scope, key: String) {
+        let expected = URL(fileURLWithPath: "/fixture/claude-code-sessions"), name = "Claude"
 __TRANSACTION__
 }
-let key = "claudeDesktopSessionsBookmarkV2"
-let legacyKey = "claudeSourceBookmark"
-let provider = "claude_desktop"
+let key = "claudeDesktopSessionsBookmarkV2", legacyKey = "claudeSourceBookmark", provider = "claude_desktop"
+let path = "/fixture/claude-code-sessions"
 let legacy = Data("legacy selection remains until replacement succeeds".utf8)
 func existing() -> (Grants, Scope) {
-    let model = Grants()
-    let old = Scope("/fixture/claude-code-sessions", "old bookmark")
+    let model = Grants(), old = Scope(path, "old")
     old.active = 1
     model.defaults.values = [key: old.bookmark, legacyKey: legacy]
-    model.sourceURLs[provider] = old
-    model.accessURLs = [old]
-    Scope.events = []; GrantAlert.shown = 0
+    model.sourceURLs[provider] = old; model.accessURLs = [old]
+    Scope.events = []; Scope.bookmarks = [:]; GrantAlert.shown = 0
     return (model, old)
 }
-let (failed, retained) = existing()
-let denied = Scope(retained.path, "replacement bookmark")
-denied.activation = false
-failed.grant(selected: denied, key: key, provider: provider)
-check(retained.active == 1 && retained.stops == 0, "failed replacement preserves the current active scope")
-check(failed.sourceURLs[provider] === retained && failed.accessURLs.count == 1
-      && failed.accessURLs.first === retained, "failed replacement preserves current scope ownership")
-check(failed.defaults.values == [key: retained.bookmark, legacyKey: legacy],
-      "failed replacement preserves both the current bookmark and pending legacy migration")
-check(!failed.sourceAccessChanged && GrantAlert.shown == 1, "failed replacement reports failure without marking a change")
-
-let fresh = Grants()
-GrantAlert.shown = 0
-fresh.grant(selected: denied, key: key, provider: provider)
-check(fresh.defaults.values.isEmpty && fresh.sourceURLs.isEmpty && fresh.accessURLs.isEmpty
-      && !fresh.sourceAccessChanged && GrantAlert.shown == 1, "failed initial grant leaves no saved or active authorization")
-
-let (badBookmark, preserved) = existing()
-let invalid = Scope(preserved.path, "unsavable bookmark")
-invalid.bookmarkFails = true
-badBookmark.grant(selected: invalid, key: key, provider: provider)
-check(invalid.starts == 0 && preserved.active == 1 && preserved.stops == 0
-      && badBookmark.sourceURLs[provider] === preserved && badBookmark.accessURLs.first === preserved,
-      "bookmark failure leaves existing access untouched and acquires no extra scope")
-check(badBookmark.defaults.values == [key: preserved.bookmark, legacyKey: legacy]
-      && !badBookmark.sourceAccessChanged && GrantAlert.shown == 1, "bookmark failure preserves saved state and reports failure")
-
-for sameObject in [false, true] {
-    for sandboxed in [true, false] {
-        let (model, old) = existing()
-        model.runtime.sandboxed = sandboxed
-        let replacement = sameObject ? old : Scope(old.path, "new bookmark")
-        model.grant(selected: replacement, key: key, provider: provider)
-        check(Scope.events == ["start", "stop"], "replacement activates before releasing existing access")
-        check(replacement.active == 1 && replacement.starts == 1 && old.stops == 1,
-              "equal-path and same-object replacements retain exactly one balanced active scope")
-        check(model.sourceURLs[provider] === replacement && model.accessURLs.count == 1
-              && model.accessURLs.first === replacement, "successful replacement owns the new scope exactly once")
-        check(model.defaults.values == [key: replacement.bookmark] && model.sourceAccessChanged
-              && GrantAlert.shown == 0, "successful replacement commits the bookmark and completes legacy reselection")
+func picker(_ sandboxed: Bool = true, path selectedPath: String = path) -> (Scope, Scope) {
+    let selected = Scope(selectedPath, "picker"), retained = Scope(path, "retained")
+    selected.active = sandboxed ? 1 : 0
+    selected.resolved = retained
+    return (selected, retained)
+}
+for failure in ["wrong-folder", "provider-limit", "unknown-key", "bookmark", "resolution", "stale", "resolved-path", "resolved-target", "target-changed-during-bookmark", "resolved-provider", "activation"] {
+    let (model, old) = existing()
+    let (selected, retained) = picker(path: failure == "wrong-folder" ? "/fixture/wrong" : path)
+    if failure == "provider-limit" { selected.valid = false }
+    if failure == "bookmark" { selected.bookmarkFails = true }
+    if failure == "resolution" { selected.resolutionFails = true }
+    if failure == "stale" { selected.stale = true }
+    if failure == "resolved-path" { selected.resolved = Scope("/fixture/redirected", "redirected") }
+    if failure == "resolved-target" { retained.canonicalPath = "/redirected/claude-code-sessions" }
+    if failure == "target-changed-during-bookmark" {
+        selected.redirectDuringBookmark = "/redirected/claude-code-sessions"
+        retained.canonicalPath = selected.redirectDuringBookmark!
     }
+    if failure == "resolved-provider" { retained.valid = false }
+    if failure == "activation" { retained.activation = false }
+    model.grant(selected: selected, key: failure == "unknown-key" ? "unknown" : key)
+    check(selected.active == 0 && selected.stops == 1 && selected.starts == 0,
+          failure + ": implicit picker access is released exactly once without an extra start")
+    check(old.active == 1 && old.stops == 0 && model.sourceURLs[provider] === old
+          && model.accessURLs.count == 1 && model.accessURLs.first === old,
+          failure + ": previous working scope remains intact")
+    check(model.defaults.values == [key: old.bookmark, legacyKey: legacy]
+          && !model.sourceAccessChanged && GrantAlert.shown == 1,
+          failure + ": saved bookmark and migration remain unchanged with an error")
+    check(retained.active == 0 && retained.stops == 0 && retained.starts == (failure == "activation" ? 1 : 0),
+          failure + ": no uncommitted retained scope remains active")
+}
+let initialFailure = Grants()
+let (deniedPicker, deniedRetained) = picker()
+deniedRetained.activation = false
+initialFailure.grant(selected: deniedPicker, key: key)
+check(initialFailure.defaults.values.isEmpty && initialFailure.sourceURLs.isEmpty
+      && initialFailure.accessURLs.isEmpty && !initialFailure.sourceAccessChanged
+      && deniedPicker.active == 0 && deniedRetained.active == 0, "failed initial grant leaves no scope or saved authorization")
+
+for alias in ["separate", "previous", "picker", "canonical-alias"] {
+    let (model, old) = existing()
+    let (selected, separate) = picker()
+    let retained = alias == "previous" ? old : alias == "picker" ? selected : separate
+    if alias == "canonical-alias" {
+        selected.canonicalPath = "/legitimate-target/claude-code-sessions"
+        retained.canonicalPath = selected.canonicalPath
+    }
+    selected.resolved = retained
+    model.grant(selected: selected, key: key)
+    check(Scope.events == ["start:" + retained.label, "stop:old", "stop:picker"],
+          "retained scope activates before old ownership and picker access are released")
+    check(retained.active == 1 && old.stops == 1 && selected.stops == 1,
+          "separate and aliased URLs retain exactly one balanced owned scope")
+    check(model.sourceURLs[provider] === retained && model.accessURLs.count == 1
+          && model.accessURLs.first === retained, "only the resolved bookmark URL is retained")
+    check(model.defaults.values == [key: selected.bookmark] && model.sourceAccessChanged
+          && GrantAlert.shown == 0, "successful replacement commits read-only bookmark and legacy reselection")
+    model.accessURLs.forEach { $0.stopAccessingSecurityScopedResource() }
+    check(old.active == 0 && selected.active == 0 && retained.active == 0,
+          "releasing retained ownership leaves no implicit picker scope behind")
 }
 let initial = Grants()
-let allowed = Scope("/fixture/claude-code-sessions", "initial bookmark")
-initial.grant(selected: allowed, key: key, provider: provider)
-check(allowed.active == 1 && allowed.stops == 0 && initial.sourceURLs[provider] === allowed
-      && initial.accessURLs.count == 1 && initial.defaults.values[key] == allowed.bookmark
-      && initial.sourceAccessChanged, "successful initial grant saves and owns one scope")
+let (initialPicker, initialRetained) = picker()
+initial.grant(selected: initialPicker, key: key)
+check(initialPicker.active == 0 && initialRetained.active == 1
+      && initial.sourceURLs[provider] === initialRetained && initial.accessURLs.count == 1
+      && initial.defaults.values[key] == initialPicker.bookmark && initial.sourceAccessChanged,
+      "successful first grant releases the picker and owns only the resolved bookmark")
 
-let (direct, original) = existing()
-direct.runtime.sandboxed = false
-let ordinary = Scope(original.path, "direct picker bookmark")
-ordinary.activation = false
-direct.grant(selected: ordinary, key: key, provider: provider)
-check(original.active == 1 && original.stops == 0 && direct.sourceURLs[provider] === original
-      && direct.accessURLs.first === original && direct.accessURLs.count == 1,
-      "direct non-scoped selection does not release an existing active scope")
-check(direct.defaults.values == [key: ordinary.bookmark] && direct.sourceAccessChanged
-      && GrantAlert.shown == 0, "direct non-scoped picker selection remains accepted")
-print("PASS: actual grant transaction preserves failed replacements and balances successful scopes in both editions")
+for activated in [true, false] {
+    for sameObject in [true, false] {
+        let (direct, old) = existing()
+        direct.runtime.sandboxed = false
+        let selected = sameObject ? old : picker(false).0
+        selected.activation = activated
+        direct.grant(selected: selected, key: key)
+        check(selected.resolutions == 0, "direct selection preserves its existing non-resolving behavior")
+        check(direct.sourceURLs[provider] === (activated ? selected : old)
+              && direct.accessURLs.count == 1 && direct.accessURLs.first === (activated ? selected : old),
+              "direct selection keeps correct current ownership")
+        check((activated ? selected : old).active == 1 && old.stops == (activated ? 1 : 0),
+              "direct scope replacement remains balanced without a sandbox picker release")
+        check(direct.defaults.values == [key: selected.bookmark] && direct.sourceAccessChanged
+              && GrantAlert.shown == 0, "direct non-scoped picker behavior remains accepted")
+    }
+}
+print("PASS: production grant lifetime balances temporary picker and retained bookmark scopes, rejects failed/redirected grants, and preserves direct behavior")
 '''.replace("__TRANSACTION__", transaction)
 
 

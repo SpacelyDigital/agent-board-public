@@ -11,6 +11,8 @@ The [December 8 source backup](https://github.com/SpacelyDigital/agent-board-pub
 
 The December 8 changes keep active Claude Code histories from being crowded out by older histories, preserve working folder access when a replacement grant fails, and reject provisioning profiles that expire during a build. TestFlight and final Store acceptance still require the remaining checks in [APP_STORE_READINESS.md](APP_STORE_READINESS.md).
 
+The [folder access follow-up](https://github.com/SpacelyDigital/agent-board-public/releases/tag/source-backup-2026-12-08-grants) also releases temporary picker access after each selection and verifies the saved read-only bookmark before replacing a working grant.
+
 The full GitHub direct-download version monitors Codex and Claude Code locally and offers optional account connections for regular ChatGPT and Claude chats, Claude projects and usage. The owner-approved Mac App Store version covers Codex and Claude Code only, using local records and no account readers. Approval of that Store scope does not authorize App Review submission or release. Store packaging and submission readiness are tracked in [APP_STORE_READINESS.md](APP_STORE_READINESS.md); older Store build records are historical.
 
 Agent Board is a local Mac dashboard for Codex, ChatGPT, Claude Code and Claude

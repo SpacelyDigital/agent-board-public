@@ -1189,9 +1189,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         panel.showsHiddenFiles = true
         panel.directoryURL = expected
         guard panel.runModal() == .OK, let selected = panel.url else { return }
+        // The open panel starts temporary access, including for a rejected
+        // selection. Retain only our separately resolved read-only bookmark.
+        defer { if runtime.sandboxed { selected.stopAccessingSecurityScopedResource() } }
         let provider = sourceBookmarkKeys.first(where: { $0.key == key })?.provider
-        guard selected.standardizedFileURL == expected,
-              provider.map({ validSourceGrant(selected, provider: $0) }) ?? false else {
+        guard let provider, selected.standardizedFileURL == expected,
+              validSourceGrant(selected, provider: provider) else {
             let alert = NSAlert()
             alert.messageText = "Choose the \(name) source folder."
             alert.informativeText = "The folder must be \(expected.path). If \(name) is not installed or signed in, you can continue without it."
@@ -1199,20 +1202,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             return
         }
         do {
+            let selectedTarget = runtime.sandboxed ? selected.resolvingSymlinksInPath().standardizedFileURL : nil
             let bookmark = try selected.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess], includingResourceValuesForKeys: nil, relativeTo: nil)
+            let retained: URL
+            if runtime.sandboxed {
+                var stale = false
+                retained = try URL(resolvingBookmarkData: bookmark, options: [.withSecurityScope, .withoutUI, .withoutMounting], relativeTo: nil, bookmarkDataIsStale: &stale)
+                guard let selectedTarget, !stale, retained.standardizedFileURL == expected,
+                      retained.resolvingSymlinksInPath().standardizedFileURL == selectedTarget,
+                      validSourceGrant(retained, provider: provider) else { throw CocoaError(.fileReadNoPermission) }
+            } else {
+                retained = selected
+            }
             // A failed replacement must leave the saved grant and its active
             // scope intact. Direct builds can also use ordinary picker URLs.
-            let activated = selected.startAccessingSecurityScopedResource()
+            let activated = retained.startAccessingSecurityScopedResource()
             guard activated || !runtime.sandboxed else { throw CocoaError(.fileReadNoPermission) }
             defaults.set(bookmark, forKey: key)
             if key == "claudeDesktopSessionsBookmarkV2" { defaults.removeObject(forKey: "claudeSourceBookmark") }
-            if let provider, activated {
+            if activated {
                 if let previous = sourceURLs[provider] {
                     previous.stopAccessingSecurityScopedResource()
                     accessURLs.removeAll { $0 == previous }
                 }
-                accessURLs.append(selected)
-                sourceURLs[provider] = selected
+                accessURLs.append(retained)
+                sourceURLs[provider] = retained
             }
             sourceAccessChanged = true
         } catch {
