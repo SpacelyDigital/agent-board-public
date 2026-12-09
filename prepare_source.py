@@ -26,8 +26,9 @@ TOP_LEVEL = (
     "store-listing/REVIEW_NOTES.md", "store-listing/REVIEW_SAMPLES.md", "store-listing/site/privacy.html", "store-listing/site/direct-privacy.html", "store-listing/site/support.html", "store-listing/site/site.css",
 )
 TESTS = (
+    "test_window_catalog_capacity.py",
     "test_board.py", "test_board_write_budget.py", "collector_disk_budget.py", "test_chat_links.py", "test_claude.py",
-    "test_codex.py", "test_remote_codex_catalog.py", "test_usage.py", "test_display_access.py", "fixture_control.py", "native_runtime_smoke.py",
+    "test_codex.py", "test_remote_codex_catalog.py", "test_codex_host_presence.py", "test_usage.py", "test_display_access.py", "fixture_control.py", "native_runtime_smoke.py",
     "test_adapter_redteam.py", "test_http_security.py", "test_store_redteam.py",
     "stress_browser.py", "stress_browser.cjs",
     "stress_browser.md", "native_state_smoke.py", "native_notification_smoke.py",

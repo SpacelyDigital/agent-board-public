@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent
 RETIRED_ACCOUNT_MODULES = ("usage_source", "claude_project_source", "privacy_network", "process_reader", "certifi",
                           "chatgpt_source", "chatgpt_status", "chatgpt_monitor", "chatgpt_reply_source",
                           "claude_chat_source", "claude_chat_monitor")
-STORE_EXCLUDED_MODULES = RETIRED_ACCOUNT_MODULES + ("remote_codex_catalog",)
+STORE_EXCLUDED_MODULES = RETIRED_ACCOUNT_MODULES + ("remote_codex_catalog", "codex_host_reader", "codex_host_presence")
 SANDBOX_APP_ENTITLEMENTS = {
     "com.apple.security.app-sandbox": True,
     "com.apple.security.files.user-selected.read-only": True,

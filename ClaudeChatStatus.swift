@@ -180,14 +180,21 @@ enum ClaudeChatStatus {
         let positions = Dictionary(uniqueKeysWithValues: windows.enumerated().compactMap { offset, row in
             row["id"].map { ($0, offset) }
         })
-        for indexed in index {
+        let active = Set(["index_working", "index_needs_input", "index_ready"])
+        let prioritized = index.count + windows.count > desktopRowLimit
+            ? index.filter { active.contains($0["status"] ?? "") } + index.filter { !active.contains($0["status"] ?? "") }
+            : index
+        for indexed in prioritized {
             guard let id = indexed["id"] else { continue }
             if let offset = positions[id] {
                 if result[offset]["status"] != "cooking" { result[offset] = indexed }
-            } else if result.count < 64 { result.append(indexed) }
+            } else if result.count < desktopRowLimit { result.append(indexed) }
         }
         return result
     }
+
+    // Mirrored by DesktopChatSource.MAX_CHATS in the local receipt reader.
+    static let desktopRowLimit = 4096
 
     static func projectChannel(from url: URL) -> String? {
         guard let route = projectRoute(url), route.query == nil || projectThreadID(from: url) != nil else { return nil }
@@ -216,6 +223,12 @@ enum ClaudeChatStatus {
     static func isProjectOverview(_ url: URL) -> Bool {
         guard let route = projectRoute(url) else { return false }
         return route.query == nil
+    }
+
+    static func sidebarID(from url: URL) -> String? {
+        if let id = chatID(from: url) ?? projectThreadID(from: url) { return id }
+        guard let route = projectRoute(url), route.query == nil else { return nil }
+        return "project:" + route.channel
     }
 
     static func projectThreadID(from url: URL) -> String? {
@@ -489,12 +502,13 @@ final class DesktopChatAccessibilityReader {
     // General AX reads exclude values, text ranges and selected text. Only
     // verified fixed project status slots have exact-match accessors.
     private enum Attribute: String {
-        case windows = "AXWindows", children = "AXChildren"
+        case windows = "AXWindows", children = "AXChildren", window = "AXWindow"
         case mainWindow = "AXMainWindow", focusedWindow = "AXFocusedWindow", visibleChildren = "AXVisibleChildren"
         case role = "AXRole", subrole = "AXSubrole", hidden = "AXHidden", minimized = "AXMinimized"
         case url = "AXURL", title = "AXTitle", description = "AXDescription", enabled = "AXEnabled"
         case placeholder = "AXPlaceholderValue", help = "AXHelp", ariaCurrent = "AXARIACurrent"
         case label = "AXLabelValue", titleElement = "AXTitleUIElement"
+        case parent = "AXParent", linkedElements = "AXLinkedUIElements", expanded = "AXExpanded"
     }
 
     private struct Node {
@@ -624,9 +638,10 @@ final class DesktopChatAccessibilityReader {
     private var diagnostics = ClaudeChatStatus.Diagnostics()
     private var scanningControls = false
     private var reservingVerification = false
+    private var verificationRequestReserve = 12
     private let profile: Profile
     private var available: Bool {
-        min(requests, phaseRequests) > (reservingVerification ? 12 : 0)
+        min(requests, phaseRequests) > (reservingVerification ? verificationRequestReserve : 0)
             && ProcessInfo.processInfo.systemUptime < timeLimit - (reservingVerification ? 0.20 : 0)
     }
 
@@ -732,43 +747,163 @@ final class DesktopChatAccessibilityReader {
         return nil
     }
 
-    private final class IndexWindowOrder: @unchecked Sendable {
-        private let lock = NSLock()
-        private var offset = 0
+    struct ProjectIndexWindowSamples<Identity> {
+        struct Observation {
+            let identity: Identity
+            let rows: [[String: String]]
+        }
 
-        func rotate(_ windows: [AXUIElement]) -> [AXUIElement] {
-            guard !windows.isEmpty else { return [] }
-            lock.lock()
-            defer { lock.unlock() }
-            let start = offset % windows.count
-            offset = (start + 1) % windows.count
-            return Array(windows[start...]) + Array(windows[..<start])
+        private struct Lease {
+            let observation: Observation
+            let refreshedAt: TimeInterval
+        }
+
+        private var order: [String] = []
+        private var leases: [String: Lease] = [:]
+        private static var leaseDuration: TimeInterval { 6 }
+
+        mutating func scan(windows: [String], now: () -> TimeInterval, mayRefresh: () -> Bool,
+                           refresh: (String) -> Observation?, beginVerification: () -> Void,
+                           revalidate: (String, Identity) -> Bool) -> [[String: String]] {
+            let current = Set(windows)
+            order.removeAll { !current.contains($0) }
+            leases = leases.filter { current.contains($0.key) }
+            let known = Set(order)
+            order.append(contentsOf: windows.filter { !known.contains($0) })
+
+            var refreshed = Set<String>()
+            for key in order {
+                guard mayRefresh() else { break }
+                refreshed.insert(key)
+                let started = now()
+                if let observation = refresh(key), !observation.rows.isEmpty {
+                    leases[key] = Lease(observation: observation, refreshedAt: started)
+                } else {
+                    leases.removeValue(forKey: key)
+                }
+            }
+            // Advance only the windows that were actually attempted. Focus
+            // changes do not reorder the remaining work.
+            order.append(contentsOf: order.prefix(refreshed.count))
+            order.removeFirst(refreshed.count)
+
+            beginVerification()
+            var result = [[String: String]]()
+            for key in order {
+                guard let lease = leases[key] else { continue }
+                let age = now() - lease.refreshedAt
+                guard (0...Self.leaseDuration).contains(age),
+                      refreshed.contains(key) || revalidate(key, lease.observation.identity) else {
+                    leases.removeValue(forKey: key)
+                    continue
+                }
+                result.append(contentsOf: lease.observation.rows)
+            }
+            return result
         }
     }
 
-    private static let indexWindowOrder = IndexWindowOrder()
+    /// Prefer unvisited windows, then the least recently attempted ones.
+    /// A change of focus reorders AXWindows but doesn't reset either cursor.
+    struct SidebarSchedule {
+        private var attempts: [String: UInt64] = [:]
+        private var nextLink: [String: Int] = [:]
+        private var sequence: UInt64 = 0
 
-    /// Read the first-party Threads index only while the same project window is visible.
+        mutating func order(_ keys: [String]) -> [String] {
+            let current = Set(keys)
+            attempts = attempts.filter { current.contains($0.key) }
+            nextLink = nextLink.filter { current.contains($0.key) }
+            return keys.enumerated().sorted { first, second in
+                let a = attempts[first.element] ?? 0, b = attempts[second.element] ?? 0
+                return a == b ? first.offset < second.offset : a < b
+            }.map(\.element)
+        }
+
+        mutating func begin(_ key: String) {
+            sequence += 1
+            attempts[key] = sequence
+        }
+
+        func start(_ key: String, count: Int) -> Int {
+            count > 0 ? (nextLink[key] ?? 0) % count : 0
+        }
+
+        mutating func finish(_ key: String, start: Int, inspected: Int, count: Int) {
+            nextLink[key] = inspected >= count || count == 0 ? 0 : (start + inspected) % count
+        }
+    }
+
+    private final class SidebarPolling: @unchecked Sendable {
+        let lock = NSLock()
+        var schedule = SidebarSchedule()
+    }
+    private static let claudeSidebar = SidebarPolling()
+    private static let chatGPTSidebar = SidebarPolling()
+    private struct ProjectIndexIdentity {
+        let page: AXUIElement
+        let route: URL
+        let panel: AXUIElement
+        let anchor: AXUIElement
+        let anchorRoute: URL
+        let detachControl: AXUIElement?
+    }
+
+    private final class ProjectIndexSchedule: @unchecked Sendable {
+        let lock = NSLock()
+        var samples = ProjectIndexWindowSamples<ProjectIndexIdentity>()
+    }
+
+    private static let projectIndexSchedule = ProjectIndexSchedule()
+    private static let projectIndexWindowTokens = WindowTokens()
+
+    /// Refresh verified indexes fairly and retain only short, revalidated snapshots.
     func projectIndex() -> [[String: String]] {
+        let schedule = Self.projectIndexSchedule
+        schedule.lock.lock()
+        defer { schedule.lock.unlock() }
         guard profile.bundleID == "com.anthropic.claudefordesktop",
               let app = NSRunningApplication.runningApplications(withBundleIdentifier: profile.bundleID).first,
-              !app.isTerminated else { return [] }
+              !app.isTerminated else {
+            schedule.samples = ProjectIndexWindowSamples()
+            return []
+        }
         let application = AXUIElementCreateApplication(app.processIdentifier)
-        phaseDeadline = ProcessInfo.processInfo.systemUptime + 1.5
-        requests = 3600
+        let process = "\(app.processIdentifier):\(app.launchDate?.timeIntervalSinceReferenceDate ?? -1)"
+        let now = { ProcessInfo.processInfo.systemUptime }
+        let scanDeadline = now() + 1.5
+        let refreshDeadline = scanDeadline - 0.35
+        phaseDeadline = refreshDeadline
+        requests = 3_600
         let listed = [element(application, .mainWindow), element(application, .focusedWindow)].compactMap { $0 }
             + elements(application, .windows, limit: profile.windowLimit)
-        var windows = [AXUIElement](), rows = [[String: String]]()
-        for window in listed where !windows.contains(where: { CFEqual($0, window) }) { windows.append(window) }
-        let scanDeadline = phaseDeadline
-        for window in Self.indexWindowOrder.rotate(windows) {
-            guard ProcessInfo.processInfo.systemUptime < scanDeadline, requests > 0 else { break }
-            phaseDeadline = min(scanDeadline, ProcessInfo.processInfo.systemUptime + 0.5)
-            phaseRequests = 1500
-            rows.append(contentsOf: projectIndex(in: window))
+        var windows: [String: AXUIElement] = [:]
+        var keys: [String] = []
+        for window in listed {
+            guard keys.count < profile.windowLimit else { break }
+            let key = Self.projectIndexWindowTokens.token(for: window, application: process)
+            if windows.updateValue(window, forKey: key) == nil { keys.append(key) }
         }
-        // Distinct windows can show the same index or disagree during a refresh.
-        // Publish each exact row once; wait for agreement if the markers conflict.
+
+        let rows = schedule.samples.scan(windows: keys, now: now, mayRefresh: {
+            now() < refreshDeadline && self.requests > 300
+        }, refresh: { key in
+            guard let window = windows[key] else { return nil }
+            self.phaseDeadline = min(refreshDeadline, now() + 0.5)
+            self.phaseRequests = 1_500
+            return self.projectIndex(in: window)
+        }, beginVerification: {
+            self.phaseDeadline = scanDeadline
+            self.phaseRequests = Int.max
+        }, revalidate: { key, identity in
+            guard let window = windows[key], self.available else { return false }
+            self.phaseDeadline = min(scanDeadline, now() + 0.07)
+            let verified = self.verifyProjectIndex(identity, in: window)
+            self.phaseDeadline = scanDeadline
+            return verified
+        })
+        // Two windows can disagree during a refresh. Publish a unique, exact
+        // row only when the currently verified observations agree.
         let groups = Dictionary(grouping: rows) { $0["id"] ?? "" }
         return groups.keys.sorted().compactMap { id in
             guard let entries = groups[id], let first = entries.first,
@@ -777,13 +912,26 @@ final class DesktopChatAccessibilityReader {
         }
     }
 
-    private func projectIndex(in window: AXUIElement) -> [[String: String]] {
+    private func verifyProjectIndex(_ identity: ProjectIndexIdentity, in window: AXUIElement) -> Bool {
+        guard flag(window, .hidden) != true, flag(window, .minimized) != true,
+              flag(identity.page, .hidden) != true, pageURL(of: identity.page) == identity.route,
+              element(identity.page, .window).map({ CFEqual($0, window) }) == true,
+              flag(identity.panel, .hidden) != true, match(identity.panel, ["Threads"]) != nil,
+              flag(identity.anchor, .hidden) != true, pageURL(of: identity.anchor) == identity.anchorRoute,
+              element(identity.anchor, .window).map({ CFEqual($0, window) }) == true else { return false }
+        if let control = identity.detachControl {
+            guard flag(control, .hidden) != true, match(control, ["Open in main window"]) != nil else { return false }
+        }
+        return true
+    }
+
+    private func projectIndex(in window: AXUIElement) -> ProjectIndexWindowSamples<ProjectIndexIdentity>.Observation? {
         guard flag(window, .hidden) != true, flag(window, .minimized) != true,
               let doc = document(in: window, allowProjectOverview: true, allowDetachedIndex: true),
-              let url = pageURL(of: doc.page) else { return [] }
+              let url = pageURL(of: doc.page) else { return nil }
         let channel = ClaudeChatStatus.projectChannel(from: url)
         let detached = url.absoluteString == "about:blank"
-        guard channel != nil || detached else { return [] }
+        guard channel != nil || detached else { return nil }
 
         // Exclude both transcript trees before visiting their descendants. A
         // thread link in a message, sidebar or artifact cannot establish status.
@@ -829,19 +977,26 @@ final class DesktopChatAccessibilityReader {
             let parents = node.parents + [node.element]
             tree.append(contentsOf: elements(node.element, .children, limit: 20, preferEnd: true).map { Node(element: $0, parents: parents) })
         }
-        guard let panel, !detached || detachControl != nil else { return [] }
+        guard let panel, !detached || detachControl != nil else { return nil }
+        let priorReserve = verificationRequestReserve
+        verificationRequestReserve = 24
         reservingVerification = true
+        defer {
+            reservingVerification = false
+            verificationRequestReserve = priorReserve
+        }
+        var anchor: (AXUIElement, URL)?
         var rows = [[String: String]](), seen = Set<String>(), conflicts = Set<String>(), channels = Set<String>()
         var blocks = [[panel]], nextBlock = 0
-        while nextBlock < blocks.count, available, inspected < 480, rows.count < 56 {
+        while nextBlock < blocks.count, available, inspected < 480, rows.count < ClaudeChatStatus.desktopRowLimit {
             let block = blocks[nextBlock]
             nextBlock += 1
-            for group in block where available && inspected < 480 && rows.count < 56 {
+            for group in block where available && inspected < 480 && rows.count < ClaudeChatStatus.desktopRowLimit {
                 inspected += 1
                 guard value(group, .role) as? String == "AXGroup", flag(group, .hidden) != true else { continue }
                 let children = elements(group, .children, limit: 300)
                 var hasRows = false
-                for i in children.indices where i >= 2 && available && rows.count < 56 {
+                for i in children.indices where i >= 2 && available && rows.count < ClaudeChatStatus.desktopRowLimit {
                     guard value(children[i-2], .role) as? String == "AXCheckBox",
                           value(children[i-1], .role) as? String == "AXLink" else { continue }
                     hasRows = true
@@ -850,24 +1005,29 @@ final class DesktopChatAccessibilityReader {
                           let id = ClaudeChatStatus.projectThreadID(from: route),
                           let linkedChannel = ClaudeChatStatus.projectChannel(from: route) else { continue }
                     channels.insert(linkedChannel)
-                    guard (channel == nil || channel == linkedChannel), let status = indexStatus(in: slot) else { continue }
+                    guard channel == nil || channel == linkedChannel else { continue }
+                    // The verified index identifies the thread independently of
+                    // its marker. A new provider label still supplies a catalog
+                    // entry without guessing its state or raising an alert.
+                    let status = indexStatus(in: slot) ?? "index_unconfirmed"
                     let title = readTitle(link)
                     guard !title.isEmpty, title != profile.fallbackTitle, pageURL(of: link) == route else { continue }
                     let entry = ["id": id, "title": title, "status": status]
+                    if anchor == nil { anchor = (link, route) }
                     if seen.insert(id).inserted { rows.append(entry) }
                     else if !rows.contains(entry) { conflicts.insert(id) }
                 }
                 if !hasRows && children.count <= 64 { blocks.append(children) }
             }
         }
+        // Leaving the traversal's reserved budget is expected for a large
+        // index. Keep verified partial rows if the final scope check succeeds.
         reservingVerification = false
-        guard available, pageURL(of: doc.page) == url, flag(panel, .hidden) != true,
-              flag(window, .minimized) != true, flag(window, .hidden) != true else { return [] }
-        if detached {
-            guard channels.count == 1, let detachControl, flag(detachControl, .hidden) != true,
-                  match(detachControl, ["Open in main window"]) != nil else { return [] }
-        }
-        return rows.filter { !conflicts.contains($0["id"] ?? "") }
+        guard let (anchorElement, anchorRoute) = anchor, !detached || channels.count == 1 else { return nil }
+        let identity = ProjectIndexIdentity(page: doc.page, route: url, panel: panel, anchor: anchorElement,
+                                            anchorRoute: anchorRoute, detachControl: detachControl)
+        guard verifyProjectIndex(identity, in: window) else { return nil }
+        return .init(identity: identity, rows: rows.filter { !conflicts.contains($0["id"] ?? "") })
     }
 
     /// Reached only for an AXStaticText node immediately after an exact thread link
@@ -890,6 +1050,7 @@ final class DesktopChatAccessibilityReader {
               let raw, CFGetTypeID(raw) == CFStringGetTypeID() else { return nil }
         let label = unsafeBitCast(raw, to: CFString.self)
         for (name, state) in [("Working","index_working"),("Needs attention","index_needs_input"),
+                              ("Waiting on you","index_needs_input"),("Ready for review","index_ready"),
                               ("Idle","index_idle"),("Resolved","index_resolved")] {
             let expected = name as CFString
             if CFStringGetLength(label) == CFStringGetLength(expected) && CFStringCompare(label, expected, []) == .compareEqualTo {
@@ -900,25 +1061,59 @@ final class DesktopChatAccessibilityReader {
     }
 
     func appendingSidebar(to rows: [[String: String]]) -> [[String: String]] {
-        var known = Set(rows.compactMap { $0["id"] })
-        var result = rows
-        for row in sidebarChats() {
-            guard result.count < 64 else { break }
-            if let id = row["id"], known.insert(id).inserted { result.append(row) }
-        }
-        return result
+        rows + sidebarChats(availableSlots: ClaudeChatStatus.desktopRowLimit - rows.count,
+                            excluding: Set(rows.compactMap { $0["id"] }))
     }
 
-    /// The catalog reads the current main window's recognized navigation only.
-    /// It never activates apps, navigates, or inspects the conversation pane.
-    func sidebarChats() -> [[String: String]] {
-        phaseDeadline = ProcessInfo.processInfo.systemUptime + 0.8
-        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: profile.bundleID).first,
+    /// A detached thread can have focus while the provider publishes new chats
+    /// in a different window's sidebar. Never activate or navigate either one.
+    func sidebarChats(availableSlots: Int = ClaudeChatStatus.desktopRowLimit, excluding: Set<String> = []) -> [[String: String]] {
+        guard availableSlots > 0,
+              let app = NSRunningApplication.runningApplications(withBundleIdentifier: profile.bundleID).first,
               !app.isTerminated else { return [] }
         let application = AXUIElementCreateApplication(app.processIdentifier)
-        guard let window = element(application, .mainWindow) ?? element(application, .focusedWindow),
-              flag(window, .hidden) != true, flag(window, .minimized) != true else { return [] }
         let isClaude = profile.bundleID == "com.anthropic.claudefordesktop"
+        let end = ProcessInfo.processInfo.systemUptime + 1.6
+        phaseDeadline = end
+        requests = 3600
+        let listed = [element(application, .mainWindow), element(application, .focusedWindow)].compactMap { $0 }
+            + elements(application, .windows, limit: profile.windowLimit)
+        var windows: [AXUIElement] = []
+        for window in listed where !windows.contains(where: { CFEqual($0, window) }) { windows.append(window) }
+        let polling = isClaude ? Self.claudeSidebar : Self.chatGPTSidebar
+        polling.lock.lock()
+        defer { polling.lock.unlock() }
+        let instance = "\(app.processIdentifier):\(app.launchDate?.timeIntervalSinceReferenceDate ?? -1)"
+        let keys = windows.map { Self.windowTokens.token(for: $0, application: instance) }
+        let byKey = Dictionary(uniqueKeysWithValues: zip(keys, windows))
+        var found: [String: [String: String]] = [:]
+        var ordered: [String] = []
+        var conflicts = Set<String>()
+        for key in polling.schedule.order(keys) {
+            guard let window = byKey[key], found.count < availableSlots,
+                  ProcessInfo.processInfo.systemUptime < end, requests > 0 else { break }
+            polling.schedule.begin(key)
+            phaseDeadline = min(end, ProcessInfo.processInfo.systemUptime + 0.8)
+            phaseRequests = 1600
+            for row in sidebarChats(in: window, key: key, schedule: &polling.schedule, application: application,
+                                    isClaude: isClaude, availableSlots: availableSlots - found.count,
+                                    excluding: excluding, alreadyListed: Set(found.keys)) {
+                guard let id = row["id"] else { continue }
+                if let previous = found[id] {
+                    if previous != row { conflicts.insert(id) }
+                } else {
+                    ordered.append(id)
+                    found[id] = row
+                }
+            }
+        }
+        return ordered.compactMap { conflicts.contains($0) ? nil : found[$0] }
+    }
+
+    private func sidebarChats(in window: AXUIElement, key: String, schedule: inout SidebarSchedule,
+                              application: AXUIElement, isClaude: Bool, availableSlots: Int,
+                              excluding: Set<String>, alreadyListed: Set<String>) -> [[String: String]] {
+        guard flag(window, .hidden) != true, flag(window, .minimized) != true else { return [] }
         let names: Set<String> = isClaude ? ["Sidebar"] : ["Chat history", "Home"]
         var navigation: AXUIElement?
         var page: AXUIElement?
@@ -955,24 +1150,44 @@ final class DesktopChatAccessibilityReader {
         var rows: [[String: String]] = []
         var seen: Set<String> = []
         reservingVerification = true
-        for link in accessibleHistoryLinks(in: navigation, visibleOnly: false, limit: 128) {
-            guard available, rows.count < 56 else { break }
-            guard value(link, .role) as? String == "AXLink", flag(link, .hidden) != true,
-                  let url = pageURL(of: link) else { continue }
-            let id = isClaude ? (profile.chatID(url) ?? ClaudeChatStatus.projectThreadID(from: url))
+        let links = accessibleHistoryLinks(in: navigation, visibleOnly: false, limit: 2048)
+        let start = schedule.start(key, count: links.count)
+        var inspected = 0
+        var newRows = 0
+        for offset in links.indices {
+            guard available, newRows < availableSlots else { break }
+            let link = links[(start + offset) % links.count]
+            inspected += 1
+            guard let (url, title) = sidebarLink(link) else { continue }
+            let id = isClaude ? ClaudeChatStatus.sidebarID(from: url)
                 : ChatGPTChatStatus.desktopLinkID(from: url)
-            guard let id, !seen.contains(id) else { continue }
-            let title = readTitle(link)
-            guard title != profile.fallbackTitle else { continue }
-            seen.insert(id)
+            guard let id, !excluding.contains(id), seen.insert(id).inserted else { continue }
+            if !alreadyListed.contains(id) { newRows += 1 }
             rows.append(["id": id, "title": title, "status": "listed"])
         }
         reservingVerification = false
         guard available, pageURL(of: page) == origin, flag(navigation, .hidden) != true,
               match(navigation, names, extra: [.label]) != nil,
-              (element(application, .mainWindow) ?? element(application, .focusedWindow)).map({ CFEqual($0, window) }) == true
+              flag(window, .hidden) != true, flag(window, .minimized) != true,
+              elements(application, .windows, limit: profile.windowLimit).contains(where: { CFEqual($0, window) })
         else { return [] }
+        schedule.finish(key, start: start, inspected: inspected, count: links.count)
         return rows
+    }
+
+    /// Query only ordinary, named link attributes in the verified navigation.
+    /// Batching also prevents a slow sidebar from exhausting a poll on a few rows.
+    private func sidebarLink(_ link: AXUIElement) -> (URL, String)? {
+        guard budget(link) else { return nil }
+        let attributes = [Attribute.role, .hidden, .url, .title, .description].map(\.rawValue) as CFArray
+        var raw: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(link, attributes, [], &raw) == .success,
+              let values = raw as? [Any], values.count == 5,
+              values[0] as? String == "AXLink", (values[1] as? NSNumber)?.boolValue != true,
+              let url = (values[2] as? URL) ?? (values[2] as? String).flatMap(URL.init(string:)) else { return nil }
+        var title = profile.displayTitle(values[3] as? String)
+        if title == profile.fallbackTitle { title = profile.displayTitle(values[4] as? String) }
+        return title == profile.fallbackTitle ? nil : (url, title)
     }
 
     private func sidebarDocumentURL(_ url: URL, isClaude: Bool) -> Bool {
@@ -1600,4 +1815,233 @@ final class DesktopChatAccessibilityReader {
         return (elements, complete)
     }
 }
+
+/// Invoked only by the direct edition's explicit Watch Projects action. The
+/// recurring status reader never presses a control or brings a window forward.
+extension DesktopChatAccessibilityReader {
+    struct WatchTarget {
+        let channel: String
+        let title: String
+        fileprivate let window, page, sidebar, link, options: AXUIElement
+        fileprivate let origin: URL
+    }
+
+    private func sidebarAncestor(_ original: AXUIElement, window: AXUIElement) -> (AXUIElement, AXUIElement, URL)? {
+        var node = original
+        var sidebar: AXUIElement?, page: AXUIElement?, origin: URL?
+        for _ in 0..<36 {
+            guard let parent = element(node, .parent), flag(parent, .hidden) != true else { return nil }
+            node = parent
+            if CFEqual(node, window) {
+                if let sidebar, let page, let origin { return (sidebar, page, origin) }
+                return nil
+            }
+            let role = value(node, .role) as? String
+            if sidebar == nil && (role == "AXGroup" || role == "AXLandmarkComplementary" || role == "AXLandmarkNavigation"),
+               match(node, ["Sidebar"]) != nil { sidebar = node }
+            if role == "AXWebArea" {
+                guard sidebar != nil, page == nil, let url = pageURL(of: node), sidebarDocumentURL(url, isClaude: true)
+                else { return nil }
+                page = node
+                origin = url
+            }
+        }
+        return nil
+    }
+
+    private func watchTarget(_ link: AXUIElement, in window: AXUIElement) -> WatchTarget? {
+        guard flag(link, .hidden) != true, flag(window, .minimized) != true,
+              let route = pageURL(of: link), ClaudeChatStatus.isProjectOverview(route),
+              let channel = ClaudeChatStatus.projectChannel(from: route), let row = element(link, .parent),
+              let (sidebar, page, origin) = sidebarAncestor(link, window: window) else { return nil }
+        let rowChildren = elementBatch(row, .children, limit: 8)
+        guard rowChildren.complete else { return nil }
+        let links = rowChildren.elements.filter { value($0, .role) as? String == "AXLink" }
+        guard links.count == 1, CFEqual(links[0], link) else { return nil }
+        let buttons = rowChildren.elements.filter {
+            ["AXPopUpButton", "AXButton"].contains(value($0, .role) as? String ?? "") &&
+                flag($0, .hidden) != true && flag($0, .enabled) == true
+        }
+        guard buttons.count == 1 else { return nil }
+        let button = buttons[0]
+        let prefix = "More options for "
+        let labels = [.description, .title, .label].compactMap { (attr: Attribute) -> String? in
+            guard let value = value(button, attr) as? String, value.hasPrefix(prefix), value.utf8.count <= 128 else { return nil }
+            return String(value.dropFirst(prefix.count))
+        }
+        guard let name = labels.first, !name.isEmpty, labels.allSatisfy({ $0 == name }),
+              match(link, [name, name + ", Running"], extra: [.label]) != nil else { return nil }
+        return WatchTarget(channel: channel, title: name, window: window, page: page, sidebar: sidebar,
+                           link: link, options: button, origin: origin)
+    }
+
+    func watchTargets(_ application: AXUIElement) -> [WatchTarget] {
+        requests = 3400
+        var result = [String: WatchTarget](), duplicates = Set<String>()
+        for window in elements(application, .windows, limit: profile.windowLimit) where available {
+            guard flag(window, .minimized) != true, flag(window, .hidden) != true else { continue }
+            // Search the named navigation only. Disregard inner WebViews,
+            // artifacts, transcript links, selected threads and other sites.
+            var queue = [Node(element: window, parents: [])], i = 0
+            while i < queue.count && i < 140 && available {
+                let node = queue[i]
+                i += 1
+                guard let role = value(node.element, .role) as? String, flag(node.element, .hidden) != true else { continue }
+                if match(node.element, ["Sidebar"]) != nil,
+                   let web = node.parents.reversed().first(where: { value($0, .role) as? String == "AXWebArea" }),
+                   let origin = pageURL(of: web), sidebarDocumentURL(origin, isClaude: true) {
+                    for link in accessibleHistoryLinks(in: node.element, visibleOnly: false, limit: 128) {
+                        guard available else { break }
+                        if let target = watchTarget(link, in: window) {
+                            if let prior = result[target.channel], prior.title != target.title { duplicates.insert(target.channel) }
+                            else { result[target.channel] = target }
+                        }
+                    }
+                    break
+                }
+                guard node.parents.count < 16, Self.containers.contains(role),
+                      !["AXLandmarkMain", "AXToolbar"].contains(role),
+                      !["Chat messages", "Thread messages", "Threads", "Primary pane"].contains(value(node.element, .description) as? String ?? "")
+                else { continue }
+                let parents = node.parents + [node.element]
+                queue.append(contentsOf: elements(node.element, .children, limit: 18).map { Node(element: $0, parents: parents) })
+            }
+        }
+        let names = Dictionary(grouping: result.values, by: { $0.title })
+        return result.values.filter { !duplicates.contains($0.channel) && names[$0.title]?.count == 1 }
+            .sorted { $0.title < $1.title }
+    }
+
+    enum WatchPresence { case absent, confirmed, unconfirmed }
+
+    func watchPresence(_ target: WatchTarget, application: AXUIElement) -> WatchPresence {
+        let list = elementBatch(application, .windows, limit: profile.windowLimit + 1)
+        guard list.complete, list.elements.count <= profile.windowLimit else { return .unconfirmed }
+        let matching = list.elements.filter {
+            !CFEqual($0, target.window) && value($0, .title) as? String == target.title
+        }
+        guard !matching.isEmpty else { return .absent }
+        guard matching.count == 1, let window = matching.first else { return .unconfirmed }
+        // An ordinary chat can have the same title as a project. Count the
+        // window as watched only after the official index identifies its channel.
+        requests = 2300
+        let prefix = "project:" + target.channel + ":thread:"
+        let rows = projectIndex(in: window)?.rows ?? []
+        return !rows.isEmpty && rows.allSatisfy { $0["id"]?.hasPrefix(prefix) == true } ? .confirmed : .unconfirmed
+    }
+
+    private func current(_ target: WatchTarget) -> Bool {
+        guard let now = watchTarget(target.link, in: target.window) else { return false }
+        return now.channel == target.channel && now.title == target.title && now.origin == target.origin &&
+            CFEqual(now.sidebar, target.sidebar) && CFEqual(now.page, target.page) && CFEqual(now.options, target.options)
+    }
+
+    func openWatchMenu(_ target: WatchTarget, safe: () -> Bool) -> Bool {
+        current(target) && flag(target.options, .expanded) == false && safe() && AXUIElementPerformAction(target.options, kAXPressAction as CFString) == .success
+    }
+
+    private func ownedWatchMenu(_ target: WatchTarget) -> AXUIElement? {
+        guard current(target), flag(target.options, .expanded) == true,
+              let linked = value(target.options, .linkedElements) as? [AXUIElement], linked.count == 1,
+              let menu = linked.first, match(menu, ["More options for " + target.title], extra: [.label]) != nil,
+              let (sidebar, page, origin) = sidebarAncestor(menu, window: target.window),
+              CFEqual(sidebar, target.sidebar), CFEqual(page, target.page), origin == target.origin else { return nil }
+        var actions: CFArray?
+        guard AXUIElementCopyActionNames(menu, &actions) == .success,
+              (actions as? [String])?.contains(kAXCancelAction as String) == true else { return nil }
+        return menu
+    }
+
+    private func cancelOwnWatchMenu(_ target: WatchTarget, safe: () -> Bool) {
+        // Claude keeps a portal menu open after AXCancel when the editor has
+        // regained focus. Toggling its verified expanded owner closes that menu.
+        if ownedWatchMenu(target) != nil, safe() {
+            _ = AXUIElementPerformAction(target.options, kAXPressAction as CFString)
+        }
+    }
+
+    func chooseWatchWindow(_ target: WatchTarget, safe: () -> Bool) -> Bool {
+        guard let menu = ownedWatchMenu(target) else { return false }
+        var candidates = [AXUIElement](), level = [menu]
+        for _ in 0..<3 {
+            let children = level.flatMap { elements($0, .children, limit: 28) }
+            guard children.count <= 60 else { return false }
+            candidates.append(contentsOf: children)
+            level = children.filter { ["AXGroup", "AXMenu"].contains(value($0, .role) as? String ?? "") }
+        }
+        let items = candidates.filter {
+            value($0, .role) as? String == "AXMenuItem" && flag($0, .enabled) == true && flag($0, .hidden) != true &&
+                match($0, ["Open in new window"], extra: [.label]) != nil
+        }
+        guard items.count == 1, flag(target.options, .expanded) == true,
+              let stillLinked = value(target.options, .linkedElements) as? [AXUIElement], stillLinked.count == 1,
+              CFEqual(stillLinked[0], menu), current(target), safe() else { return false }
+        return AXUIElementPerformAction(items[0], kAXPressAction as CFString) == .success
+    }
+
+    struct WatchResult {
+        let projects, preexisting, opened, unconfirmed: Int
+        let interrupted: Bool
+    }
+
+    /// A single foreground gesture authorizes this batch. Polling never reopens
+    /// a window that the user closes. Stop before the next action on new input.
+    static func openProjectWindows(boardPID: pid_t) -> WatchResult {
+        guard let claude = NSRunningApplication.runningApplications(withBundleIdentifier: Profile.claude.bundleID).first,
+              !claude.isTerminated else { return WatchResult(projects: 0, preexisting: 0, opened: 0, unconfirmed: 0, interrupted: false) }
+        let application = AXUIElementCreateApplication(claude.processIdentifier)
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == boardPID else {
+            return WatchResult(projects: 0, preexisting: 0, opened: 0, unconfirmed: 0, interrupted: true)
+        }
+        let events: [CGEventType] = [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown,
+                                     .leftMouseDragged, .rightMouseDragged, .scrollWheel]
+        let counters = events.map { CGEventSource.counterForEventType(.combinedSessionState, eventType: $0) }
+        func safe() -> Bool {
+            guard let front = NSWorkspace.shared.frontmostApplication, !claude.isTerminated,
+                  front.processIdentifier == boardPID || front.processIdentifier == claude.processIdentifier else { return false }
+            return zip(events, counters).allSatisfy {
+                CGEventSource.counterForEventType(.combinedSessionState, eventType: $0.0) == $0.1
+            }
+        }
+        let targets = Self(profile: .claude).watchTargets(application)
+        return watch(targets, safe: safe, presence: { Self(profile: .claude).watchPresence($0, application: application) }) { target in
+            guard Self(profile: .claude).openWatchMenu(target, safe: safe) else { return false }
+            var selected = false
+            for _ in 0..<8 where !selected && safe() {
+                Thread.sleep(forTimeInterval: 0.06)
+                selected = Self(profile: .claude).chooseWatchWindow(target, safe: safe)
+            }
+            guard selected else {
+                if safe() { Self(profile: .claude).cancelOwnWatchMenu(target, safe: safe) }
+                return false
+            }
+            var verified = false
+            for _ in 0..<15 where !verified && safe() {
+                Thread.sleep(forTimeInterval: 0.10)
+                verified = Self(profile: .claude).watchPresence(target, application: application) == .confirmed
+            }
+            return verified
+        }
+    }
+
+    static func watch<T>(_ targets: [T], safe: () -> Bool, presence: (T) -> WatchPresence, open: (T) -> Bool) -> WatchResult {
+        var existing = 0, opened = 0, unconfirmed = 0
+        for target in targets {
+            guard safe() else { break }
+            switch presence(target) {
+            case .confirmed: existing += 1
+            case .unconfirmed: unconfirmed += 1
+            case .absent:
+                guard safe(), open(target) else {
+                    return WatchResult(projects: targets.count, preexisting: existing, opened: opened,
+                                       unconfirmed: unconfirmed, interrupted: true)
+                }
+                opened += 1
+            }
+        }
+        return WatchResult(projects: targets.count, preexisting: existing, opened: opened, unconfirmed: unconfirmed,
+                           interrupted: existing + opened + unconfirmed < targets.count)
+    }
+}
+
 #endif

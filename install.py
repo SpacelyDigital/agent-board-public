@@ -23,6 +23,7 @@ ALERT_SOUND_IDS = ("soft-ding", "chime", "bell", "glass", "marimba", "arcade", "
 RUNTIME_FILES = (
     "server.py", "board_store.py", "codex_source.py", "claude_source.py", "chat_links.py",
     "sandbox_sources.py", "source_access.py", "local_quota.py", "remote_codex_catalog.py",
+    "codex_host_reader.py", "codex_host_presence.py",
     "static/index.html", "static/app.js", "static/style.css", "static/palettes.css",
     "static/themes.js", "static/effects.js", "static/effects.css",
     "static/sounds/soft-ding.wav", "static/sounds/chime.wav", "static/sounds/bell.wav", "static/sounds/glass.wav",

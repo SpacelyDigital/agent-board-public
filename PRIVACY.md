@@ -238,3 +238,5 @@ Claude and Codex names and logos belong to their respective owners. Agent Board
 is independent and is not affiliated with Anthropic or OpenAI.
 
 The direct edition can display an explicitly imported Codex desktop recent catalog. The importer stores remote thread IDs, titles and capture time in the private local data folder. It discards summaries, paths, host identifiers and runtime status. The board stops showing the catalog seven days after capture. Removing `remote-codex-catalog.json` from its data folder deletes it.
+
+With a Codex host folder explicitly connected, the direct Mac app reads the fixed host status feed in that directory. A companion the owner runs on the other computer publishes its host label, chat IDs and titles, capture time, and active turn start times. The owner’s existing shared folder handles transport. The desktop app stores the selected path privately and reads the feed without connecting to the other computer. Disconnecting removes the selected path. The published file remains in the shared folder until its owner deletes it.

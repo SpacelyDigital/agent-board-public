@@ -9,6 +9,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+import uuid
 from unittest.mock import patch
 
 import server
@@ -103,6 +104,67 @@ class ClaudeDesktopChatTests(unittest.TestCase):
         self.assertFalse(live(show("index_needs_input"))["notification_eligible"])
         self.assertFalse(show("index_resolved")["sessions"])
         self.assertFalse(show("index_idle")["sessions"])
+
+    def test_new_project_thread_with_unknown_marker_remains_discoverable_and_quiet(self):
+        self.publish()
+        self.scan()
+        ident = "project:chan_" + uuid.uuid4().hex + ":thread:cmsg_" + uuid.uuid4().hex
+        def observe(status):
+            self.publish(self.row(ident, status=status))
+            return self.scan()
+
+        for marker in ("index_unconfirmed", "index_idle", "index_resolved"):
+            board = observe(marker)
+            listed, = board["sidebar_chats"]
+            self.assertEqual(listed["id"], ident)
+            self.assertFalse(board["sessions"] or board["attention_count"])
+        self.assertEqual(observe("index_working")["sessions"][0]["status"], "cooking")
+        ready = observe("index_ready")
+        self.assertEqual((ready["sessions"][0]["status"], ready["attention_count"]), ("ready", 1))
+        self.assertTrue(ready["sessions"][0]["notification_eligible"])
+        self.assertEqual(observe("index_ready")["sessions"][0]["event_id"], ready["sessions"][0]["event_id"])
+        self.assertFalse(observe("index_unconfirmed")["attention_count"])
+
+    def test_new_threads_in_two_project_indexes_join_after_startup_during_another_chat(self):
+        def project():
+            return "project:chan_" + uuid.uuid4().hex
+
+        def new_thread(channel, title, status):
+            return self.row(channel + ":thread:cmsg_" + uuid.uuid4().hex, status, title)
+
+        # Start monitoring with only an unrelated selected chat. All project
+        # and thread IDs are first seen after the running collector's first poll.
+        focused = self.row(str(uuid.uuid4()), "open", "Ordinary open chat")
+        self.publish(focused)
+        self.assertFalse(self.scan()["sessions"])
+        first = project()
+        working = new_thread(first, "Build release", "index_working")
+        self.publish(focused, working)
+        state = self.scan()
+        self.assertEqual([(r["id"], r["status"]) for r in state["sessions"]], [(working["id"], "cooking")])
+
+        second = project()
+        waiting = new_thread(second, "Review design", "index_needs_input")
+        another = new_thread(first, "Second release", "index_working")
+        self.publish(focused, working, waiting, another)
+        state = self.scan()
+        self.assertEqual({r["id"]: r["status"] for r in state["sessions"]},
+                         {working["id"]: "cooking", another["id"]: "cooking", waiting["id"]: "needs_you"})
+        events = {r["id"]: r["event_id"] for r in state["sessions"]}
+        self.assertEqual(state["attention_count"], 1)
+        with patch.object(server.time, "time", return_value=self.now):
+            for row in state["sessions"]:
+                _, channel, _, thread = row["id"].split(":")
+                self.assertEqual(server.chat_url(self.monitor.indexed_project(row["key"])),
+                                 "claude://code/project/" + channel + "?thread=" + thread)
+        # Native window order can change every poll. Report each identity once;
+        # a stable waiting state must retain its event through the reordered read.
+        self.publish(waiting, focused, another, working)
+        repeated = self.scan()
+        self.assertEqual({r["id"]: r["event_id"] for r in repeated["sessions"]}, events)
+        self.assertEqual(len(repeated["sessions"]), 3)
+        self.publish(focused, waiting, dict(working, status="index_idle"), another)
+        self.assertEqual({r["id"] for r in self.scan()["sessions"]}, {waiting["id"], another["id"]})
 
     def test_visible_weekly_control_uses_its_own_time_and_expires_without_affecting_chats(self):
         def display(used, age=0, reset="Resets Thu 5:00 AM"):
@@ -214,12 +276,38 @@ class ClaudeDesktopChatTests(unittest.TestCase):
         with patch.object(server.time, "time", return_value=self.now):
             self.assertIsNone(self.monitor.open_desktop_chat("claude:" + project))
 
+    def test_new_project_shortcut_is_openable_without_inventing_a_thread_or_activity(self):
+        self.publish(self.row(status="open"))
+        initial = self.scan()
+        self.assertFalse(initial.get("sidebar_chats"))
+        channel = "chan_" + uuid.uuid4().hex
+        key = "project:" + channel
+        self.publish(self.row(status="open"), self.row(key, status="listed", title="New project"))
+        snapshot = self.scan()
+        shortcut, = snapshot["sidebar_chats"]
+        self.assertEqual((shortcut["id"], shortcut["title"], shortcut["source_kind"]), (key, "New project", "project_shortcut"))
+        self.assertTrue(self.source.health()["coverage_limited"])
+        self.assertIn("1 listed Claude project", self.source.health()["detail"])
+        self.assertFalse(shortcut["saved"] or snapshot["attention_count"] or snapshot["sessions"])
+        with patch.object(server.time, "time", return_value=self.now):
+            self.assertEqual(server.chat_url(self.monitor.open_desktop_chat("claude:" + key)), "claude://code/project/" + channel)
+        self.publish(self.row(key, status="listed", title="New project"), self.row(key + ":thread:cmsg_generated", status="index_idle"))
+        self.scan()
+        self.assertFalse(self.source.health().get("coverage_limited", False))
+        for state in ("open", "cooking", "index_working", "index_needs_input"):
+            self.publish(self.row(key, status=state))
+            with self.assertRaises(ValueError):
+                self.source.read_snapshot(self.now)
+        self.publish(self.row(status="open"))
+        self.assertFalse(self.scan().get("sidebar_chats"))
+        self.assertFalse(self.monitor.store.saved_desktop_keys([("claude", key)]))
+
     def test_sidebar_refuses_unverified_routes_and_clears_on_window_loss(self):
         self.publish(self.row(status="listed"))
         self.assertTrue(self.scan()["sidebar_chats"])
         self.publish()
         self.assertFalse(self.scan().get("sidebar_chats"))
-        for ident in (WINDOW, "project:chan_fixture000", "https://example.com/chat/" + FIRST):
+        for ident in (WINDOW, "project:chan_fixture000:unknown", "https://example.com/chat/" + FIRST):
             self.publish(self.row(ident, status="listed"))
             with self.assertRaises(ValueError):
                 self.source.read_snapshot(self.now)
@@ -289,8 +377,8 @@ class ClaudeDesktopChatTests(unittest.TestCase):
             lambda: self.publish(self.row(), self.row(status="idle")),
             lambda: self.publish(self.row(ident="not-a-chat-id")),
             lambda: self.publish(self.row(title="a" * 501)),
-            lambda: self.publish(*(self.row() for _ in range(65))),
-            lambda: self.write(b" " * 65_537),
+            lambda: self.publish(*(self.row() for _ in range(self.source.MAX_CHATS + 1))),
+            lambda: self.write(b" " * (self.source.MAX_BYTES + 1)),
             lambda: self.write(b'{"observed_at": true, "chats": []}'),
             lambda: self.write(b'{"observed_at": 1, "observed_at": 2, "chats": []}'),
             lambda: self.write(b"\xff"),

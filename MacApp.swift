@@ -322,6 +322,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     var sourceURLs: [String: URL] = [:]
     var crashRecoveryTimes: [TimeInterval] = []
     var recoveryWork: DispatchWorkItem?
+    #if AGENT_BOARD_DIRECT
+    private var openingProjectWindows = false
+    #endif
     var startingCollector = false
     var sourceAccessChanged = false
     var setupLogin: NSButton?
@@ -513,11 +516,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let setup = item("Setup and Permissions…", #selector(showSetup))
         setupMenuItem = setup
         appMenu.addItem(setup)
+        #if AGENT_BOARD_DIRECT
+        if runtime.localSourcesOnly && !runtime.sandboxed && !runtime.storeDistribution && !fixtureMode {
+            appMenu.addItem(item("Watch Claude Projects…", #selector(watchClaudeProjects)))
+        }
+        #endif
         if runtime.storeDistribution {
             let sample = item("Show Sample Board", #selector(toggleSampleBoard))
             sampleBoardItem = sample
             appMenu.addItem(sample)
         }
+        #if AGENT_BOARD_DIRECT
+        if !runtime.storeDistribution {
+            appMenu.addItem(item("Connect a Codex Host Folder…", #selector(chooseCodexHostFolder)))
+        }
+        #endif
         appMenu.addItem(item("Open Local Data Folder…", #selector(openLocalData)))
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(item("Show Agent Board", #selector(showBoard)))
@@ -1059,6 +1072,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         window.level = enabled ? .floating : .normal
         sender.state = enabled ? .on : .off
     }
+
+    #if AGENT_BOARD_DIRECT
+    @objc func watchClaudeProjects() {
+        guard !openingProjectWindows, !startingCollector, !runtime.sampleMode, !fixtureMode,
+              runtime.localSourcesOnly, !runtime.sandboxed, !runtime.storeDistribution else { return }
+        let alert = NSAlert()
+        guard ClaudeChatStatus.isTrusted && defaults.bool(forKey: "visibleClaudeChatsEnabled")
+                && defaults.bool(forKey: "desktopSidebarEnabled") else {
+            alert.messageText = "Enable Claude project monitoring"
+            alert.informativeText = "In Setup and Permissions, select Claude Desktop and its sidebar, and allow desktop status access."
+            alert.addButton(withTitle: "Open Setup")
+            alert.addButton(withTitle: "Cancel")
+            if alert.runModal() == .alertFirstButtonReturn { showSetup() }
+            return
+        }
+        alert.messageText = "Watch Claude projects on this Mac?"
+        alert.informativeText = "Agent Board will use Claude’s sidebar to open each listed project in its own Claude window. Claude brings those windows forward. Leave their Threads lists open to see new activity. Closing a window stops watching it. Run this action again for projects added later."
+        alert.addButton(withTitle: "Open Project Windows")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        openingProjectWindows = true
+        let boardPID = ProcessInfo.processInfo.processIdentifier
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = DesktopChatAccessibilityReader.openProjectWindows(boardPID: boardPID)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.openingProjectWindows = false
+                let summary = NSAlert()
+                summary.messageText = "Claude project windows"
+                if result.projects == 0 && result.interrupted {
+                    summary.informativeText = "Opening stopped because focus changed. Run Watch Claude Projects again when ready."
+                } else if result.projects == 0 {
+                    summary.informativeText = "No verified project shortcuts were available. Show the sidebar in Claude Desktop, then try again."
+                } else {
+                    summary.informativeText = "Opened \(result.opened) project windows. \(result.preexisting) already had a verified Threads list. \(result.projects) projects were identified in Claude’s sidebar." + (result.unconfirmed == 0 ? "" : " \(result.unconfirmed) project windows could not be verified.") + (result.interrupted ? " Opening stopped when a control, focus or input changed. Run Watch Claude Projects again when ready." : "")
+                }
+                summary.beginSheetModal(for: self.window)
+            }
+        }
+    }
+    #endif
 
     @objc func showSetup() {
         guard !startingCollector, !sampleModeSelected else { return }
@@ -1743,6 +1797,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         showBoard()
         webView.load(URLRequest(url: boardURL.appendingPathComponent("about/")))
     }
+
+    #if AGENT_BOARD_DIRECT
+    @objc func chooseCodexHostFolder() {
+        guard !runtime.storeDistribution, !fixtureMode else { return }
+        let data = runtime.support.appendingPathComponent("data", isDirectory: true)
+        let selection = data.appendingPathComponent("remote-codex-folder.json")
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Connect Folder"
+        panel.message = "Choose the private shared folder where your other computer publishes its Codex status."
+        if FileManager.default.fileExists(atPath: selection.path) {
+            let alert = NSAlert()
+            alert.messageText = "A Codex host folder is connected."
+            alert.addButton(withTitle: "Choose Another Folder…")
+            alert.addButton(withTitle: "Disconnect")
+            alert.addButton(withTitle: "Cancel")
+            switch alert.runModal() {
+            case .alertFirstButtonReturn: break
+            case .alertSecondButtonReturn:
+                do { try FileManager.default.removeItem(at: selection) }
+                catch { NSAlert(error: error).runModal() }
+                return
+            default: return
+            }
+        }
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        do {
+            try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            let bytes = try JSONEncoder().encode(["folder": folder.resolvingSymlinksInPath().path])
+            let temp = data.appendingPathComponent(".host-folder-" + UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: temp) }
+            guard FileManager.default.createFile(atPath: temp.path, contents: bytes,
+                                                  attributes: [.posixPermissions: 0o600]) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            guard rename(temp.path, selection.path) == 0 else { throw POSIXError(.EIO) }
+        } catch { NSAlert(error: error).runModal() }
+    }
+    #endif
 
     @objc func openLocalData() {
         guard startupModeError == nil else { return }

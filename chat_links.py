@@ -37,7 +37,7 @@ def chat_url(session):
         raise UnsupportedChatLink("This Claude session could not be matched to an existing desktop chat.")
     try:
         parsed = urlsplit(value)
-        query = parse_qs(parsed.query, strict_parsing=True, keep_blank_values=True)
+        query = parse_qs(parsed.query, strict_parsing=True, keep_blank_values=True) if parsed.query else {}
     except ValueError:
         raise UnsupportedChatLink("The Claude conversation link is invalid.") from None
     if (parsed.scheme == "claude" and parsed.netloc == "code" and _CLAUDE_PROJECT.fullmatch(parsed.path)

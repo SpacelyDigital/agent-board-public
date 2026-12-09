@@ -22,7 +22,7 @@ final class NativeLaunchLease {
     private let identity: (dev_t, ino_t)
     private let name: String
     private let instance: String
-    private static let maxChatStatusBytes = 65_536
+    private static let maxChatStatusBytes = 8_388_608
 
     private static func privateFile(_ value: stat, limit: Int64) -> Bool {
         value.st_mode & S_IFMT == S_IFREG && value.st_mode & 0o7777 == 0o600
@@ -165,7 +165,7 @@ final class NativeLaunchLease {
     }
 
     func writeStatus(_ provider: DesktopStatusProvider, chats: [[String: String]], observedAt: TimeInterval, publishEmpty: Bool = false, weekly: ClaudeChatStatus.WeeklyUsage? = nil) throws {
-        guard descriptor >= 0, chats.count <= 64, observedAt.isFinite, observedAt > 0,
+        guard descriptor >= 0, chats.count <= ClaudeChatStatus.desktopRowLimit, observedAt.isFinite, observedAt > 0,
               Self.markerMatchesDescriptor(descriptor, directory: directory, name: name, path: path) else {
             throw CollectorRuntime.RuntimeError.unavailable
         }

@@ -4,6 +4,66 @@ import Foundation
 @main
 struct ClaudeChatStatusProof {
     #if AGENT_BOARD_DIRECT
+    static func checkProjectIndexSchedule() {
+        typealias Samples = DesktopChatAccessibilityReader.ProjectIndexWindowSamples<String>
+        var schedule = Samples()
+        var now = 0.0
+        var budget = 1
+        var attempts = [String]()
+        var current = ["a": "first-account-project", "b": "project-b", "c": "project-c"]
+        var visible: Set<String> = ["a", "b", "c"]
+        var failRefresh = Set<String>()
+        var scanRows = [String: [String]]()
+
+        func scan(_ windows: [String]) -> Set<String> {
+            Set(schedule.scan(windows: windows, now: { now }, mayRefresh: { budget > 0 }, refresh: { key in
+                budget -= 1
+                attempts.append(key)
+                guard let identity = current[key], visible.contains(key), !failRefresh.contains(key) else { return nil }
+                let rows = (scanRows[key] ?? [identity]).map { ["id": $0] }
+                return .init(identity: identity, rows: rows)
+            }, beginVerification: {}, revalidate: { key, identity in
+                visible.contains(key) && current[key] == identity
+            }).compactMap { $0["id"] })
+        }
+
+        precondition(scan(["a", "b", "c"]) == ["first-account-project"])
+        budget = 1
+        now = 2
+        precondition(scan(["c", "a", "b"]) == ["first-account-project", "project-b"])
+        budget = 1
+        now = 4
+        precondition(scan(["b", "c", "a"]) == ["first-account-project", "project-b", "project-c"])
+        precondition(attempts == ["a", "b", "c"], "Changing focus must not starve an unrefreshed window")
+
+        current["a"] = "different-account-project"
+        visible.remove("b")
+        now = 4.5
+        precondition(scan(["b", "a", "c"]) == ["project-c"], "Route changes and minimized windows invalidate leases")
+        budget = 1
+        precondition(scan(["b", "a", "c"]) == ["different-account-project", "project-c"])
+        precondition(scan(["a", "b"]) == ["different-account-project"], "Closed windows lose their leases immediately")
+
+        budget = 2
+        scanRows["a"] = ["first-row", "second-row"]
+        precondition(scan(["a", "b"]) == ["first-row", "second-row"])
+        now = 6
+        budget = 2
+        scanRows["a"] = ["second-row"]
+        precondition(scan(["a", "b"]) == ["second-row"], "A verified partial refresh does not extend rows it did not observe")
+
+        now = 11.9
+        precondition(scan(["a"]) == ["second-row"])
+        now = 12.01
+        precondition(scan(["a"]).isEmpty, "Continuing to verify the window identity does not renew its status lease")
+
+        budget = 1
+        precondition(scan(["a"]) == ["second-row"])
+        budget = 1
+        failRefresh.insert("a")
+        precondition(scan(["a"]).isEmpty, "An invalid inspected window must not fall back to its old lease")
+    }
+
     /// Exercise the production two-stage schedule against disposable windows, with
     /// deterministic costs and a clock. It never enumerates running applications.
     static func checkWindowSchedule() {
@@ -116,6 +176,9 @@ struct ClaudeChatStatusProof {
 
     static func main() {
         #if AGENT_BOARD_DIRECT
+        checkProjectIndexSchedule()
+        #endif
+        #if AGENT_BOARD_DIRECT
         let chip = "Usage: Weekly · all models: 91%, Resets Thu 5:00 AM, Compacts automatically"
         precondition(ClaudeChatStatus.WeeklyUsage.parse(chip, at: 1)?.usedPercent == 91)
         precondition(ClaudeChatStatus.WeeklyUsage.parse(chip, at: 1)?.resetLabel == "Resets Thu 5:00 AM")
@@ -168,9 +231,12 @@ struct ClaudeChatStatusProof {
         let indexURL = URL(string: indexProject + "?thread=cmsg_example01")!
         precondition(ClaudeChatStatus.projectChannel(from: URL(string: indexProject)!) == "chan_example01")
         precondition(ClaudeChatStatus.projectChannel(from: indexURL) == "chan_example01")
+        precondition(ClaudeChatStatus.sidebarID(from: URL(string: indexProject)!) == "project:chan_example01")
+        precondition(ClaudeChatStatus.sidebarID(from: indexURL) == "project:chan_example01:thread:cmsg_example01")
         for unknown in [indexProject + "?other=x", indexProject + "?thread=cmsg_example01&other=x",
                         indexProject + "#extra", "about:blank", "https://elsewhere.example/code/project/chan_example01"] {
             precondition(ClaudeChatStatus.projectChannel(from: URL(string: unknown)!) == nil)
+            precondition(ClaudeChatStatus.sidebarID(from: URL(string: unknown)!) == nil)
         }
         let indexID = ClaudeChatStatus.projectThreadID(from: indexURL)!
         let waiting = ["id": indexID, "title": "Fictional task", "status": "index_needs_input"]
@@ -180,7 +246,46 @@ struct ClaudeChatStatusProof {
         precondition(ClaudeChatStatus.mergeProjectIndex([waiting, other], with: [opened]) == [waiting, other])
         precondition(ClaudeChatStatus.mergeProjectIndex([waiting, other], with: [working]) == [working, other])
         precondition(ClaudeChatStatus.mergeProjectIndex([waiting], with: []) == [waiting])
+        var visible = Set(["known"]), pressed = [String]()
+        let advertised = ["known", UUID().uuidString, UUID().uuidString]
+        func enroll(_ projects: [String]) -> DesktopChatAccessibilityReader.WatchResult {
+            DesktopChatAccessibilityReader.watch(projects, safe: { true }, presence: { visible.contains($0) ? .confirmed : .absent }) {
+                pressed.append($0); visible.insert($0); return true
+            }
+        }
+        let firstBatch = enroll(advertised)
+        precondition(firstBatch.opened == 2 && firstBatch.preexisting == 1 && !firstBatch.interrupted)
+        precondition(enroll(advertised).opened == 0 && pressed == Array(advertised.dropFirst()))
+        visible.remove(advertised[1]) // A user-closed window stays closed until another gesture.
+        let later = advertised + [UUID().uuidString]
+        precondition(!visible.contains(advertised[1]) && enroll(later).opened == 2)
+        var hasInput = false
+        let interrupted = DesktopChatAccessibilityReader.watch(later, safe: { !hasInput }, presence: { _ in .absent }) { _ in
+            hasInput = true; return true
+        }
+        precondition(interrupted.interrupted && interrupted.opened == 1)
+        let unknown = DesktopChatAccessibilityReader.watch(later, safe: { true }, presence: { _ in .unconfirmed }) { _ in
+            preconditionFailure("Incomplete window lists never authorize another window")
+        }
+        precondition(unknown.unconfirmed == later.count && !unknown.interrupted && unknown.opened == 0)
         checkWindowSchedule()
+        var sidebar = DesktopChatAccessibilityReader.SidebarSchedule()
+        let front = "focused", detached = "detached", library = "library"
+        precondition(sidebar.order([front, library]).first == front)
+        sidebar.begin(front)
+        // Changing focus between polls can't keep the new library window out.
+        precondition(sidebar.order([front, library]).first == library)
+        sidebar.begin(library)
+        precondition(sidebar.order([library, front, detached]).first == detached)
+        sidebar.begin(detached)
+        precondition(sidebar.order([library, detached, front]).first == front)
+        let firstPage = sidebar.start(library, count: 810)
+        sidebar.finish(library, start: firstPage, inspected: 400, count: 810)
+        precondition(sidebar.start(library, count: 811) == 400)
+        sidebar.finish(library, start: 400, inspected: 400, count: 811)
+        precondition(sidebar.start(library, count: 811) == 800)
+        _ = sidebar.order([detached])
+        precondition(sidebar.start(library, count: 811) == 0)
         // Python validates code points and the serialized receipt has a byte limit.
         // Combining marks all belong to one Swift Character and must still be bounded.
         let combining = "A" + String(repeating: "\u{301}", count: 100_000)

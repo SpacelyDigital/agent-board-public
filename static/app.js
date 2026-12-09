@@ -819,7 +819,7 @@
     const list = elements["sidebar-list"];
     section.hidden = !rows.length && !section.open;
     setText(elements["sidebar-count"], rows.length);
-    const captureAges = rows.filter(row => row.source_kind === "remote_codex_catalog").map(row => elapsed(row.captured_at));
+    const captureAges = rows.filter(row => ["remote_codex_catalog", "remote_codex_host"].includes(row.source_kind)).map(row => elapsed(row.captured_at));
     const signature = section.open ? JSON.stringify([rows, captureAges]) : "";
     if (list.dataset.version === signature) return;
     list.dataset.version = signature;
@@ -830,9 +830,10 @@
     for (const row of rows) {
       const name = providerNames[row.provider];
       const li = make("li");
-      const kind = row.source_kind === "remote_codex_catalog" ? "Remote catalog" :
-        row.source_kind === "visible_project" ? "Project thread" : "";
-      const captured = row.source_kind === "remote_codex_catalog" ? `Captured ${elapsed(row.captured_at)} ago` : "";
+      const kind = row.source_kind === "remote_codex_host" ? row.host_label : row.source_kind === "remote_codex_catalog" ? "Remote catalog" :
+        row.source_kind === "visible_project" ? "Project thread" :
+        row.source_kind === "project_shortcut" ? "Project" : "";
+      const captured = ["remote_codex_catalog", "remote_codex_host"].includes(row.source_kind) ? `Captured ${elapsed(row.captured_at)} ago` : "";
       const meta = [name, kind, captured, row.saved ? "In Saved" : ""].filter(Boolean).join(" · ");
       li.append(make("h3", "session-title", row.title), make("span", "saved-meta", meta));
       if (nativeBoard && row.can_open) {

@@ -57,7 +57,7 @@ def verify_direct_reader_exclusions(helper_executable):
     for module in table:
         if module.split(".", 1)[0] in RETIRED_ACCOUNT_MODULES:
             raise ValueError("An account or provider command reader entered the local collector: " + module)
-    if not {"server", "claude_source", "codex_source", "remote_codex_catalog"} <= set(table):
+    if not {"server", "claude_source", "codex_source", "remote_codex_catalog", "codex_host_reader", "codex_host_presence"} <= set(table):
         raise ValueError("The direct collector is missing a required local source.")
 
 

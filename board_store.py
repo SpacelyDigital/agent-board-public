@@ -1061,14 +1061,18 @@ class BoardStore:
         pairs = tuple(sorted(set(keys)))
         if not pairs:
             return set()
-        slots = ",".join("(?,?)" for _ in pairs)
-        args = [value for pair in pairs for value in pair]
+        result = set()
         with self.connect() as db:
-            return {tuple(row) for row in db.execute(f"""SELECT provider,id FROM desktop_visits
-                WHERE (provider,id) IN ({slots})
-                UNION SELECT provider,id FROM sessions WHERE (provider,id) IN ({slots})
-                AND CASE WHEN json_valid(extra) THEN COALESCE(json_extract(extra,'$.legacy_identity_unverified'),0)=0
-                    ELSE 0 END""", args * 2)}
+            for offset in range(0, len(pairs), 200):
+                batch = pairs[offset:offset + 200]
+                slots = ",".join("(?,?)" for _ in batch)
+                args = [value for pair in batch for value in pair]
+                result.update(tuple(row) for row in db.execute(f"""SELECT provider,id FROM desktop_visits
+                    WHERE (provider,id) IN ({slots})
+                    UNION SELECT provider,id FROM sessions WHERE (provider,id) IN ({slots})
+                    AND CASE WHEN json_valid(extra) THEN COALESCE(json_extract(extra,'$.legacy_identity_unverified'),0)=0
+                        ELSE 0 END""", args * 2))
+        return result
 
     @staticmethod
     def _saved_project_alias_titles(db, page):

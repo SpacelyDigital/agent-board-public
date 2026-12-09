@@ -138,9 +138,12 @@ class Monitor:
                 raise ValueError("Sample data requires a regular private directory.")
         self.store = BoardStore(board_directory / "board.sqlite3")
         self.remote_catalog = None
+        self.host_reader = None
         if not (sandbox or sample_mode or store_profile):
             from remote_codex_catalog import RemoteCodexCatalog
+            from codex_host_reader import CodexHostReader
             self.remote_catalog = RemoteCodexCatalog(board_directory)
+            self.host_reader = CodexHostReader(board_directory)
         self.sandbox = sandbox
         self.store_profile = store_profile
         self.sample_mode = sample_mode
@@ -475,6 +478,8 @@ class Monitor:
                 yield "local-" + ident, partial(self.run_source, source, False)
             for provider, source in self.desktop_chat_sources.items():
                 yield "chat-" + provider, partial(self.run_source, source, True)
+        if self.host_reader is not None:
+            yield "remote-codex-host", self.run_codex_host
         yield "usage-collector", self.run_usage
         yield "claude-project-collector", self.run_projects
 
@@ -484,6 +489,11 @@ class Monitor:
             self._refresh_source(source, desktop)
             self._refresh_result("status", True)
             self.stop.wait(max(0, self.interval - (time.monotonic() - started)))
+
+    def run_codex_host(self):
+        while not self.stop.is_set():
+            self.host_reader.refresh()
+            self.stop.wait(2)
 
     def run_usage(self):
         if self.usage_source is None:
@@ -780,6 +790,26 @@ class Monitor:
                         additional = [row for row in remote_rows if row["id"] not in local]
                         if additional:
                             snapshot.setdefault("sidebar_chats", []).extend(additional)
+                if self.host_reader is not None:
+                    remote_rows, health = self.host_reader.rows(now)
+                    if health:
+                        snapshot["sources"].append(health)
+                    if remote_rows:
+                        local = set()
+                        for start in range(0,len(remote_rows),500):
+                            local.update(self.store.session_ids("codex", (row["id"] for row in remote_rows[start:start+500])))
+                        shared_ids = {row["id"] for row in remote_rows}
+                        listed = [row for row in snapshot.get("sidebar_chats", [])
+                                  if row["provider"] != "codex" or row["id"] not in shared_ids]
+                        for row in remote_rows:
+                            if row["id"] in local:
+                                continue
+                            if row.get("status") == "cooking":
+                                snapshot["sessions"].append(row)
+                                snapshot["counts"]["cooking"] += 1
+                            else:
+                                listed.append(row)
+                        snapshot["sidebar_chats"] = listed
             with self.usage_lock:
                 snapshot["usage"] = copy.deepcopy(self.usage)
             view = self.desktop_views.get("claude")
@@ -1390,8 +1420,8 @@ class DesktopChatSource:
 
     MAX_AGE = 12
     EMPTY_MAX_AGE = 75
-    MAX_BYTES = 65_536
-    MAX_CHATS = 64
+    MAX_BYTES = 8_388_608
+    MAX_CHATS = 4096
     DIAGNOSTIC_FLAGS = {"deadline_reached", "request_limit_reached"}
     DIAGNOSTIC_COUNTS = {
         "apps", "windows", "visible_windows", "web_areas", "page_urls", "shell_urls",
@@ -1479,13 +1509,14 @@ class DesktopChatSource:
                 if not self.visible_only or not saved_desktop_identity(self.provider, key):
                     raise ValueError("Invalid sidebar chat.")
                 title = " ".join(title.split())
-                if not title or (ident.startswith("project:") and ":thread:" not in ident):
+                if not title:
                     raise ValueError("Invalid sidebar chat.")
                 chats[ident] = (title, status)
                 continue
             if (self.provider == "claude" and re.fullmatch(
                     r"project:chan_[A-Za-z0-9_]{6,120}:thread:cmsg_[A-Za-z0-9_]{6,120}", ident)):
-                index_state = self.visible_only and status in ("index_working", "index_needs_input", "index_idle", "index_resolved")
+                index_state = self.visible_only and status in ("index_working", "index_needs_input", "index_ready",
+                                                               "index_idle", "index_resolved", "index_unconfirmed")
                 if (not index_state and status not in ("cooking", "open")) or len(title) > 160:
                     raise ValueError("Invalid desktop project thread.")
                 chats[ident] = (" ".join(title.split()) or "Claude project thread", status)
@@ -1522,8 +1553,10 @@ class DesktopChatSource:
                      and observed - self.observed_at <= self.MAX_AGE else {})
             indexed = {ident: (title, state) for ident, (title, state) in chats.items() if state.startswith("index_")}
             consecutive = self.available and self.observed_at is not None and observed - self.observed_at <= self.MAX_AGE
-            announced_waits = {ident for ident, (_, state) in indexed.items() if state == "index_needs_input"
-                               and consecutive and (ident in self.announced_waits or self.indexed.get(ident, (None, None))[1] == "index_working")}
+            announced_waits = {ident for ident, (_, state) in indexed.items()
+                               if state in ("index_needs_input", "index_ready") and consecutive
+                               and (self.indexed.get(ident, (None, None))[1] == "index_working"
+                                    or ident in self.announced_waits and self.indexed.get(ident, (None, None))[1] == state)}
             observations, cooking, idle, listed = [], {}, {}, {}
             for ident, (title, state) in chats.items():
                 if state == "listed":
@@ -1531,6 +1564,8 @@ class DesktopChatSource:
                     listed[key] = title
                     continue
                 if ident in indexed:
+                    if state in ("index_idle", "index_resolved", "index_unconfirmed"):
+                        listed[ident] = title
                     continue
                 if ident.startswith("project:"):
                     if self.visible_only:
@@ -1594,10 +1629,11 @@ class DesktopChatSource:
         changes = []
         for ident, (title, state) in indexed.items():
             prior = previous.get("claude:index:" + ident)
-            active = state in ("index_needs_input", "index_working")
+            active = state in ("index_needs_input", "index_working", "index_ready")
             if not active and prior is None:
                 continue
-            status = {"index_working": "cooking", "index_needs_input": "needs_you"}.get(state, "disconnected")
+            status = {"index_working": "cooking", "index_needs_input": "needs_you",
+                      "index_ready": "ready"}.get(state, "disconnected")
             if prior and prior["status"] == status and prior["automatic_title"] == title:
                 continue
             same = prior and prior["status"] == status
@@ -1607,6 +1643,7 @@ class DesktopChatSource:
             generation = prior["turn_id"] if same else str(stamp)
             detail = {"cooking": "Claude lists this project thread as working.",
                       "needs_you": "Claude lists this project thread under Waiting on you.",
+                      "ready": "Claude lists this project thread as ready for review.",
                       "disconnected": "Claude no longer lists this thread as waiting or working."}[status]
             changes.append({"provider": "claude", "id": ident, "title": title, **self.window_fields(ident),
                             "source_kind": "desktop_project_index", "status": status, "event_id": generation,
@@ -1619,7 +1656,7 @@ class DesktopChatSource:
         if not self.available or self.observed_at is None or not 0 <= now - self.observed_at <= self.MAX_AGE:
             return {}
         return {ident: state for ident, (_, state) in self.indexed.items()
-                if state in ("index_working", "index_needs_input")}
+                if state in ("index_working", "index_needs_input", "index_ready")}
 
     def open_chats(self, now):
         if not self.available or self.observed_at is None or not now - self.MAX_AGE <= self.observed_at <= now + 2:
@@ -1656,9 +1693,10 @@ class DesktopChatSource:
 
     def window_fields(self, ident):
         if ident.startswith("project:"):
-            _, channel, _, thread = ident.split(":")
-            return {"source_kind": "visible_project", "can_open": True, "open_label": "Open Claude",
-                    "open_url": "claude://code/project/" + channel + "?thread=" + thread}
+            channel, _, thread = ident.removeprefix("project:").partition(":thread:")
+            url = "claude://code/project/" + channel
+            return {"source_kind": "visible_project" if thread else "project_shortcut", "can_open": True,
+                    "open_label": "Open Claude", "open_url": url + ("?thread=" + thread if thread else "")}
         return {"source_kind": "desktop_chat", **self.link_fields(ident[len(DESKTOP_CHAT_ID_PREFIX):])}
 
     def link_fields(self, ident):
@@ -1682,7 +1720,17 @@ class ClaudeDesktopChatSource(DesktopChatSource):
 
     def health(self):
         health = super().health()
-        if self.available and not (self.cooking or self.idle):
+        listed = {ident for ident in self.listed if ident.startswith("project:") and ":thread:" not in ident}
+        watched = {ident.partition(":thread:")[0] for ident in self.indexed}
+        missing = listed - watched
+        if self.available and missing:
+            count = len(missing)
+            noun = "project has" if count == 1 else "projects have"
+            health.update(coverage_limited=True,
+                          detail=f"{count} listed Claude {noun} no verified thread list. Choose Watch Claude Projects in the Agent Board menu to open available lists.")
+        elif self.available and self.indexed:
+            health["detail"] = "Reading threads from open Claude project overviews. Closed projects can have other threads."
+        elif self.available and not (self.cooking or self.idle or self.listed):
             health.update(waiting_for_chat=True, detail="No open Claude conversation was recognized in the latest check.")
         return health
 
@@ -1700,7 +1748,9 @@ class ChatGPTDesktopChatSource(DesktopChatSource):
 
     def health(self):
         health = super().health()
-        if self.available and not (self.cooking or self.idle):
+        if self.available and self.listed and not (self.cooking or self.idle):
+            health["detail"] = "Reading ChatGPT sidebar links. Open chat windows can also report activity."
+        elif self.available and not (self.cooking or self.idle):
             health.update(waiting_for_chat=True, detail="No regular ChatGPT chat was recognized in the latest check.")
         return health
 

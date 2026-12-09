@@ -2,6 +2,20 @@
 
 Agent Board shows which coding chats are working, waiting for input or ready to review. Open returns to the original chat. Reviewed keeps a local history and leaves the source chat intact.
 
+## Automatically monitor a remote Codex host
+
+The direct Mac edition can monitor **one** other computer through a private folder already synced or mounted on both devices. The free-standing companion, `codex_host_presence.py`, uses Python 3.9 or later and the standard library. Download the companion from the same Agent Board source release on the computer that runs Codex. Start it there with the host-side path of a dedicated shared folder. For example, on Windows:
+
+```powershell
+py -3 codex_host_presence.py --shared-folder "D:\Private Sync\Agent Board" --host-label Workstation
+```
+
+On the Mac, choose **Agent Board > Connect a Codex Host Folder…** and select the Mac's copy of that folder. Leave the companion running. It polls every five seconds by default and publishes new root chats automatically. Starting the command via your normal login or Task Scheduler workflow keeps the companion available across restarts. Opening that same menu and choosing **Disconnect** stops the Mac reading the feed.
+
+A healthy host with Codex's paginated turn index can show recent, explicitly active turns under **Cooking**. The remaining identities appear under **Chats in app catalogs**, with the host name and latest reading time. The publisher sends a heartbeat at least every 20 seconds. After 60 seconds without an update the Mac clears remote Cooking. After seven days it drops the stale reading entirely. There are no remote completion notifications or direct links. Shared-folder transport is supplied by your own storage or sync service. Timing depends on that service.
+
+Only use a folder accessible to people who should see your chat titles. The fixed file `agent-board-codex-host-v1.json` contains a host label, capture time, IDs, titles and confirmed active-turn start times. The companion opens the Codex index using SQLite read-only mode. It never reads prompts, replies, transcript files, credentials, or provider account services. The publisher traverses up to 4,096 eligible root chats per stable SQLite snapshot, excluding archived and child threads; larger inventories report the explicit limit. A missing or unsupported turn projection can still supply titles from a healthy thread index. The Store edition does not include this feature.
+
 ## Remote Codex chats in the direct edition
 
 **Chats in app catalogs** can also display a recent remote Codex inventory captured by the Codex desktop app. To refresh it from a Codex desktop task, use the desktop `list_threads` action with `mode: recent` and `limit: 50`. Import the returned version 4 JSON object with its original capture time. The importer accepts the object on standard input and writes only remote Codex thread IDs, titles, and the capture time to the current user’s private Agent Board data directory. A later capture replaces the earlier one. The recent list covers up to 50 entries across providers and hosts, plus pinned chats.
@@ -14,7 +28,7 @@ The board picks up the local import on its next refresh and drops it after seven
 
 ## Editions
 
-The direct Mac edition monitors local Codex and Claude Code sessions. With Accessibility access, it also reads status from supported Claude and ChatGPT desktop windows and can display Claude’s weekly all-models allowance beside Codex usage. Enable **List chats from the selected apps’ sidebars** in Setup and Permissions to see discovered chats. An open Claude project’s Threads list can confirm which threads are Working or Waiting on you. Claude’s **Open in new window** action lets you leave that list open while working elsewhere. Previously observed project threads are available under **Saved on this Mac**.
+The direct Mac edition monitors local Codex and Claude Code sessions. With Accessibility access, it also reads status from supported Claude and ChatGPT desktop windows and can display Claude’s weekly all-models allowance beside Codex usage. Enable **List chats from the selected apps’ sidebars** in Setup and Permissions to see discovered chats. An open Claude project’s Threads list can confirm which threads are Working or Waiting on you. Choose **Agent Board > Watch Claude Projects…** to open separate Claude windows for verified projects from the sidebar. Leave their Threads lists open while working elsewhere. Closing a window stops observing its index. Run the action again to include projects you add later. Previously observed project threads are available under **Saved on this Mac**.
 
 The coding-only edition uses read-only grants for the selected coding-session folders. Both editions run on Apple silicon with macOS 13 or later. For the separate downloads, see [Direct build 110](https://github.com/SpacelyDigital/agent-board-public/releases/tag/full-0.2.5-build110-candidate) and [Coding-only preview 111](https://github.com/SpacelyDigital/agent-board-public/releases/tag/coding-only-0.2.5-build111-preview).
 
