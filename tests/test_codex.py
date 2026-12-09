@@ -223,6 +223,7 @@ class CodexSourceTests(unittest.TestCase):
             old.append(path)
         return active, old
 
+    @patch("codex_source.LIVE_COLD_SEARCH_BYTES", 0)
     @patch("codex_source.LIVE_SUFFIX_BYTES", 4096)
     @patch("claude_source.TRANSCRIPT_POLL_SECONDS", 10)
     @patch("claude_source.TRANSCRIPT_POLL_BYTES", 8192)
@@ -386,6 +387,7 @@ class CodexSourceTests(unittest.TestCase):
         self.assertGreaterEqual(remaining, 1024)
         self.assertTrue(any(self.source._cursors[path].offset > 0 for path in old))
 
+    @patch("codex_source.LIVE_COLD_SEARCH_BYTES", 0)
     @patch("codex_source.LIVE_SUFFIX_BYTES", 4096)
     @patch("claude_source.TRANSCRIPT_POLL_SECONDS", 10)
     @patch("claude_source.TRANSCRIPT_POLL_BYTES", 8192)
@@ -438,6 +440,7 @@ class CodexSourceTests(unittest.TestCase):
                 self.assertEqual(len(set(budgets)), 1)
         self.assertTrue(all(self.source._cursors[path].offset > 0 for path in old))
 
+    @patch("codex_source.LIVE_COLD_SEARCH_BYTES", 0)
     @patch("codex_source.LIVE_SUFFIX_BYTES", 4096)
     def test_concurrent_over_budget_histories_report_limited_then_recover_exact_replies(self):
         paths = [self.thread(f"private-fixture-{index}") for index in range(2)]

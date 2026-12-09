@@ -30,6 +30,10 @@ def _require_source(path, root, directory=False):
         if not (stat.S_ISDIR(mode) if directory else stat.S_ISREG(mode)):
             raise ValueError
         return current
+    except FileNotFoundError as error:
+        # Preserve a missing-component cause only after each preceding
+        # directory passed the same confinement and symlink checks.
+        raise ValueError("The authorized source file is missing.") from error
     except (OSError, ValueError, RuntimeError):
         raise ValueError("The source file is outside its authorized folder or is unavailable.") from None
 

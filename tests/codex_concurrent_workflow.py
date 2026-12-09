@@ -45,6 +45,13 @@ def seed(codex, size):
                 while handle.tell() < size:
                     handle.write(block)
                 handle.write(record("event_msg", type="task_started", turn_id=ident))
+                # Production turns can contain compaction records larger than
+                # one MiB and predate the most recent two MiB of tool output.
+                if index == 4:
+                    handle.write(record("compacted", replacement_history=[
+                        {"content": "x" * 900} for _ in range(1600)]))
+                    for _ in range(8):
+                        handle.write(block)
             db.execute("INSERT INTO threads VALUES (?,?,?,?,?,0,'user',NULL)",
                        (ident, str(path), int(time.time()), "Concurrent fixture " + str(index), "/fixture"))
             paths[ident] = path
@@ -103,6 +110,8 @@ def exercise(args, report):
             last = None
             polls = 0
             stable = 0
+            warmed = False
+            growing_polls = 0
             end = time.monotonic() + args.timeout
             with collector(runnable, root, data, codex, claude, args.interval) as (process, request):
                 while time.monotonic() < end:
@@ -122,6 +131,14 @@ def exercise(args, report):
                     last = stamp
                     polls += 1
                     rows = {row["id"]: row for row in state["sessions"]}
+                    if not warmed and set(rows) == set(paths) - {active[-1]} and polls <= 12:
+                        # The first launch can omit unconfirmed chats that
+                        # predate activation until it has a working observation.
+                        growing_keys = list(rows) if phase == "growing" else [active[0]]
+                        if any(rows[key]["status"] != "cooking" for key in growing_keys):
+                            raise AssertionError("Another growing chat disappeared during cold discovery")
+                        append(paths[active[-1]], record("turn_context", progress=polls))
+                        continue
                     if set(rows) != set(paths):
                         raise AssertionError("A completed Codex scan did not expose all five fixture chats")
                     status = {key: row["status"] for key, row in rows.items()}
@@ -129,7 +146,21 @@ def exercise(args, report):
                     report["polls"].append({"phase": phase, "number": polls,
                                             "states": [status[key] for key in paths],
                                             "eligible_count": len(eligible)})
-                    growing = phase == "growing" and polls <= 9
+                    # A cold collector may need several bounded scans before
+                    # the long final chat obtains its first live proof.
+                    if not warmed:
+                        if status[active[-1]] != "cooking":
+                            if polls > 12 or status[active[-1]] != "disconnected" or active[-1] in eligible:
+                                raise AssertionError("Cold long-running turn failed to obtain verified Cooking")
+                            others = [i for i in paths if i != active[-1]] if phase == "growing" else [active[0]]
+                            if any(status[i] != "cooking" for i in others):
+                                raise AssertionError("Another working chat disappeared during cold recovery")
+                            append(paths[active[-1]], record("response_item", type="function_call",
+                                                           name="fixture_step", call_id="warming"))
+                            continue
+                        warmed = True
+                    growing_polls += 1
+                    growing = phase == "growing" and growing_polls <= 9
                     continuing = list(paths) if growing else active
                     for key in continuing:
                         if status[key] != "cooking" or rows[key].get("source_unavailable") or rows[key].get("history_checking"):
@@ -155,7 +186,7 @@ def exercise(args, report):
                     step_number += 1
                     for key in continuing:
                         append(paths[key], progress)
-                    if growing and polls == 9:
+                    if growing and growing_polls == 9:
                         append(paths[done], record("event_msg", type="task_complete", turn_id=done))
                         append(paths[interrupted], record("event_msg", type="turn_aborted", turn_id=interrupted))
                         replacement = paths[replaced].with_suffix(".new")

@@ -24,7 +24,7 @@ from typing import Any
 from types import SimpleNamespace
 
 from source_access import require_source_path, require_source_directory, source_glob
-from claude_source import (_TranscriptBudget, _TranscriptCursor, _transcript_object,
+from claude_source import (_ProjectedJSONRecord, _TranscriptBudget, _TranscriptCursor, _transcript_object,
                            _transcript_constant, _transcript_float, _transcript_coverage, TRANSCRIPT_MAX_BUFFER_BYTES,
                            TRANSCRIPT_RECORD_BYTES, TRANSCRIPT_READ_CHUNK)
 from local_quota import parse_codex_credits
@@ -39,6 +39,8 @@ LIVE_SUFFIX_BYTES = 2 * 1024 * 1024
 LIVE_SUFFIX_SECONDS = .035
 LIVE_POLL_BYTES = 24 * 1024 * 1024
 LIVE_PROBE_BYTES = 16 * 1024
+LIVE_COLD_SEARCH_BYTES = 4 * 1024 * 1024
+LIVE_COLD_CACHE_LIMIT = 16
 LIVE_DEFER_SECONDS = 8.0
 # Reserve a small part of each existing poll budget for older histories. Recent
 # appends still get work on every poll, without starving cold history indexing.
@@ -280,6 +282,7 @@ def _private_index_snapshot(root):
                 os.close(descriptor)
 
 
+_MISSING_ROLLOUT = "The local history file listed by the Codex index is missing."
 _START = {"task_started", "turn_started"}
 _COMPLETE = {"task_complete", "turn_complete", "turn_completed"}
 _STOPPED = {"turn_aborted", "task_aborted", "turn_cancelled", "task_cancelled", "turn_failed", "task_failed"}
@@ -573,6 +576,166 @@ class _LiveBudget:
         return os.pread(descriptor, size, offset)
 
 
+@dataclass
+class _ColdLiveTurn:
+    """Resume a cold turn search without retaining provider records between polls."""
+
+    expected: tuple | None = None
+    head: bytes = b""
+    head_size: int = 0
+    search: int = 0
+    start: int | None = None
+    offset: int = 0
+    digest: Any = None
+    state: _FileState | None = None
+    record: Any = None
+    rejected: bool = False
+    started: bool = False
+
+    @property
+    def buffer_size(self):
+        return self.record.buffer_size if self.record else 0
+
+    def advance(self, path, expected, identifier, budget):
+        signature = _TranscriptCursor.signature(expected)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            if _TranscriptCursor.signature(os.fstat(fd)) != signature:
+                return None
+            if self.expected != signature:
+                old = self.expected
+                if (not old or self.rejected or old[:2] != signature[:2]
+                        or signature[2] <= old[2]):
+                    self.__init__()
+                    self.search = signature[2]
+                self.expected = signature
+            if self.rejected:
+                return None
+            if not self.head:
+                size = min(signature[2], LIVE_PROBE_BYTES)
+                head = budget.read(fd, size, 0)
+                while b"\n" not in head and size < min(signature[2], MAX_RECORD_BYTES):
+                    added = min(size, signature[2] - size, MAX_RECORD_BYTES - size)
+                    head += budget.read(fd, added, size)
+                    size += added
+                raw, nl, _ = head.partition(b"\n")
+                if not nl:
+                    raise ValueError("Incomplete canonical metadata")
+                state = _FileState()
+                meta = _live_record(raw)
+                if (not state.consume_event(meta) or state.metadata.get("id") != identifier
+                        or _is_subagent(state.metadata)):
+                    raise ValueError("Canonical metadata did not confirm the indexed chat")
+                self.head = hashlib.sha256(raw).digest()
+                self.head_size = len(raw) + 1
+                self.state = state
+            # Only recent, indexed chats reach this fallback. Search a bounded
+            # chunk per turn on this poll. A start-shaped substring is only a
+            # scheduling hint; forward validation must confirm the JSON event.
+            search_allowance = min(LIVE_COLD_SEARCH_BYTES, budget.remaining)
+            while self.start is None and search_allowance > 0:
+                end = self.search
+                start = max(0, end - min(TRANSCRIPT_READ_CHUNK * 4, search_allowance))
+                search_allowance -= end - start
+                if start == end or (start and end - start <= 16):
+                    raise TimeoutError()
+                block = budget.read(fd, end - start, start)
+                positions = [index for token in (b'"task_started"', b'"turn_started"')
+                             if (index := block.rfind(token)) >= 0]
+                if positions:
+                    # Find the start of the physical JSONL record even when
+                    # the token fell across two adjacent search blocks.
+                    self.start = start + block.rfind(b"\n", 0, max(positions)) + 1
+                    if self.start == start and start:
+                        before = budget.read(fd, min(start, MAX_RECORD_BYTES), max(0, start - MAX_RECORD_BYTES))
+                        newline = before.rfind(b"\n")
+                        if newline < 0 and start > len(before):
+                            self.start = None
+                            self.search = max(0, start - 16)
+                            return None
+                        self.start = start - len(before) + newline + 1
+                    self.offset = self.start
+                    self.digest = hashlib.sha256()
+                else:
+                    if start == 0:
+                        self.rejected = True
+                        return None
+                    self.search = start + 16
+            if self.start is None:
+                return None
+            while self.offset < signature[2]:
+                length = min(TRANSCRIPT_READ_CHUNK, budget.remaining, signature[2] - self.offset)
+                if length == 0:
+                    raise TimeoutError()
+                chunk = budget.read(fd, length, self.offset)
+                if len(chunk) != length:
+                    return None
+                cursor = 0
+                while cursor < len(chunk) and time.monotonic() < budget.deadline:
+                    newline = chunk.find(b"\n", cursor)
+                    end = len(chunk) if newline < 0 else newline
+                    data = chunk[cursor:end]
+                    if self.record is not None or newline < 0 or len(data) > TRANSCRIPT_RECORD_BYTES:
+                        if self.record is None:
+                            self.record = _ProjectedJSONRecord(_CODEX_RECORD_FIELDS)
+                        used = self.record.feed(data, budget.deadline)
+                        cursor += used
+                        if used < len(data) or newline < 0:
+                            break
+                        event = self.record.finish()
+                        self.record = None
+                    else:
+                        event = _live_record(data) if data.strip() else None
+                        cursor = end
+                    cursor += 1
+                    if event is not None:
+                        if not self.started:
+                            payload = event.get("payload") if isinstance(event, dict) else None
+                            if (not isinstance(payload, dict) or event.get("type") != "event_msg"
+                                    or payload.get("type") not in _START):
+                                # Content can mention a start. Only the decoded
+                                # lifecycle event is allowed to anchor the turn.
+                                self.search = self.start
+                                self.start = None
+                                self.digest = None
+                                return None
+                            self.started = True
+                        if not self.state.consume_event(event) or (self.started and not self.state.turn_id
+                                and self.state.status == "cooking"):
+                            raise ValueError("Unsupported turn record")
+                self.digest.update(chunk[:cursor])
+                self.offset += cursor
+                if cursor < len(chunk):
+                    raise TimeoutError()
+            if self.record is not None or not self.state.turn_id or self.digest is None:
+                return None
+            if self.state.status != "cooking":
+                self.rejected = True
+                return None
+            if budget.remaining < self.offset - self.start + self.head_size:
+                raise TimeoutError()
+            # Parsing spanned multiple provider revisions. Require exact byte
+            # equality of this whole turn on the final snapshot. A replacement
+            # or append combined with an in-place rewrite gets no authority.
+            verified = hashlib.sha256()
+            for pos in range(self.start, self.offset, TRANSCRIPT_READ_CHUNK):
+                verified.update(budget.read(fd, min(TRANSCRIPT_READ_CHUNK, self.offset - pos), pos))
+            if verified.digest() != self.digest.digest():
+                self.__init__()
+                return None
+            header = budget.read(fd, self.head_size, 0).partition(b"\n")
+            if not header[1] or hashlib.sha256(header[0]).digest() != self.head:
+                self.__init__()
+                return None
+            return _live_receipt(path, fd, signature, self.head, self.start, self.digest.copy(), copy.deepcopy(self.state))
+        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):
+            self.rejected = True
+            self.record = None
+            return None
+        finally:
+            os.close(fd)
+
+
 def _live_suffix(path: Path, expected, identifier: str, budget: _LiveBudget,
                  previous: _LiveReceipt | None = None) -> _LiveReceipt | None:
     """Confirm working from a complete recent suffix while the prefix indexes."""
@@ -717,6 +880,7 @@ class CodexSource:
         self._files: dict[Path, _FileState] = {}
         self._cursors: dict[Path, _TranscriptCursor] = {}
         self._live_receipts: dict[Path, _LiveReceipt] = {}
+        self._cold_turns: dict[Path, _ColdLiveTurn] = {}
         self._cursor_tick = 0
         self._scan_rotation = 0
         self.revision_lookup = None
@@ -904,6 +1068,7 @@ class CodexSource:
             state.history_revision = result.get("history_revision")
             if identifier and live_budget and state.history_checking and cursor.phase != "idle":
                 previous = self._live_receipts.get(cache_key)
+                cold = self._cold_turns.get(cache_key)
                 try:
                     # A provider can append while the full-history cursor is
                     # parsing. Verify the current suffix against its own
@@ -912,12 +1077,26 @@ class CodexSource:
                     live = None
                     if os.path.samestat(stat, snapshot) and stat_module.S_ISREG(snapshot.st_mode):
                         stat = snapshot
-                        live = _live_suffix(path, stat, identifier, live_budget, previous)
-                        if live is None:
+                        if cold is None or previous:
+                            live = _live_suffix(path, stat, identifier, live_budget, previous)
+                        if live is None and cold is None:
                             latest = path.lstat()
                             if os.path.samestat(stat, latest) and latest.st_size > stat.st_size:
                                 stat = latest
                                 live = _live_suffix(path, stat, identifier, live_budget, previous)
+                        if live is None and stat.st_size > LIVE_SUFFIX_BYTES:
+                            if cold is None:
+                                # Continue existing cursors before allocating more. Evicting
+                                # a partially parsed large record on each rotation starves it.
+                                if len(self._cold_turns) < LIVE_COLD_CACHE_LIMIT:
+                                    cold = self._cold_turns[cache_key] = _ColdLiveTurn()
+                            if cold:
+                                # All incremental parsers together stay within the
+                                # same bounded metadata-memory allowance. Reserve one
+                                # record for the next advance before adding another.
+                                others = sum(item.buffer_size for item in self._cold_turns.values() if item is not cold)
+                                if others <= TRANSCRIPT_MAX_BUFFER_BYTES - TRANSCRIPT_RECORD_BYTES:
+                                    live = cold.advance(path, stat, identifier, live_budget)
                 except TimeoutError:
                     # A scheduled check can lag other chats by a poll. Carry
                     # only a recent active observation on the same growing
@@ -925,7 +1104,8 @@ class CodexSource:
                     # Ready, and is inapplicable to a known invalid record,
                     # replacement, truncate or equal-length rewrite.
                     signature = _TranscriptCursor.signature(stat)
-                    if (previous and previous.state.metadata.get("id") == identifier
+                    if (previous and (cold is None or cold.state is None or cold.state.status == "cooking")
+                            and previous.state.status == "cooking" and previous.state.metadata.get("id") == identifier
                             and signature[:2] == previous.signature[:2] and signature[2] > previous.signature[2]
                             and time.monotonic() - previous.checked_at < LIVE_DEFER_SECONDS
                             and _TranscriptCursor.signature(path.lstat()) == signature):
@@ -937,14 +1117,19 @@ class CodexSource:
                     live = None
                 if live:
                     self._live_receipts[cache_key] = live
+                    if stat.st_size - live.turn_offset <= MAX_TAIL_BYTES:
+                        self._cold_turns.pop(cache_key, None)
                     state = live.state
                 else:
                     self._live_receipts.pop(cache_key, None)
             elif cursor.phase == "idle":
                 self._live_receipts.pop(cache_key, None)
+                self._cold_turns.pop(cache_key, None)
             self._files[cache_key] = state
             return state, stat.st_mtime, None
-        except (OSError, ValueError):
+        except (OSError, ValueError) as error:
+            if isinstance(error, FileNotFoundError) or isinstance(error.__cause__, FileNotFoundError):
+                return None, 0.0, _MISSING_ROLLOUT
             return None, 0.0, "Codex rollout could not be read."
 
     def _unindexed_paths(self, now: float) -> list[Path]:
@@ -993,7 +1178,7 @@ class CodexSource:
         seen: set[str] = set()
         fallback_positions: dict[str, int] = {}
         indexed_ids = {row["id"] for row in rows}
-        unreadable = 0
+        unreadable = missing = 0
         priority = []
         background = []
         if candidates:
@@ -1050,7 +1235,10 @@ class CodexSource:
             live = live_budget if position < len(priority) or path in self._live_receipts else None
             state, mtime, error = self._read(path, budget, row.get("id"), live)
             if error or state is None:
-                unreadable += 1
+                if error == _MISSING_ROLLOUT:
+                    missing += 1
+                else:
+                    unreadable += 1
                 if row.get("id"):
                     seen.add(row["id"])
                     observations.append(self._observation(row, None, now, 0.0, error))
@@ -1098,21 +1286,29 @@ class CodexSource:
         self._files = {path: state for path, state in self._files.items() if path in candidate_paths}
         self._cursors = {path: state for path, state in self._cursors.items() if path in candidate_paths}
         self._live_receipts = {path: receipt for path, receipt in self._live_receipts.items() if path in candidate_paths}
+        self._cold_turns = {path: turn for path, turn in self._cold_turns.items() if path in candidate_paths}
         available = bool(self.root.exists() and (not database_error or observations))
         if available:
             self._last_good_scan = now
         detail = "Reading local Codex turn events. Approval detection depends on events recorded by this Codex version."
         if not available:
             detail = database_error or "Codex data is not available."
-        elif unreadable:
-            detail = f"Reading local Codex turn events; {unreadable} rollout file(s) could not be read."
+        elif missing or unreadable:
+            issues = []
+            if missing:
+                issues.append(f"{missing} indexed history file is missing" if missing == 1 else
+                              f"{missing} indexed history files are missing")
+            if unreadable:
+                noun = "history file" if unreadable == 1 else "history files"
+                issues.append(f"{unreadable} {noun} could not be read")
+            detail = ". ".join(issue[0].upper() + issue[1:] for issue in issues) + "."
         elif database_error:
             detail = "Reading recent Codex rollouts. " + database_error
         coverage, coverage_detail = _transcript_coverage(
             observations, ((cursor.consumer.file.metadata.get("id") or cursor.consumer.session_id, cursor)
                            for cursor in self._cursors.values()),
             self._thread_limit_reached or self._fallback_limit_reached)
-        if available and unreadable:
+        if available and (missing or unreadable):
             coverage["coverage_limited"] = True
         if coverage_detail and available:
             detail += " " + coverage_detail

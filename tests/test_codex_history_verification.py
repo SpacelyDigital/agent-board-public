@@ -268,6 +268,36 @@ class CodexHistoryVerificationTests(unittest.TestCase):
         self.assertEqual([state[ident] for ident in active], ["cooking", "cooking"])
         self.assertEqual([state[stopped], state[replaced]], ["disconnected", "disconnected"])
 
+    def test_cold_growing_turn_with_compaction_is_verified_and_rewrites_revoke_it(self):
+        padding = {"type": "turn_context", "payload": {"unused": "x" * 61440}}
+        compaction = {"type": "compacted", "payload": {"replacement_history": [
+            {"content": "x" * 900} for _ in range(1600)]}}
+        self.append(*([padding] * 8), self.event("task_started", "long-cold-turn"))
+        self.append(compaction, *([padding] * 65))
+        step = {"type": "token_usage_record", "payload": {"count": 1}}
+        with patch("claude_source.TRANSCRIPT_POLL_BYTES", 256):
+            for _ in range(30):
+                self.append(step)
+                obs = self.scan()
+                if obs.get("codex_live_turn"):
+                    break
+            self.assertEqual(obs["status"], "cooking")
+            self.assertEqual(obs["turn_id"], "long-cold-turn")
+            self.assertFalse(obs["history_verified"])
+            for _ in range(3):
+                self.append(step)
+                self.assertTrue(self.scan().get("codex_live_turn"))
+            # Replace a same-size in-turn lifecycle event and grow the same inode.
+            # The old live proof cannot establish the new turn's state.
+            content = self.path.read_bytes().replace(b'"task_started"', b'"task_aborted"')
+            with self.path.open("r+b") as out:
+                out.write(content)
+            self.append(step)
+            for _ in range(12):
+                obs = self.scan()
+                self.assertFalse(obs.get("codex_live_turn"))
+                self.assertNotEqual(obs["status"], "ready")
+
     def test_append_racing_history_and_suffix_checks_preserves_the_actual_turn(self):
         from claude_source import _TranscriptCursor
         from codex_source import _live_suffix
@@ -377,7 +407,16 @@ class CodexHistoryVerificationTests(unittest.TestCase):
         self.assertTrue(health["coverage_limited"])
         self.assertEqual(len(observations), 1)
         self.assertEqual(observations[0]["status"], "disconnected")
-        self.assertIn("could not be read", observations[0]["detail"])
+        self.assertIn("is missing", observations[0]["detail"])
+        self.assertIn("1 indexed history file is missing", health["detail"])
+        # Existing files that fail the read do not become missing-file claims.
+        copy.rename(self.path)
+        with patch.object(self.source, "_rollout_path", side_effect=PermissionError):
+            rows, health = self.source.scan(self.now, self.now - 3600)
+        self.assertTrue(health["coverage_limited"])
+        self.assertIn("could not be read", health["detail"])
+        self.assertNotIn("missing", health["detail"])
+        self.assertEqual(rows[0]["status"], "disconnected")
 
     def test_missing_canonical_metadata_cannot_certify_an_indexed_chat(self):
         self.path.write_text(json.dumps(self.event("task_complete")) + "\n")
