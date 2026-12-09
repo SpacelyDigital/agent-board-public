@@ -74,9 +74,9 @@ readings stale. Reading a cached file does not confirm the active account or a
 renewed allowance after a scheduled reset. Missing readings stay unavailable;
 the app does not send a prompt to refresh them.
 
-## Direct build 96
+## Direct edition
 
-This build reads local coding-session files and available local usage readings. With explicit permission it can read status controls in supported open Claude Desktop and ChatGPT windows and match them to exact conversation links. Window observations stay in memory and expire. They cannot establish a completed reply on their own. The shipped collector excludes the account, credential and provider-command readers used by earlier releases.
+This build reads local coding-session files and available local usage readings. With explicit permission it can read status controls in supported open Claude Desktop and ChatGPT windows and match them to exact conversation links. Exact conversation identities and titles from open windows can appear in the private Saved archive. Live activity expires and cannot establish a completed reply on its own. With the sidebar option enabled, Agent Board reads visible Claude project thread titles, links and explicit Working or Needs attention controls. It saves these observations to preserve acknowledgements across restarts. Live activity requires a current observation. When Claude desktop monitoring is enabled, the app also reads the weekly all-models allowance from the usage control beside the composer. Only the percentage, reset label and time of observation are passed to the local board. The separate sidebar option reads titles and exact links from the current desktop app navigation. These entries expire and stay out of the Saved archive until their windows are observed. The window and sidebar readers use the same temporary local receipt, which is cleared when monitoring stops. The shipped collector excludes the account, credential and provider-command readers used by earlier releases.
 
 ## Saved conversations in the direct edition
 
@@ -236,3 +236,5 @@ does not unlock features for supporters.
 
 Claude and Codex names and logos belong to their respective owners. Agent Board
 is independent and is not affiliated with Anthropic or OpenAI.
+
+The direct edition can display an explicitly imported Codex desktop recent catalog. The importer stores remote thread IDs, titles and capture time in the private local data folder. It discards summaries, paths, host identifiers and runtime status. The board stops showing the catalog seven days after capture. Removing `remote-codex-catalog.json` from its data folder deletes it.

@@ -115,6 +115,15 @@ struct ClaudeChatStatusProof {
     #endif
 
     static func main() {
+        #if AGENT_BOARD_DIRECT
+        let chip = "Usage: Weekly · all models: 91%, Resets Thu 5:00 AM, Compacts automatically"
+        precondition(ClaudeChatStatus.WeeklyUsage.parse(chip, at: 1)?.usedPercent == 91)
+        precondition(ClaudeChatStatus.WeeklyUsage.parse(chip, at: 1)?.resetLabel == "Resets Thu 5:00 AM")
+        for bad in [chip.replacingOccurrences(of: "all models", with: "Fable"),
+                    chip.replacingOccurrences(of: "91%", with: "101%"), "Weekly 91% used"] {
+            precondition(ClaudeChatStatus.WeeklyUsage.parse(bad, at: 1) == nil)
+        }
+        #endif
         let id = "11111111-1111-4111-8111-111111111111"
         func chatID(_ url: String) -> String? {
             URL(string: url).flatMap(ClaudeChatStatus.chatID(from:))
@@ -155,6 +164,22 @@ struct ClaudeChatStatusProof {
                      "Positive Stop evidence does not require a complete idle scan")
 
         #if AGENT_BOARD_DIRECT
+        let indexProject = "https://claude.ai/epitaxy/project/chan_example01"
+        let indexURL = URL(string: indexProject + "?thread=cmsg_example01")!
+        precondition(ClaudeChatStatus.projectChannel(from: URL(string: indexProject)!) == "chan_example01")
+        precondition(ClaudeChatStatus.projectChannel(from: indexURL) == "chan_example01")
+        for unknown in [indexProject + "?other=x", indexProject + "?thread=cmsg_example01&other=x",
+                        indexProject + "#extra", "about:blank", "https://elsewhere.example/code/project/chan_example01"] {
+            precondition(ClaudeChatStatus.projectChannel(from: URL(string: unknown)!) == nil)
+        }
+        let indexID = ClaudeChatStatus.projectThreadID(from: indexURL)!
+        let waiting = ["id": indexID, "title": "Fictional task", "status": "index_needs_input"]
+        let opened = ["id": indexID, "title": "", "status": "open"]
+        let working = ["id": indexID, "title": "Live task", "status": "cooking"]
+        let other = ["id": "project:chan_another0:thread:cmsg_another0", "title": "Separate work", "status": "index_working"]
+        precondition(ClaudeChatStatus.mergeProjectIndex([waiting, other], with: [opened]) == [waiting, other])
+        precondition(ClaudeChatStatus.mergeProjectIndex([waiting, other], with: [working]) == [working, other])
+        precondition(ClaudeChatStatus.mergeProjectIndex([waiting], with: []) == [waiting])
         checkWindowSchedule()
         // Python validates code points and the serialized receipt has a byte limit.
         // Combining marks all belong to one Swift Character and must still be bounded.

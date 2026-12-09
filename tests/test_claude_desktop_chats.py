@@ -67,6 +67,62 @@ class ClaudeDesktopChatTests(unittest.TestCase):
     def get(self, ident=FIRST):
         return self.monitor.store.get("claude:desktop_chat:" + ident)
 
+    def test_project_index_waiting_review_and_new_work_across_reentry(self):
+        ident = "project:chan_fixture000:thread:cmsg_fixture000"
+        def show(status):
+            self.publish(self.row(ident, title="Design review", status=status))
+            return self.scan()
+        def live(state):
+            return next(r for r in state["sessions"] if r["id"] == ident)
+        state = show("index_needs_input")
+        row = live(state)
+        self.assertEqual((row["status"], state["attention_count"], row["notification_eligible"]), ("needs_you", 1, False))
+        self.assertTrue(row["can_open"])
+        first = row["event_id"]
+        self.monitor.store.review(row["key"], first)
+        self.assertEqual(show("index_needs_input")["history"][0]["event_id"], first)
+        self.publish()
+        state = self.scan()
+        self.assertEqual(state["attention_count"], 0)
+        with patch.object(server.time, "time", return_value=self.now):
+            self.assertIsNone(self.monitor.indexed_project(row["key"]))
+            saved, = self.monitor.saved_desktop_page()["rows"]
+        self.assertEqual(saved["last_observed_status"], "needs_you")
+        self.assertEqual(show("index_needs_input")["history"][0]["event_id"], first)
+        self.monitor.store.restore(row["key"], first)
+        self.assertEqual(live(show("index_working"))["status"], "cooking")
+        self.publish()
+        self.scan()
+        self.assertFalse(live(show("index_needs_input"))["notification_eligible"])
+        show("index_working")
+        new = live(show("index_needs_input"))
+        self.assertNotEqual(new["event_id"], first)
+        self.assertTrue(new["notification_eligible"])
+        self.publish()
+        self.scan()
+        self.assertFalse(live(show("index_needs_input"))["notification_eligible"])
+        self.assertFalse(show("index_resolved")["sessions"])
+        self.assertFalse(show("index_idle")["sessions"])
+
+    def test_visible_weekly_control_uses_its_own_time_and_expires_without_affecting_chats(self):
+        def display(used, age=0, reset="Resets Thu 5:00 AM"):
+            self.write(json.dumps({"observed_at": self.now, "chats": [self.row()],
+                                   "weekly_usage": {"used_percent": used, "observed_at": self.now - age,
+                                                    "reset_label": reset}}).encode())
+            state = self.scan()
+            self.assertEqual(state["counts"]["cooking"], 1)
+            return next(item for item in state["usage"] if item["id"] == "claude")
+
+        valid = display(91)
+        self.assertEqual(valid["source"], "desktop_control")
+        self.assertEqual(valid["windows"][0]["remaining_percent"], 9)
+        self.assertEqual(valid["windows"][0]["reset_label"], "Resets Thu 5:00 AM")
+        for invalid in (display(False), display(101), display(30, age=32), display(30, reset="Thread usage")):
+            self.assertNotEqual(invalid.get("source"), "desktop_control")
+        self.assertEqual(display(0)["windows"][0]["remaining_percent"], 100)
+        self.publish()
+        self.assertNotIn("desktop_control", str(self.scan()["usage"]))
+
     def test_local_profile_publishes_only_current_exact_windows_and_never_uses_saved_account_titles(self):
         project = "project:chan_fixture000:thread:cmsg_fixture000"
         with patch.object(server, "CodexSource"), patch.object(server, "ClaudeSource") as claude:
@@ -129,6 +185,69 @@ class ClaudeDesktopChatTests(unittest.TestCase):
             self.assertEqual([tuple(row) for row in db.execute("SELECT provider,id,title FROM desktop_visits")],
                              [("claude", ident, "My visible thread")])
             self.assertIsNone(self.monitor.store.get(key))
+
+    def test_sidebar_chats_are_quiet_and_expire_without_becoming_saved_visits(self):
+        project = "project:chan_fixture000:thread:cmsg_fixture000"
+        self.publish(self.row(FIRST, status="listed"), self.row(project, status="listed"))
+        snapshot = self.scan()
+        self.assertEqual(snapshot["attention_count"], 0)
+        self.assertFalse(snapshot["sessions"] or snapshot["background"] or snapshot["saved_count"])
+        self.assertEqual([row["id"] for row in snapshot["sidebar_chats"]], ["desktop_chat:" + FIRST, project])
+        self.assertTrue(all(not row["saved"] for row in snapshot["sidebar_chats"]))
+        with patch.object(server.time, "time", return_value=self.now):
+            for ident, url in (("desktop_chat:" + FIRST, "https://claude.ai/chat/" + FIRST),
+                               (project, "claude://code/project/chan_fixture000?thread=cmsg_fixture000")):
+                opened = self.monitor.open_desktop_chat("claude:" + ident)
+                self.assertEqual(server.chat_url(opened), url)
+
+        self.publish(self.row(FIRST, status="open"), self.row(project, status="listed"))
+        snapshot = self.scan()
+        self.assertEqual([row["id"] for row in snapshot["sidebar_chats"]], [project])
+        self.assertEqual([row["id"] for row in snapshot["background"]], ["desktop_chat:" + FIRST])
+        self.publish(self.row(FIRST, status="listed"), self.row(project, status="listed"))
+        snapshot = self.scan()
+        self.assertEqual([row["saved"] for row in snapshot["sidebar_chats"]], [True, False])
+        self.assertEqual(snapshot["saved_count"], 1)
+        snapshot = self.scan(elapsed=13)
+        self.assertFalse(snapshot.get("sidebar_chats"))
+        self.assertEqual(snapshot["saved_count"], 1)
+        with patch.object(server.time, "time", return_value=self.now):
+            self.assertIsNone(self.monitor.open_desktop_chat("claude:" + project))
+
+    def test_sidebar_refuses_unverified_routes_and_clears_on_window_loss(self):
+        self.publish(self.row(status="listed"))
+        self.assertTrue(self.scan()["sidebar_chats"])
+        self.publish()
+        self.assertFalse(self.scan().get("sidebar_chats"))
+        for ident in (WINDOW, "project:chan_fixture000", "https://example.com/chat/" + FIRST):
+            self.publish(self.row(ident, status="listed"))
+            with self.assertRaises(ValueError):
+                self.source.read_snapshot(self.now)
+
+    def test_chatgpt_exact_document_goes_from_open_to_saved_without_an_alert(self):
+        self.file = self.folder / ("chatgpt-chat-status-" + LAUNCH + ".json")
+        source = server.ChatGPTDesktopChatSource(self.launch, self.file, LAUNCH)
+        with patch.object(server, "CodexSource"), patch.object(server, "ClaudeSource"):
+            self.monitor = server.Monitor(self.folder, local_sources_only=True, chatgpt_chat_source=source)
+        self.addCleanup(self.monitor.store.close)
+        self.monitor.sources = []
+        self.publish(self.row(status="open", title="Visible conversation"))
+        state = self.scan()
+        self.assertFalse(state["sessions"] or state["attention_count"] or state["saved_count"])
+        row, = state["background"]
+        self.assertTrue(row["open_only"])
+        self.assertEqual(server.chat_url(row), "https://chatgpt.com/c/" + FIRST)
+        self.publish()
+        state = self.scan()
+        self.assertFalse(state["background"] or state["sessions"] or state["attention_count"])
+        self.assertEqual(state["saved_count"], 1)
+        entry, = self.monitor.saved_desktop_page("chatgpt")["rows"]
+        self.assertEqual((entry["id"], entry["title"], entry["can_open"]),
+                         ("desktop_chat:" + FIRST, "Visible conversation", True))
+        for ident in (WINDOW, "project:chan_sample00:thread:cmsg_thread00", "codex/thread/" + FIRST):
+            self.publish(self.row(ident=ident, status="open"))
+            with self.assertRaises(ValueError):
+                source.read_snapshot(self.now)
 
     def test_regular_open_route_is_quiet_and_identical_visits_do_not_write_every_poll(self):
         self.publish(self.row(status="open"))

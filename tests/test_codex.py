@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from board_store import BoardStore
 from codex_source import CodexSource, STALE_SECONDS
 
 
@@ -72,6 +73,74 @@ class CodexSourceTests(unittest.TestCase):
         self.assertEqual(resumed["status"], "cooking")
         self.assertEqual(resumed["turn_id"], "turn-2")
         self.assertNotEqual(ready["event_id"], resumed["event_id"])
+
+    def compacted(self, paths):
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("ALTER TABLE threads ADD COLUMN history_mode TEXT DEFAULT 'paginated'")
+        history = self.root / "thread_history_1.sqlite"
+        with sqlite3.connect(history) as db:
+            db.execute("""CREATE TABLE thread_turns(thread_id, turn_id, status, started_at,
+                       completed_at, rollout_ordinal, rollout_end_ordinal, root_turn_id, final_agent_item_id)""")
+            db.execute("CREATE UNIQUE INDEX idx_thread_turns_page ON thread_turns(thread_id,rollout_ordinal)")
+            for ident, path in paths.items():
+                path.rename(path.with_suffix(".jsonl.zst"))
+                db.execute("INSERT INTO thread_turns VALUES (?,?,?,?,?,?,?,?,?)",
+                           (ident, "turn-1", "completed", int(self.now)-20, int(self.now)-10, 0, 12, None, "final"))
+        return history
+
+    def test_compacted_root_history_repairs_reviewed_missing_row_without_alert_or_replay(self):
+        path = self.thread()
+        store = BoardStore(self.root / "board" / "board.sqlite3")
+        self.addCleanup(store.close)
+        store.activated_at = self.cutoff
+        path.unlink()
+        store.apply(self.scan(), now=self.now)
+        provisional = store.get("codex:chat")
+        self.assertEqual(provisional["status"], "disconnected")
+        store.review(provisional["key"], provisional["event_id"])
+        path.write_bytes(b"fixture")
+        self.compacted({"chat": path})
+        observations, health = self.source.scan(self.now, self.cutoff)
+        self.assertEqual(observations[0]["status"], "ready")
+        self.assertFalse(observations[0]["notification_eligible"])
+        self.assertNotIn("missing", health["detail"])
+        for _ in range(2):
+            store.apply(self.scan(), now=self.now)
+            ready = store.get("codex:chat")
+            self.assertEqual(ready["turn_id"], "turn-1")
+            self.assertEqual(ready["reviewed_event"], ready["event_id"])
+            self.assertFalse(ready["notification_eligible"])
+        # A newly opened turn immediately returns to normal live tracking.
+        self.write(path, {"type":"session_meta", "payload":{"id":"chat", "thread_source":"user"}})
+        self.event(path, "task_started", turn="turn-2", at=self.now)
+        store.apply(self.scan(), now=self.now)
+        self.assertEqual(store.get("codex:chat")["status"], "cooking")
+
+    def test_compacted_history_requires_current_root_terminal_and_leaves_bodies_unread(self):
+        cases = ("done", "working", "child", "no-final", "failed", "ambiguous", "unsafe")
+        paths = {ident: self.thread(ident) for ident in cases}
+        history = self.compacted(paths)
+        with sqlite3.connect(history) as db:
+            db.execute("INSERT INTO thread_turns VALUES ('working','turn-2','inProgress',?,NULL,20,NULL,NULL,NULL)",
+                       (int(self.now)-1,))
+            db.execute("UPDATE thread_turns SET root_turn_id='parent' WHERE thread_id='child'")
+            db.execute("UPDATE thread_turns SET final_agent_item_id=NULL WHERE thread_id='no-final'")
+            db.execute("UPDATE thread_turns SET status='failed',final_agent_item_id=NULL WHERE thread_id='failed'")
+            db.execute("UPDATE thread_turns SET rollout_end_ordinal=NULL WHERE thread_id='ambiguous'")
+        paths["unsafe"].with_suffix(".jsonl.zst").unlink()
+        paths["unsafe"].with_suffix(".jsonl.zst").symlink_to(paths["done"].with_suffix(".jsonl.zst"))
+        obs = {row["id"]:row for row in self.scan()}
+        self.assertEqual(obs["done"]["status"], "ready")
+        self.assertEqual(obs["failed"]["status"], "disconnected")
+        self.assertEqual(obs["failed"]["turn_id"], "turn-1")
+        for ident in ("working", "child", "no-final", "ambiguous", "unsafe"):
+            with self.subTest(ident=ident):
+                self.assertEqual(obs[ident]["status"], "disconnected")
+                self.assertIsNone(obs[ident]["turn_id"])
+        self.assertEqual(obs["done"]["preview"], "")
+        self.assertTrue(self.source._history_reader)
+        self.source.close()
+        self.assertIsNone(self.source._history_reader)
 
     def test_commentary_and_tool_results_do_not_complete_turn(self):
         path = self.thread()

@@ -17,6 +17,7 @@
     "attention-section", "attention-list", "attention-count", "cooking-section", "cooking-list", "cooking-count",
     "snoozed-section", "snoozed-list", "unconfirmed-section", "unconfirmed-list",
     "open-desktop-section", "open-desktop-list",
+    "sidebar-chats", "sidebar-count", "sidebar-list", "sidebar-message",
     "saved-archive", "saved-count", "saved-list", "saved-provider", "saved-message", "saved-pages", "saved-older", "saved-newer",
     "history", "history-count", "history-list", "history-pages", "history-newer", "history-older", "sources", "last-sync", "settings-toggle", "sound-toggle", "sound-select", "sound-preview", "fullscreen-toggle",
     "board-tab", "background-tab", "board-panel", "background-panel", "background-list", "background-empty", "background-count",
@@ -223,6 +224,7 @@
     const displayedStatus = visibleStatus(session);
     const timestamp = displayedStatus === "cooking" && session.started_at ? session.started_at : ["ready", "needs_you"].includes(displayedStatus) ? session.attention_since || session.updated_at : session.updated_at;
     age.dataset.timestamp = timestamp || "";
+    age.dataset.observed = String(session.source_kind === "desktop_project_index");
     age.dataset.status = displayedStatus;
     age.dataset.hasStart = session.started_at ? "true" : "false";
     age.dataset.archived = archived ? "true" : "false";
@@ -254,11 +256,11 @@
     open.title = canOpen ? "Open this conversation" : session.open_error || "A direct link to this conversation is unavailable.";
     if (workerSummary) open.title = "Show the active project sessions in Background";
     review.dataset.action = archived ? "restore" : "review";
-    review.hidden = background || workerSummary || session.visible_only === true;
+    review.hidden = background || workerSummary || (session.visible_only === true && session.source_kind !== "desktop_project_index");
     setText(review, isPending ? "Working…" : archived ? "Restore" : "Reviewed");
     review.disabled = !connected || isPending || (!archived && status === "cooking");
     review.title = !archived && status === "cooking" ? "You can mark this reviewed when the agent stops working." : archived ? "Return this conversation to the board" : "Remove this conversation from the board";
-    options.hidden = openOnly || workerSummary || session.visible_only === true;
+    options.hidden = openOnly || workerSummary || (session.visible_only === true && session.source_kind !== "desktop_project_index");
     menuToggle.disabled = !connected || isPending || options.hidden;
     menuItems.rename.disabled = !connected || isPending;
     menuItems["automatic-title"].hidden = !session.title_override;
@@ -282,6 +284,12 @@
     const unreviewed = element.dataset.archived !== "true" && element.dataset.background !== "true";
     const working = element.dataset.status === "cooking" && unreviewed && connected;
     const waiting = ["ready", "needs_you"].includes(element.dataset.status) && unreviewed && connected;
+    if (element.dataset.observed === "true" && timestamp && (working || waiting)) {
+      setText(element, `First seen ${age} ago`);
+      element.setAttribute("aria-label", `Agent Board first saw this status ${age} ago`);
+      element.title = new Date(timestamp * 1000).toLocaleString();
+      return;
+    }
     const description = waiting ? `Waiting for you for ${age}` : working ? element.dataset.hasStart === "true" ? `Working for ${age}` : `Last active ${age} ago` : `${age} ago`;
     const compact = ["ledger", "instrument"].includes(layout) || !!element.closest(".split-item");
     setText(element, compact ? `${age}${waiting ? " waiting" : working && element.dataset.hasStart === "true" ? " running" : " ago"}` : description);
@@ -335,6 +343,7 @@
       item.badge.dataset.status = connected && !sourceUnavailable ? session.status : "disconnected";
       item.button.title = sourceUnavailable ? session.source_unavailable_detail || "This source is unavailable. Reconnect it to confirm new activity." : "";
       item.age.dataset.timestamp = displayedStatus === "cooking" ? session.started_at || session.updated_at || "" : ["ready", "needs_you"].includes(displayedStatus) ? session.attention_since || session.updated_at || "" : session.updated_at || "";
+      item.age.dataset.observed = String(session.source_kind === "desktop_project_index");
       item.age.dataset.status = displayedStatus;
       item.age.dataset.hasStart = session.started_at ? "true" : "false";
       updateAge(item.age);
@@ -488,7 +497,7 @@
         resetText.title = "";
       } else {
         setText(value, hasReading ? `${percentFormat.format(reading)}% remaining` : "Unavailable");
-        setText(resetText, reset ? resetCountdown(reset) : hasReading ? "Reset time unavailable." : "");
+        setText(resetText, reset ? resetCountdown(reset) : hasReading && window?.reset_label ? window.reset_label : hasReading ? "Reset time unavailable." : "");
         resetText.title = reset ? `Scheduled reset: ${localTimestamp(reset)}` : provider?.error || "";
       }
       item.element.title = [localReading && hasReading ? "This is a cached provider reading from local session data." : "", provider?.error, updated ? `Last usage reading: ${localTimestamp(updated)}` : ""].filter(Boolean).join("\n");
@@ -533,6 +542,7 @@
       else if (stale && observed) text = `This reading is stale; last updated ${elapsed(observed)} ago.`;
       else if (!connected && attemptedConnection) text = "The monitor is disconnected.";
       else if (provider?.error) text = provider.error;
+      else if (provider?.source === "desktop_control") text = "From Claude Desktop.";
       else if (local && observed) text = `Observed locally ${elapsed(observed)} ago.`;
       else if (observed && Number.isFinite(provider?.next_refresh_at) && provider.next_refresh_at - observed > 120) {
         const nextCheck = provider.next_refresh_at > now()
@@ -595,6 +605,7 @@
     elements["history-pages"].hidden = historyCursors.length <= 1 && !state.history_next;
     elements["history-newer"].disabled = !connected || historyCursors.length <= 1;
     elements["history-older"].disabled = !connected || !state.history_next;
+    renderSidebarChats();
     const savedCount = state.saved_count || 0;
     const savedArchive = elements["saved-archive"];
     if (savedArchive) {
@@ -801,6 +812,50 @@
     }
   }
 
+  function renderSidebarChats() {
+    const section = elements["sidebar-chats"];
+    if (!section) return;
+    const rows = connected ? state?.sidebar_chats || [] : [];
+    const list = elements["sidebar-list"];
+    section.hidden = !rows.length && !section.open;
+    setText(elements["sidebar-count"], rows.length);
+    const captureAges = rows.filter(row => row.source_kind === "remote_codex_catalog").map(row => elapsed(row.captured_at));
+    const signature = section.open ? JSON.stringify([rows, captureAges]) : "";
+    if (list.dataset.version === signature) return;
+    list.dataset.version = signature;
+    list.replaceChildren();
+    setText(elements["sidebar-message"], section.open && !rows.length
+      ? "No sidebar conversations are available in the current desktop windows." : "");
+    if (!section.open) return;
+    for (const row of rows) {
+      const name = providerNames[row.provider];
+      const li = make("li");
+      const kind = row.source_kind === "remote_codex_catalog" ? "Remote catalog" :
+        row.source_kind === "visible_project" ? "Project thread" : "";
+      const captured = row.source_kind === "remote_codex_catalog" ? `Captured ${elapsed(row.captured_at)} ago` : "";
+      const meta = [name, kind, captured, row.saved ? "In Saved" : ""].filter(Boolean).join(" · ");
+      li.append(make("h3", "session-title", row.title), make("span", "saved-meta", meta));
+      if (nativeBoard && row.can_open) {
+        const button = make("button", "quiet-button", "Open " + name);
+        button.type = "button";
+        button.setAttribute("aria-label", "Open " + row.title + " in " + name);
+        button.addEventListener("click", async () => {
+          button.disabled = true;
+          try {
+            const key = encodeURIComponent(row.provider + ":" + row.id);
+            const link = await request("/api/sessions/" + key + "/open", {method: "POST",
+              headers: {"Content-Type": "application/json", "X-Agent-Board-Token": state.csrf_token}});
+            nativeBoard.postMessage({kind: "openChat", provider: link.provider, url: link.native_open_url});
+          } catch (error) { setText(elements["sidebar-message"], error.message); }
+          finally { button.disabled = false; }
+        });
+        li.append(button);
+      }
+      list.append(li);
+    }
+  }
+  elements["sidebar-chats"]?.addEventListener("toggle", renderSidebarChats);
+
   async function loadSaved() {
     const revision = ++savedRevision;
     const archive = elements["saved-archive"];
@@ -822,6 +877,7 @@
         const name = providerNames[row.provider] || row.provider;
         const info = [name, row.project, localTimestamp(row.updated_at), row.reviewed ? "Reviewed" : "",
           row.snoozed_until > now() ? "Snoozed until " + localTimestamp(row.snoozed_until) : ""];
+        if (row.last_observed_status) info.push(`Last seen ${row.last_observed_status === "needs_you" ? "waiting on you" : "working"} at ${localTimestamp(row.last_observed_at)}`);
         li.append(make("h3", "session-title", row.title), make("span", "saved-meta", info.filter(Boolean).join(" · ")));
         if (nativeBoard && row.can_open) {
           const button = make("button", "quiet-button", "Open " + name);

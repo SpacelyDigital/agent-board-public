@@ -90,6 +90,18 @@ struct ChatGPTChatStatusProof {
         precondition(!ChatGPTChatStatus.isTrusted && ChatGPTChatStatus.readWithDiagnostics().readings.isEmpty,
                      "Store builds must not inspect other apps")
         #endif
+        let direct = URL(string: "https://chatgpt.com/c/" + id)!
+        let exact = ChatGPTChatStatus.chatID(from: direct)!
+        let open = ClaudeChatStatus.exactReading(id: exact, title: "Fictional direct chat", status: nil,
+                                                 currentID: { ChatGPTChatStatus.chatID(from: direct) })
+        precondition(open?.status == .open)
+        precondition(ClaudeChatStatus.exactReading(id: exact, title: "Navigated", status: nil,
+            currentID: { ChatGPTChatStatus.chatID(from: URL(string: "https://chatgpt.com/codex/thread/" + id)!) }) == nil)
+        precondition(ClaudeChatStatus.exactReading(id: exact, title: "Shell", status: nil,
+            currentID: { ChatGPTChatStatus.chatID(from: shell) }) == nil)
+        precondition(ChatGPTChatStatus.verifiedWindowRows([open!]) == [
+            ["id": id, "title": "Fictional direct chat", "status": "open"]
+        ])
         let visible = ChatGPTChatStatus.verifiedWindowRows([
             .init(id: id.uppercased(), title: "Fictional chat", status: .cooking),
             .init(id: "window:00000000000000000000000000000000", title: "Fictional chat", status: .idle),

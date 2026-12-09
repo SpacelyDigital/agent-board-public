@@ -163,6 +163,12 @@
             <button id="history-older" class="quiet-button" type="button">Older reviews</button>
           </nav>
         </details>
+        <details id="sidebar-chats" class="history" hidden>
+          <summary><span>Chats in app catalogs</span><span id="sidebar-count" class="history-count"></span><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="m5.5 3 5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></summary>
+          <p>This list shows chats from selected app sidebars and imported remote Codex catalogs. Open the original app to check a chat’s current activity.</p>
+          <p id="sidebar-message" role="status"></p>
+          <ul id="sidebar-list" class="saved-list"></ul>
+        </details>
         <details id="saved-archive" class="history" hidden>
           <summary><span>Saved on this Mac</span><span id="saved-count" class="history-count"></span><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="m5.5 3 5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></summary>
           <p>These desktop chats and project threads were previously seen on this Mac. Their current status is unconfirmed.</p>

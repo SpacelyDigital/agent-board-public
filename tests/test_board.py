@@ -55,6 +55,46 @@ class BoardWorkflowTests(unittest.TestCase):
         self.assertFalse(ambiguous["reviewed"] or ambiguous["snoozed_until"] or ambiguous["can_open"])
         self.assertEqual(self.store.saved_desktop_archive(),1)
 
+    def test_saved_project_before_and_after_scope_migration_exposes_only_agreed_route_and_name(self):
+        ident = "project:chan_sample01:thread:cmsg_sample01"
+        route = "claude://code/project/chan_sample01?thread=cmsg_sample01"
+        original = dict(self.observation("ready", "old-event", ident=ident), provider="claude",
+                        source_kind="project", project_name="Local project", open_url=route)
+        self.store.apply([original])
+        legacy_key = "claude:" + ident
+        self.store.review(legacy_key, self.store.get(legacy_key)["event_id"])
+        self.store.rename(legacy_key, "Private unscoped rename")
+        scoped = dict(original, project_scope="a"*64, updated_at=self.at+2)
+        self.store.apply([scoped])
+        scoped_key = "claude:project:" + scoped["project_scope"] + ":" + ident[len("project:"):]
+        self.store.rename(scoped_key, "Private scoped rename")
+        self.store.snooze(scoped_key, self.store.get(scoped_key)["event_id"], now=self.at)
+
+        def saved():
+            row, = self.store.saved_desktop_archive(include_rows=True, provider="claude", ident=ident)["rows"]
+            self.assertIsNone(row["project"])
+            self.assertIsNone(row["snoozed_until"])
+            self.assertFalse(row["reviewed"])
+            self.assertFalse(set(row) & {"status", "preview", "event_id", "notification_eligible"})
+            return row["title"], row["can_open"]
+
+        self.assertEqual(saved(), (original["title"], True))
+        # Each piece of provenance is independent. Two identical names alone,
+        # or two scoped histories with the same public link, are insufficient.
+        for replacement in ({"title": "Different name"}, {"project_name": "Different project"},
+                            {"open_url": route+"x"}):
+            with self.subTest(replacement=replacement):
+                self.store.apply([dict(scoped, **replacement)])
+                self.assertEqual(saved(), ("Claude project thread", False))
+                self.store.apply([scoped])
+        with self.store.connect() as db:
+            db.execute("UPDATE sessions SET updated_at=? WHERE key=?", (self.at-1, scoped_key))
+        self.assertEqual(saved(), ("Claude project thread", False))
+        self.store.apply([dict(scoped, updated_at=self.at+3)])
+        self.assertEqual(saved(), (original["title"], True))
+        self.store.apply([dict(scoped, project_scope="b"*64)])
+        self.assertEqual(saved(), ("Claude project thread", False))
+
     def test_saved_archive_pages_stable_equal_timestamps_and_rejects_window_placeholders(self):
         visits = [("claude","desktop_chat:00000000-0000-0000-0000-" + format(n,"012x"),f"Chat {n}",self.at) for n in range(107)]
         self.store.record_desktop_visits(visits + [

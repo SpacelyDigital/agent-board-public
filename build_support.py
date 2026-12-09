@@ -11,9 +11,10 @@ import platform
 import re
 
 ROOT = Path(__file__).resolve().parent
-STORE_EXCLUDED_MODULES = ("usage_source", "claude_project_source", "privacy_network", "process_reader", "certifi",
+RETIRED_ACCOUNT_MODULES = ("usage_source", "claude_project_source", "privacy_network", "process_reader", "certifi",
                           "chatgpt_source", "chatgpt_status", "chatgpt_monitor", "chatgpt_reply_source",
                           "claude_chat_source", "claude_chat_monitor")
+STORE_EXCLUDED_MODULES = RETIRED_ACCOUNT_MODULES + ("remote_codex_catalog",)
 SANDBOX_APP_ENTITLEMENTS = {
     "com.apple.security.app-sandbox": True,
     "com.apple.security.files.user-selected.read-only": True,
@@ -315,7 +316,7 @@ def build_collector(signing_identity=None, *, sandboxed=False, build_root=None, 
                configuration.helper_id if configuration else "local.agentboard.collector"]
     # All current distributions use local sources. The direct app also reads
     # approved status controls from visible provider windows.
-    for module in STORE_EXCLUDED_MODULES:
+    for module in (STORE_EXCLUDED_MODULES if store_profile else RETIRED_ACCOUNT_MODULES):
         command.extend(["--exclude-module", module])
     if not store_profile:
         command.extend(["--add-data", str(assets / "integrations") + os.pathsep + "integrations"])

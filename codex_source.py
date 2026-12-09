@@ -127,14 +127,16 @@ def _index_identity(value):
 
 
 @contextmanager
-def _readonly_index_snapshot(root):
+def _readonly_index_snapshot(root, database_name="state_5.sqlite"):
     """Keep a normal SQLite reader open; every scan starts a new transaction."""
+    if database_name not in {"state_5.sqlite", "thread_history_1.sqlite"}:
+        raise ValueError("Unsupported Codex database.")
     root = require_source_directory(root, root)
     directory = source = connection = None
     try:
         directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         original_root = os.fstat(directory)
-        source = os.open("state_5.sqlite", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+        source = os.open(database_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                          dir_fd=directory)
         original_source = os.fstat(source)
         if (not stat_module.S_ISREG(original_source.st_mode) or original_source.st_uid != os.getuid()
@@ -143,7 +145,8 @@ def _readonly_index_snapshot(root):
 
         def sidecars():
             result = {}
-            for name in ("state_5.sqlite-wal", "state_5.sqlite-shm", "state_5.sqlite-journal"):
+            for suffix in ("-wal", "-shm", "-journal"):
+                name = database_name + suffix
                 try:
                     value = os.stat(name, dir_fd=directory, follow_symlinks=False)
                 except FileNotFoundError:
@@ -156,7 +159,7 @@ def _readonly_index_snapshot(root):
 
         # Reject substituted existing sidecars even if they change during open.
         initial_sidecars = sidecars()
-        connection = sqlite3.connect((root / "state_5.sqlite").as_uri() + "?mode=ro", uri=True,
+        connection = sqlite3.connect((root / database_name).as_uri() + "?mode=ro", uri=True,
                                      timeout=0.2, check_same_thread=False)
         connection.execute("PRAGMA query_only = ON")
         connection.execute("PRAGMA temp_store = MEMORY")
@@ -168,7 +171,7 @@ def _readonly_index_snapshot(root):
 
         def validate():
             current_root = root.lstat()
-            current = os.stat("state_5.sqlite", dir_fd=directory, follow_symlinks=False)
+            current = os.stat(database_name, dir_fd=directory, follow_symlinks=False)
             if (_index_identity(current) != _index_identity(original_source)
                     or _index_identity(os.fstat(source)) != _index_identity(original_source)
                     or (current_root.st_dev, current_root.st_ino, current_root.st_mode, current_root.st_uid, current_root.st_gid)
@@ -1023,6 +1026,8 @@ class CodexSource:
         self._fallback_limit_reached = False
         self._index_lock = threading.RLock()
         self._cached_index = None
+        self._history_reader = None
+        self._history_retry_at = 0.0
         self._index_retry_at = 0.0
         self._index_error_detail = None
         self._closed = False
@@ -1042,6 +1047,7 @@ class CodexSource:
         with self._index_lock:
             self._closed = True
             self._drop_index_cache()
+            self._close_history_reader()
 
     def _index_copy_failed(self, error):
         self._index_retry_at = time.monotonic() + _INDEX_RETRY_SECONDS
@@ -1155,6 +1161,86 @@ class CodexSource:
             return rows, None
         except (sqlite3.Error, OSError, ValueError, MemoryError):
             return [], self._index_error_detail or "Codex thread database could not be read."
+
+    def _close_history_reader(self):
+        reader, self._history_reader = self._history_reader, None
+        if reader:
+            try:
+                reader[0].close()
+            except (OSError, ValueError, sqlite3.Error):
+                pass  # A source replacement invalidates the pinned identity.
+
+    def _compacted_file(self, path):
+        """Check only the companion file's identity, never decompress its contents."""
+        try:
+            relative = path.absolute().relative_to(self.root.absolute())
+            if (not relative.parts or relative.parts[0] != "sessions" or path.suffix != ".jsonl"
+                    or ".." in relative.parts or os.path.lexists(path)):
+                return None
+            archive = require_source_path(path.with_suffix(".jsonl.zst"), self.root)
+            info = archive.lstat()
+            if info.st_uid == os.getuid() and info.st_nlink == 1 and info.st_size > 0:
+                return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def _compacted_observations(self, candidates, now):
+        # A compacted JSONL no longer supplies plain text, but Codex's own
+        # indexed turn table records its final root turn. Read a bounded point
+        # lookup per thread in a single transaction, even on multi-GB histories.
+        result = {}
+        with self._index_lock:
+            if self._closed or time.monotonic() < self._history_retry_at:
+                return result
+            try:
+                if self._history_reader:
+                    try:
+                        self._history_reader[1].validate()
+                    except (OSError, ValueError):
+                        self._close_history_reader()
+                if not self._history_reader:
+                    stack = ExitStack()
+                    try:
+                        snapshot = stack.enter_context(_readonly_index_snapshot(self.root, "thread_history_1.sqlite"))
+                    except BaseException:
+                        stack.close()
+                        raise
+                    self._history_reader = (stack, snapshot)
+                snapshot = self._history_reader[1]
+                db = snapshot.connection
+                db.execute("BEGIN")
+                try:
+                    for row, path, signature in candidates:
+                        turn = db.execute("""SELECT turn_id, status, started_at, completed_at,
+                            rollout_ordinal, rollout_end_ordinal, root_turn_id,
+                            typeof(final_agent_item_id)='text' AND length(final_agent_item_id)>0
+                            FROM thread_turns INDEXED BY idx_thread_turns_page
+                            WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT 1""", (row["id"],)).fetchone()
+                        if not turn or self._compacted_file(path) != signature:
+                            continue
+                        ident, outcome, start, end, ordinal, last, root, final = turn
+                        start, end = _timestamp(start), _timestamp(end)
+                        if (not isinstance(ident, str) or not 0 < len(ident) <= 200 or root not in (None, ident)
+                                or type(ordinal) is not int or type(last) is not int or not 0 <= ordinal <= last
+                                or not 0 < start <= end <= now or outcome not in {"completed", "interrupted", "failed"}
+                                or (outcome == "completed" and not final)):
+                            continue
+                        state = _FileState()
+                        state.transition("task_complete", {"turn_id": ident, "started_at": start,
+                                         "completed_at": end, "status": outcome}, end)
+                        obs = self._observation(row, state, now, 0.0)
+                        # Importing already-compacted history is never an alert.
+                        obs.update(compacted_history=True, notification_eligible=False)
+                        result[row["id"]] = obs
+                finally:
+                    db.rollback()
+                snapshot.validate()
+            except (OSError, ValueError, sqlite3.Error):
+                self._close_history_reader()
+                self._history_retry_at = time.monotonic() + _INDEX_RETRY_SECONDS
+                return {}
+        return result
 
     def _rollout_path(self, path: Path) -> Path:
         if self.confine_paths:
@@ -1364,6 +1450,7 @@ class CodexSource:
         fallback_positions: dict[str, int] = {}
         indexed_ids = {row["id"] for row in rows}
         unreadable = missing = 0
+        compacted = []
         priority = []
         background = []
         if candidates:
@@ -1423,6 +1510,11 @@ class CodexSource:
             state, mtime, error = self._read(path, budget, row.get("id"), live)
             if error or state is None:
                 if error == _MISSING_ROLLOUT:
+                    signature = self._compacted_file(path) if row.get("history_mode") == "paginated" else None
+                    if signature is not None and row.get("id"):
+                        seen.add(row["id"])
+                        compacted.append((row, path, signature))
+                        continue
                     missing += 1
                 else:
                     unreadable += 1
@@ -1467,6 +1559,16 @@ class CodexSource:
             # The same index snapshot supplies archive and child exclusions,
             # because discovering a raw file must not resurrect an archive.
             observations.append(self._observation(row, state, now, mtime))
+        if compacted:
+            projected = self._compacted_observations(compacted, now)
+            for row, _, _ in compacted:
+                observation = projected.get(row["id"])
+                if observation is None:
+                    unreadable += 1
+                    observation = self._observation(row, None, now, 0.0,
+                        "Codex compacted this local history. Its latest turn could not be verified.")
+                    observation.update(history_checking=True, history_checking_detail=observation["detail"])
+                observations.append(observation)
         # Fallback must respect archives even when the indexed query excluded them.
         observations = [item for item in observations if item["id"] not in self._excluded_index_ids]
         candidate_paths = {path for _, path in candidates}

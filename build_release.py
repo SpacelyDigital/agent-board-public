@@ -12,7 +12,7 @@ import subprocess
 
 from install import ROOT, build_app
 from prepare_source import source_identity, verify_app_source
-from build_support import AppConfiguration, STORE_EXCLUDED_MODULES, validate_bundle
+from build_support import AppConfiguration, RETIRED_ACCOUNT_MODULES, validate_bundle
 
 
 def run(*arguments):
@@ -55,9 +55,9 @@ def verify_direct_reader_exclusions(helper_executable):
     from PyInstaller.archive.readers import CArchiveReader
     table = CArchiveReader(str(helper_executable)).open_embedded_archive("PYZ.pyz").toc
     for module in table:
-        if module.split(".", 1)[0] in STORE_EXCLUDED_MODULES:
+        if module.split(".", 1)[0] in RETIRED_ACCOUNT_MODULES:
             raise ValueError("An account or provider command reader entered the local collector: " + module)
-    if not {"server", "claude_source", "codex_source"} <= set(table):
+    if not {"server", "claude_source", "codex_source", "remote_codex_catalog"} <= set(table):
         raise ValueError("The direct collector is missing a required local source.")
 
 

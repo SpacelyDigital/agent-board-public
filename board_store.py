@@ -609,6 +609,31 @@ class BoardStore:
                 # the existing older-event protection below.
                 obs["updated_at"] = previous["updated_at"]
             older = previous is not None and obs["updated_at"] < previous["updated_at"]
+            if previous and obs["provider"] == "codex" and source_extra.get("turn_id"):
+                compacted = source_extra.get("compacted_history") is True
+                if (compacted and previous["status"] == "disconnected" and not previous_extra.get("turn_id")
+                        and previous["event_id"] == self._event_signature("unknown:" + obs["id"], "disconnected")):
+                    # Older builds used the index mtime for a missing raw log. A
+                    # proven terminal can predate that placeholder; keep the user's
+                    # prior acknowledgement when repairing its lifecycle identity.
+                    older = False
+                    db.execute("UPDATE sessions SET reviewed_event=? WHERE key=? AND reviewed_event=?",
+                               (obs["event_id"], obs["key"], previous["event_id"]))
+                    db.execute("UPDATE session_preferences SET snoozed_event=? WHERE key=? AND snoozed_event=?",
+                               (obs["event_id"], obs["key"], previous["event_id"]))
+                elif ((compacted or previous_extra.get("compacted_history") is True)
+                      and obs["status"] == previous["status"] and source_extra["turn_id"] == previous_extra.get("turn_id")):
+                    # Index timestamps can be less precise than log timestamps.
+                    # The final outcome of this turn has already been recorded.
+                    obs["event_id"] = previous["event_id"]
+                    obs["updated_at"] = max(obs["updated_at"], previous["updated_at"])
+                    older = False
+                    for field in ("preview", "preview_kind", "preview_at"):
+                        if compacted and previous_extra.get(field):
+                            source_extra[field] = previous_extra[field]
+                    source_extra["compacted_history"] = True
+                    source_extra["notification_eligible"] = False
+                    obs["extra"] = json.dumps(source_extra)
             if older and verified_live and previous["status"] == "disconnected" and not previous_extra.get("turn_id"):
                 # On a fresh board the provisional row's updated_at is the
                 # file mtime. An actual turn can have started hours earlier.
@@ -837,7 +862,11 @@ class BoardStore:
         if unlinked:
             extra.pop("open_url", None)
         key = source["provider"] + ":" + ident
-        if provider == "claude" and ident.startswith("project:") and extra.get("project_scope"):
+        if extra.get("source_kind") == "desktop_project_index":
+            if provider != "claude" or not SAVED_PROJECT_ID.fullmatch(ident) or ":thread:" not in ident:
+                return None
+            key = "claude:index:" + ident
+        elif provider == "claude" and ident.startswith("project:") and extra.get("project_scope"):
             key = "claude:project:" + extra["project_scope"] + ":" + ident[len("project:"):]
         return {
             "key": key,
@@ -867,6 +896,8 @@ class BoardStore:
             value = source.get(field)
             if BoardStore._finite_number(value):
                 result[field] = value
+        if source.get("compacted_history") is True:
+            result["compacted_history"] = True
         if type(source.get("notification_eligible")) is bool:
             result["notification_eligible"] = source["notification_eligible"]
         if type(source.get("status_inferred")) is bool:
@@ -951,7 +982,7 @@ class BoardStore:
         return item
 
     @staticmethod
-    def _visible_session(scope, hidden_desktop_providers):
+    def _visible_session(scope, hidden_desktop_providers, index_keys=()):
         # This filter runs before counting or paging so hidden rows never leak
         # through totals, cursors or an otherwise empty page.
         parts = ["""COALESCE(CASE WHEN json_valid(s.extra) THEN
@@ -964,8 +995,10 @@ class BoardStore:
                 CASE WHEN json_valid(s.extra) THEN json_extract(s.extra, '$.source_kind') END, '') <> 'desktop_chat'))""")
             args.extend(providers)
         if scope is not False:
-            parts.append("(s.provider <> 'claude' OR s.id NOT GLOB 'project:*' OR s.key GLOB ?)")
+            allow_index = " OR s.key IN (" + ",".join("?" for _ in index_keys) + ")" if index_keys else ""
+            parts.append("(s.provider <> 'claude' OR s.id NOT GLOB 'project:*' OR s.key GLOB ?" + allow_index + ")")
             args.append("claude:project:" + scope + ":*" if isinstance(scope, str) and re.fullmatch(r"[0-9a-f]{64}", scope) else "")
+            args.extend(index_keys)
         return " AND ".join(parts), args
 
     def _joined_item(self, row):
@@ -980,8 +1013,8 @@ class BoardStore:
                 item["last_activity_at"] = latest
         return item
 
-    def snapshot(self, hidden_desktop_providers=(), reviewed_before=None, project_scope=False, working_keys=()):
-        visible, args = self._visible_session(project_scope, hidden_desktop_providers)
+    def snapshot(self, hidden_desktop_providers=(), reviewed_before=None, project_scope=False, working_keys=(), index_keys=()):
+        visible, args = self._visible_session(project_scope, hidden_desktop_providers, index_keys)
         columns = """s.*,b.reason AS background_reason,p.title_override AS pref_title_override,
             p.placement AS pref_placement,p.snoozed_until AS pref_snoozed_until,p.snoozed_event AS pref_snoozed_event"""
         tables = """ FROM sessions s LEFT JOIN background_sessions b ON b.key=s.key
@@ -1024,13 +1057,63 @@ class BoardStore:
                 "history_next": next_cursor, "background": background, "counts": counts,
                 "started_at": self.activated_at, "recovery_notice": self.recovery_notice}
 
+    def saved_desktop_keys(self, keys):
+        pairs = tuple(sorted(set(keys)))
+        if not pairs:
+            return set()
+        slots = ",".join("(?,?)" for _ in pairs)
+        args = [value for pair in pairs for value in pair]
+        with self.connect() as db:
+            return {tuple(row) for row in db.execute(f"""SELECT provider,id FROM desktop_visits
+                WHERE (provider,id) IN ({slots})
+                UNION SELECT provider,id FROM sessions WHERE (provider,id) IN ({slots})
+                AND CASE WHEN json_valid(extra) THEN COALESCE(json_extract(extra,'$.legacy_identity_unverified'),0)=0
+                    ELSE 0 END""", args * 2)}
+
+    @staticmethod
+    def _saved_project_alias_titles(db, page):
+        """Recognize the same project route saved before and after scope keys shipped."""
+        pairs = [r for r in page if r["provider"] == "claude" and r["id"].startswith("project:")
+                 and r["legacy_count"] == 2]
+        if not pairs:
+            return {}
+        keys = [r[k] for r in pairs for k in ("first_key", "last_key")]
+        # The page supplies at most two primary keys per route. Read routing
+        # metadata only for those pairs, never previews or saved sign-ins.
+        columns = """key,id,title,updated_at,json_extract(extra,'$.project_scope') AS scope,
+            json_extract(extra,'$.source_kind') AS kind,json_extract(extra,'$.open_url') AS route,
+            json_extract(extra,'$.project_name') AS project"""
+        entries = {r["key"]: r for r in db.execute("SELECT " + columns + " FROM sessions "
+                   "WHERE json_valid(extra) AND key IN (" + ",".join("?" for _ in keys) + ")", keys)}
+        titles = {}
+        for pair in pairs:
+            ident = pair["id"]
+            old_key = "claude:" + ident
+            old = entries.get(old_key)
+            scoped = entries.get(pair["last_key"] if pair["first_key"] == old_key else pair["first_key"])
+            if old is None or scoped is None:
+                continue
+            scope = scoped["scope"]
+            channel, _, thread = ident.removeprefix("project:").partition(":thread:")
+            route = "claude://code/project/" + channel + ("?thread=" + thread if thread else "")
+            if (old["scope"] is None and isinstance(scope, str) and re.fullmatch(r"[a-f0-9]{64}", scope)
+                    and scoped["key"] == "claude:project:" + scope + ":" + ident[len("project:"):]
+                    and old["kind"] == scoped["kind"] == "project"
+                    and old["route"] == scoped["route"] == route and old["updated_at"] <= scoped["updated_at"]
+                    and old["title"] and old["title"] == scoped["title"]
+                    and old["project"] and old["project"] == scoped["project"]):
+                # Both records independently attest only the same public name
+                # and exact deep link. Keep both sets of private preferences out.
+                titles[ident] = old["title"]
+        return titles
+
     def saved_desktop_archive(self, current=(), *, include_rows=False, provider=None, before=None, ident=None):
         """Project private records into a read-only archive, outside the event and action feeds."""
         current = tuple(sorted(set(current)))
         reserved = "(id GLOB 'desktop_chat:*' OR id GLOB 'project:*')"
         # Fetch identity and time only while the archive is closed. Never fetch
         # titles, previews, account scope or event details for its collapsed count.
-        legacy = f"""FROM sessions s WHERE {reserved} AND saved_identity(provider,id)
+        legacy = f"""FROM sessions s WHERE {reserved} AND key NOT GLOB 'claude:index:*' AND saved_identity(provider,id)
             AND CASE WHEN json_valid(extra) THEN COALESCE(json_extract(extra,'$.legacy_identity_unverified'),0)=0
                 ELSE 0 END"""
         if provider:
@@ -1069,17 +1152,21 @@ class BoardStore:
                 " ORDER BY last_seen DESC,provider||':'||id DESC LIMIT ?)")
             page = db.execute(identities + selected + """
                 SELECT a.provider,a.id,a.last_seen,v.title AS visit_title,v.last_seen AS visited_at,
-                    COUNT(s.key) AS legacy_count, MAX(COALESCE(p.title_override,s.title)) AS prior_title,
+                    COUNT(s.key) AS legacy_count, MIN(s.key) AS first_key, MAX(s.key) AS last_key,
+                    MAX(COALESCE(p.title_override,s.title)) AS prior_title,
                     MAX(CASE WHEN json_valid(s.extra) THEN json_extract(s.extra,'$.project_name') END) AS project,
                     MAX(s.reviewed_event=s.event_id) AS reviewed,
                     MAX(CASE WHEN p.snoozed_event=s.event_id THEN p.snoozed_until END) AS snoozed_until
                 FROM page a LEFT JOIN desktop_visits v ON (v.provider,v.id)=(a.provider,a.id)
-                LEFT JOIN sessions s ON (s.provider,s.id)=(a.provider,a.id)
+                LEFT JOIN sessions s ON (s.provider,s.id)=(a.provider,a.id) AND s.key NOT GLOB 'claude:index:*'
                     AND (s.id GLOB 'desktop_chat:*' OR s.id GLOB 'project:*')
                     AND CASE WHEN json_valid(s.extra) THEN COALESCE(json_extract(s.extra,'$.legacy_identity_unverified'),0)=0 ELSE 0 END
                 LEFT JOIN session_preferences p ON p.key=s.key
                 GROUP BY a.provider,a.id ORDER BY a.last_seen DESC,a.provider||':'||a.id DESC""",
                 [*args, HISTORY_PAGE_SIZE + 1]).fetchall()
+            alias_titles = self._saved_project_alias_titles(db, page[:HISTORY_PAGE_SIZE])
+            indexed = self.get_many("claude:index:" + row["id"] for row in page[:HISTORY_PAGE_SIZE]
+                                    if row["provider"] == "claude" and row["id"].startswith("project:"))
         rows = []
         for item in page[:HISTORY_PAGE_SIZE]:
             ident = item["id"]
@@ -1088,11 +1175,16 @@ class BoardStore:
             default_title = "Saved chat"
             if ident.startswith("project:"):
                 default_title = "Claude project thread" if ":thread:" in ident else "Claude project"
-            rows.append({"provider": item["provider"], "id": ident, "can_open": unique,
-                         "title": current_title or (unique and item["prior_title"]) or default_title,
+            alias_title = alias_titles.get(ident)
+            rows.append({"provider": item["provider"], "id": ident, "can_open": unique or bool(alias_title),
+                         "title": current_title or (unique and item["prior_title"]) or alias_title or default_title,
                          "project": item["project"] if unique and isinstance(item["project"], str) else None,
                          "updated_at": item["last_seen"], "reviewed": bool(unique and item["reviewed"]),
                          "snoozed_until": item["snoozed_until"] if unique else None})
+            past = indexed.get("claude:index:" + ident)
+            if past and past["status"] in ("cooking", "needs_you"):
+                rows[-1]["last_observed_status"] = past["status"]
+                rows[-1]["last_observed_at"] = past["observed_at"]
         last = page[HISTORY_PAGE_SIZE - 1] if len(page) > HISTORY_PAGE_SIZE else None
         return {"rows": rows, "next": [last["last_seen"], last["provider"] + ":" + last["id"]] if last else None}
 

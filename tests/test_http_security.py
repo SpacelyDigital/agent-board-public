@@ -157,9 +157,12 @@ class LocalHTTPSecurityTests(unittest.TestCase):
         self.monitor.store.record_desktop_visits([("claude",project,"Project thread",time.time())])
         self.assertEqual(json.loads(action(dict(body,id=project))[2])["native_open_url"],
                          "claude://code/project/chan_archived123?thread=cmsg_archived123")
-        for scope in ("a"*64,"b"*64):
-            self.monitor.store.apply([dict(provider="claude",source_kind="project",id=project,project_scope=scope,
-                                          title="Private account",status="ready",event_id="done",updated_at=time.time())])
+        entry = dict(provider="claude", source_kind="project", id=project, title="Shared project title",
+                     project_name="Project", open_url="claude://code/project/chan_archived123?thread=cmsg_archived123",
+                     status="ready", event_id="finished", updated_at=time.time()+1)
+        self.monitor.store.apply([entry, dict(entry, project_scope="a"*64, updated_at=entry["updated_at"]+1)])
+        self.assertEqual(json.loads(action(dict(body,id=project))[2])["native_open_url"], entry["open_url"])
+        self.monitor.store.apply([dict(entry, project_scope="b"*64)])
         self.assertEqual(action(dict(body,id=project))[0],404)
         self.assertEqual(json.loads(action(body)[2]),{"provider":"claude","native_open_url":"https://claude.ai/chat/"+ident.split(":")[1]})
         self.assertEqual(self.request(path="/api/saved?before=bad")[0],400)

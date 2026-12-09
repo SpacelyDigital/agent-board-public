@@ -130,6 +130,7 @@ struct AttentionChat {
     let eventID: String
     let canOpen: Bool
     let eligible: Bool
+    let counted: Bool
     let refreshPending: Bool
     let attentionSince: Double?
     let reconfirmationSilent: Bool
@@ -154,6 +155,7 @@ struct AttentionChat {
             && value["catalog_only"] as? Bool != true && value["open_only"] as? Bool != true
             && (value["attention_eligible"] as? Bool ?? true) && !background && !sourceUnavailable && self.snoozedUntil <= now
             && (sample || value["notification_eligible"] as? Bool == true)
+        self.counted = self.eligible || (value["source_kind"] as? String == "desktop_project_index" && value["attention_eligible"] as? Bool == true && !sourceUnavailable && !background)
         self.refreshPending = value["refresh_pending"] as? Bool == true
         self.attentionSince = (value["attention_since"] as? NSNumber)?.doubleValue
         self.reconfirmationSilent = value["reconfirmation_silent"] as? Bool ?? false
@@ -607,7 +609,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         setupMenuItem?.isEnabled = !startingCollector && !sampleModeSelected
         sampleBoardItem?.title = sampleModeSelected ? "Return to Live Board" : "Show Sample Board"
         sampleBoardItem?.isEnabled = !startingCollector
-        let eligible = chats.filter { $0.eligible }
+        let eligible = chats.filter { $0.counted }
         let count = eligible.count
         if receivedInitialSnapshot {
             statusItem?.button?.title = " \(count)" + (collectorAvailable ? "" : "?")
@@ -953,7 +955,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
 
     @objc func openNextChat() {
-        guard let chat = chats.first(where: { $0.eligible && $0.canOpen }) else { return }
+        guard let chat = chats.first(where: { $0.counted && $0.canOpen }) else { return }
         performAction("open", key: chat.key, eventID: chat.eventID)
     }
 
@@ -1082,11 +1084,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         notifications.state = notificationsEnabled ? .on : .off
         content.addArrangedSubview(notifications)
         setupNotifications = notifications
-        let claudeChats = NSButton(checkboxWithTitle: "Show visible Claude Desktop chats", target: nil, action: nil)
+        let claudeChats = NSButton(checkboxWithTitle: "Show visible Claude Desktop chats and weekly usage", target: nil, action: nil)
         let chatGPTChats = NSButton(checkboxWithTitle: "Show visible ChatGPT desktop chats", target: nil, action: nil)
         let supportsDesktopChats = !runtime.sandboxed && !runtime.storeDistribution && !fixtureMode
         let claudeKey = "visibleClaudeChatsEnabled"
         let chatGPTKey = "visibleChatGPTChatsEnabled"
+        let sidebar = NSButton(checkboxWithTitle: "List chats from the selected apps’ sidebars", target: nil, action: nil)
         let enabledState: NSControl.StateValue = .on
         let disabledState: NSControl.StateValue = .off
         if supportsDesktopChats {
@@ -1094,6 +1097,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             chatGPTChats.state = defaults.bool(forKey: chatGPTKey) ? enabledState : disabledState
             content.addArrangedSubview(claudeChats)
             content.addArrangedSubview(chatGPTChats)
+            if runtime.localSourcesOnly {
+                sidebar.state = defaults.bool(forKey: "desktopSidebarEnabled") ? .on : .off
+                sidebar.toolTip = "Read conversation titles and links from the current sidebars and status from Claude’s project Threads list. The board saves observed project threads and your reviews on this Mac."
+                content.addArrangedSubview(sidebar)
+            }
             #if AGENT_BOARD_DIRECT
             if !ClaudeChatStatus.isTrusted {
                 let desktopAccess = NSButton(title: runtime.localSourcesOnly ? "Allow Desktop Status…" : "Allow Claude Desktop Status…", target: self,
@@ -1205,10 +1213,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let chatSourceChanged = supportsDesktopChats && (
             defaults.bool(forKey: claudeKey) != claudeChatsEnabled
             || defaults.bool(forKey: chatGPTKey) != chatGPTChatsEnabled
+            || (runtime.localSourcesOnly && defaults.bool(forKey: "desktopSidebarEnabled") != (sidebar.state == .on))
         )
         if supportsDesktopChats {
             defaults.set(claudeChatsEnabled, forKey: claudeKey)
             defaults.set(chatGPTChatsEnabled, forKey: chatGPTKey)
+            if runtime.localSourcesOnly { defaults.set(sidebar.state == .on, forKey: "desktopSidebarEnabled") }
         }
         defaults.set(true, forKey: "setupCompletedV1")
         if notifications.state == .on && !(notificationsEnabled && permissionAllowsNotifications) { toggleNotifications() }
@@ -1408,7 +1418,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         runtime.claudeChatsEnabled = !runtime.sandboxed && !runtime.storeDistribution && defaults.bool(forKey: "visibleClaudeChatsEnabled")
         #if AGENT_BOARD_DIRECT
         if runtime.claudeChatsEnabled {
-            runtime.claudeDesktopChatReader = { ClaudeChatStatus.statusSnapshot() }
+            let includeSidebar = runtime.localSourcesOnly && defaults.bool(forKey: "desktopSidebarEnabled")
+            runtime.claudeDesktopChatReader = { ClaudeChatStatus.statusSnapshot(includeSidebar: includeSidebar) }
         } else {
             runtime.claudeDesktopChatReader = nil
         }
@@ -1416,7 +1427,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         runtime.chatGPTChatsEnabled = !runtime.sandboxed && !runtime.storeDistribution && defaults.bool(forKey: "visibleChatGPTChatsEnabled")
         #if AGENT_BOARD_DIRECT
         if runtime.localSourcesOnly && runtime.chatGPTChatsEnabled {
-            runtime.chatGPTDesktopChatReader = { ChatGPTChatStatus.statusSnapshot() }
+            let includeSidebar = defaults.bool(forKey: "desktopSidebarEnabled")
+            runtime.chatGPTDesktopChatReader = { ChatGPTChatStatus.statusSnapshot(includeSidebar: includeSidebar) }
         } else { runtime.chatGPTDesktopChatReader = nil }
         #endif
         csrfToken = nil

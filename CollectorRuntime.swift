@@ -150,6 +150,7 @@ final class NativeLaunchLease {
 
     #if AGENT_BOARD_DIRECT
     private var lastPublishedChats: [DesktopStatusProvider: [[String: String]]] = [:]
+    private var publishedWeekly: ClaudeChatStatus.WeeklyUsage?
     private var lastPublishedAt: [DesktopStatusProvider: TimeInterval] = [:]
 
     func statusURL(_ provider: DesktopStatusProvider) -> URL {
@@ -159,24 +160,31 @@ final class NativeLaunchLease {
     func clearStatus(_ provider: DesktopStatusProvider) {
         lastPublishedChats.removeValue(forKey: provider)
         lastPublishedAt.removeValue(forKey: provider)
+        if provider == .claude { publishedWeekly = nil }
         if descriptor >= 0 { _ = Self.removeStatus(provider, instance: instance, directory: directory, path: path) }
     }
 
-    func writeStatus(_ provider: DesktopStatusProvider, chats: [[String: String]], observedAt: TimeInterval, publishEmpty: Bool = false) throws {
+    func writeStatus(_ provider: DesktopStatusProvider, chats: [[String: String]], observedAt: TimeInterval, publishEmpty: Bool = false, weekly: ClaudeChatStatus.WeeklyUsage? = nil) throws {
         guard descriptor >= 0, chats.count <= 64, observedAt.isFinite, observedAt > 0,
               Self.markerMatchesDescriptor(descriptor, directory: directory, name: name, path: path) else {
             throw CollectorRuntime.RuntimeError.unavailable
         }
         // Positive evidence expires after 12s. A successful empty scan carries
         // no chat data and needs only one heartbeat per minute.
-        if chats.isEmpty && !publishEmpty {
+        if chats.isEmpty && !publishEmpty && weekly == nil {
             if lastPublishedChats[provider] != [] { clearStatus(provider); lastPublishedChats[provider] = [] }
             return
         }
         let renewAfter: TimeInterval = chats.isEmpty ? 60 : 6
-        if chats == lastPublishedChats[provider], let last = lastPublishedAt[provider],
+        if chats == lastPublishedChats[provider], (provider != .claude || weekly == publishedWeekly), let last = lastPublishedAt[provider],
            observedAt >= last, observedAt - last < renewAfter { return }
-        let encoded = try JSONSerialization.data(withJSONObject: ["observed_at": observedAt, "chats": chats])
+        var packet: [String: Any] = ["observed_at": observedAt, "chats": chats]
+        if provider == .claude, let weekly {
+            var reading: [String: Any] = ["used_percent": weekly.usedPercent, "observed_at": weekly.observedAt]
+            reading["reset_label"] = weekly.resetLabel
+            packet["weekly_usage"] = reading
+        }
+        let encoded = try JSONSerialization.data(withJSONObject: packet)
         guard encoded.count <= Self.maxChatStatusBytes else { throw CollectorRuntime.RuntimeError.unavailable }
         let target = statusURL(provider).lastPathComponent
         let temporary = "." + provider.rawValue + "-chat-status-" + instance + ".tmp"
@@ -205,6 +213,7 @@ final class NativeLaunchLease {
         } else if errno != ENOENT || renameatx_np(directory, temporary, directory, target, UInt32(RENAME_EXCL)) != 0 {
             throw CollectorRuntime.RuntimeError.unavailable
         }
+        if provider == .claude { publishedWeekly = weekly }
         lastPublishedChats[provider] = chats
         lastPublishedAt[provider] = observedAt
     }
@@ -309,6 +318,8 @@ final class CollectorRuntime {
     var claudeChatsEnabled = false
     var chatGPTChatsEnabled = false
     #if AGENT_BOARD_DIRECT
+    private var weeklyUsage: ClaudeChatStatus.WeeklyUsage?
+    private var weeklyCheckAfter: TimeInterval = 0
     var claudeDesktopChatReader: (@Sendable () -> [[String: String]]?)?
     var chatGPTDesktopChatReader: (@Sendable () -> [[String: String]]?)?
     private var desktopChatPolls: [DesktopStatusProvider: DispatchWorkItem] = [:]
@@ -791,15 +802,23 @@ final class CollectorRuntime {
     private func pollDesktopChats(_ provider: DesktopStatusProvider, generation expected: UUID) {
         let reader = provider == .claude ? claudeDesktopChatReader : chatGPTDesktopChatReader
         guard expected == generation, ready, let read = reader else { return }
+        let checkWeekly = provider == .claude && localSourcesOnly && ProcessInfo.processInfo.systemUptime >= weeklyCheckAfter
         desktopChatQueue.async { [weak self] in
             let observed = Date().timeIntervalSince1970
             let chats = read()
+            let weekly = checkWeekly && chats != nil ? DesktopChatAccessibilityReader(profile: .claude).weeklyUsage() : nil
             DispatchQueue.main.async { [weak self] in
                 guard let self, expected == self.generation, self.ready, self.process?.isRunning == true,
                       let launchLease = self.launchLease else { return }
                 if let chats, Date().timeIntervalSince1970 - observed < 8 {
-                    try? launchLease.writeStatus(provider, chats: chats, observedAt: observed, publishEmpty: self.localSourcesOnly)
+                    if checkWeekly {
+                        self.weeklyUsage = weekly
+                        self.weeklyCheckAfter = ProcessInfo.processInfo.systemUptime + 15
+                    }
+                    try? launchLease.writeStatus(provider, chats: chats, observedAt: observed, publishEmpty: self.localSourcesOnly,
+                                                 weekly: provider == .claude ? self.weeklyUsage : nil)
                 } else {
+                    if provider == .claude { self.weeklyUsage = nil; self.weeklyCheckAfter = 0 }
                     launchLease.clearStatus(provider)
                 }
                 let work = DispatchWorkItem { [weak self] in self?.pollDesktopChats(provider, generation: expected) }
@@ -815,6 +834,8 @@ final class CollectorRuntime {
         generation = UUID()
         ready = false
         #if AGENT_BOARD_DIRECT
+        weeklyUsage = nil
+        weeklyCheckAfter = 0
         for poll in desktopChatPolls.values { poll.cancel() }
         desktopChatPolls.removeAll()
         for provider in DesktopStatusProvider.allCases { launchLease?.clearStatus(provider) }

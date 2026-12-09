@@ -137,6 +137,10 @@ class Monitor:
                     or stat.S_IMODE(info.st_mode) != 0o700):
                 raise ValueError("Sample data requires a regular private directory.")
         self.store = BoardStore(board_directory / "board.sqlite3")
+        self.remote_catalog = None
+        if not (sandbox or sample_mode or store_profile):
+            from remote_codex_catalog import RemoteCodexCatalog
+            self.remote_catalog = RemoteCodexCatalog(board_directory)
         self.sandbox = sandbox
         self.store_profile = store_profile
         self.sample_mode = sample_mode
@@ -630,8 +634,8 @@ class Monitor:
     def _show_local_project_work(self, snapshot, now):
         if not self.active_project_workers:
             return
-        # Local worker IDs carry no project/thread identity. Prefer the exact
-        # working parent when available; a merely open thread is not evidence.
+        # A worker has a local session ID, but no mapping to a project thread.
+        # A different working project cannot prove that it owns this session.
         workers = []
         for row in snapshot["background"]:
             proof = self.active_project_workers.get(row["key"])
@@ -642,18 +646,18 @@ class Monitor:
                 workers.append(row)
         if not workers:
             return
-        if any(row.get("source_kind") in ("project", "visible_project")
-               and row["status"] == "cooking" and not row.get("source_unavailable")
-               for row in snapshot["sessions"]):
-            return
-        if len(workers) == 1:
+        working_project = any(row.get("source_kind") in ("project", "visible_project")
+                              and row["status"] == "cooking" and not row.get("source_unavailable")
+                              for row in snapshot["sessions"])
+        if len(workers) == 1 and not working_project:
             row = workers[0]
             snapshot["background"].remove(row)
             row.pop("background_reason", None)
         else:
             row = {"key": "summary:claude-project-workers", "id": "active-project-workers",
                    "provider": "claude", "source_kind": "project_worker_summary",
-                   "title": f"Claude is working in {len(workers)} project sessions",
+                   "title": "Claude is working in a local project session" if len(workers) == 1
+                            else f"Claude is working in {len(workers)} project sessions",
                    "status": "cooking", "updated_at": max(item["updated_at"] for item in workers),
                    "open_label": "Show sessions", "can_open": False,
                    "detail": "Open Background to see the individual local project sessions.",
@@ -669,9 +673,12 @@ class Monitor:
             desktop_scopes = {provider: source.ownership_scope() for provider, source in self.desktop_views.items()
                               if hasattr(source, "ownership_scope")}
             working_keys = self._visible_project_work(now, desktop_scopes.get("claude"))
+            view = self.desktop_views.get("claude")
+            index = view.current_index(now) if view and self.local_sources_only else {}
+            index_keys = {"claude:index:" + ident for ident in index}
             snapshot = self.store.snapshot(hidden_desktop_providers=self.hidden_desktop_providers,
                                            project_scope=self.project_scope, reviewed_before=reviewed_before,
-                                           working_keys=working_keys)
+                                           working_keys=working_keys, index_keys=tuple(sorted(index_keys)))
             for provider, source in self.desktop_views.items():
                 if self.local_sources_only:
                     for item in source.visible_chats(now).values():
@@ -695,6 +702,10 @@ class Monitor:
                         continue
                     source_id = item["provider"]
                     desktop_chat = self.desktop_views.get(source_id) if item.get("source_kind") == "desktop_chat" else None
+                    if item.get("source_kind") == "desktop_project_index":
+                        item["visible_only"] = True
+                        item["notification_eligible"] = bool(item.get("notification_eligible") and view
+                                                            and item["id"] in view.announced_waits)
                     if (item.get("source_kind") == "desktop_chat" or item.get("visible_only")) and source_id in self.desktop_chat_sources:
                         source_id = self.desktop_chat_sources[source_id].source_id
                     elif source_id == "claude" and (item.get("source_kind") == "project"
@@ -745,7 +756,7 @@ class Monitor:
             for item in snapshot["sessions"]:
                 item["attention_eligible"] = bool(
                     item["status"] in ("ready", "needs_you") and not item.get("source_unavailable")
-                    and item.get("snoozed_until", 0) <= now and (self.sample_mode or item.get("notification_eligible")))
+                    and item.get("snoozed_until", 0) <= now and (self.sample_mode or item.get("notification_eligible") or item.get("source_kind") == "desktop_project_index"))
             snapshot["attention_count"] = sum(item["attention_eligible"] for item in snapshot["sessions"])
             snapshot.update({"sources": sources, "now": now, "last_scan": self.last_scan,
                              "monitor_ready": any(src.get("available") is True for src in sources) or (self.last_scan is not None and self.refresh_health()["status"]),
@@ -753,10 +764,32 @@ class Monitor:
                              "store_profile": self.store_profile})
             if self.local_sources_only:
                 current = {(row["provider"], row["id"]) for group in ("sessions", "background")
-                           for row in snapshot[group] if row.get("visible_only")}
+                           for row in snapshot[group] if row.get("visible_only")} | {("claude", ident) for ident in index}
                 snapshot["saved_count"] = self.store.saved_desktop_archive(current)
+                listed = [row for source in self.desktop_views.values() for row in source.listed_chats(now).values()]
+                if listed:
+                    saved = self.store.saved_desktop_keys((row["provider"], row["id"]) for row in listed)
+                    snapshot["sidebar_chats"] = [
+                        {**row, "saved": (row["provider"], row["id"]) in saved}
+                        for row in listed if (row["provider"], row["id"]) not in current
+                    ]
+                if self.remote_catalog is not None:
+                    remote_rows = self.remote_catalog.rows(now)
+                    if remote_rows:
+                        local = self.store.session_ids("codex", (row["id"] for row in remote_rows))
+                        additional = [row for row in remote_rows if row["id"] not in local]
+                        if additional:
+                            snapshot.setdefault("sidebar_chats", []).extend(additional)
             with self.usage_lock:
                 snapshot["usage"] = copy.deepcopy(self.usage)
+            view = self.desktop_views.get("claude")
+            if self.local_sources_only and view and view.available and view.weekly_usage:
+                reading = view.weekly_usage
+                if now <= reading["stale_at"] and view.observed_at >= now - view.MAX_AGE:
+                    for index, local in enumerate(snapshot["usage"]):
+                        if local["id"] == "claude" and (not local.get("available") or local.get("stale")
+                                                      or reading["updated_at"] >= (local.get("updated_at") or 0)):
+                            snapshot["usage"][index] = copy.deepcopy(reading)
             return snapshot
         except (sqlite3.DatabaseError, OSError):
             # A failed read cannot leave the last successful footer claiming
@@ -773,8 +806,16 @@ class Monitor:
         with self.lock:
             now = time.time()
             current = {(provider_id, key) for provider_id, view in self.desktop_views.items()
-                       for key in view.visible_chats(now)}
+                       for key in (*view.visible_chats(now), *view.current_index(now))}
             return self.store.saved_desktop_archive(current, include_rows=True, provider=provider, before=before, ident=ident)
+
+    def indexed_project(self, key):
+        with self.lock:
+            view = self.desktop_views.get("claude")
+            ident = key.removeprefix("claude:index:")
+            if not view or ident not in view.current_index(time.time()):
+                return None
+            return self.store.get(key)
 
     def open_desktop_chat(self, key):
         with self.lock:
@@ -782,8 +823,10 @@ class Monitor:
             source = self.desktop_views.get(provider)
             if source is None:
                 return None
-            rows = source.visible_chats(time.time()) if self.local_sources_only else source.open_chats(time.time())
-            return rows.get(ident)
+            now = time.time()
+            if self.local_sources_only:
+                return source.visible_chats(now).get(ident) or source.listed_chats(now).get(ident)
+            return source.open_chats(now).get(ident)
 
 
 class BoardHTTPServer(ThreadingHTTPServer):
@@ -1095,7 +1138,11 @@ class Handler(BaseHTTPRequestHandler):
         try:
             provider, _, ident = key.partition(":")
             local_window = None
-            if getattr(self.monitor, "local_sources_only", False) and ident.startswith((DESKTOP_CHAT_ID_PREFIX, "project:")):
+            if provider == "claude" and ident.startswith("index:"):
+                local_window = self.monitor.indexed_project(key)
+                if local_window is None:
+                    raise KeyError(key)
+            elif getattr(self.monitor, "local_sources_only", False) and ident.startswith((DESKTOP_CHAT_ID_PREFIX, "project:")):
                 local_window = self.monitor.open_desktop_chat(key) if action == "open" else None
                 if local_window is None:
                     raise KeyError(key)
@@ -1371,8 +1418,12 @@ class DesktopChatSource:
         self.source_id = self.provider + "_chats"
         self.cooking = {}
         self.idle = {}
+        self.listed = {}
         self.observed_at = None
         self.content_hash = None
+        self.weekly_usage = None
+        self.indexed = {}
+        self.announced_waits = set()
         self.available = False
 
     @staticmethod
@@ -1383,6 +1434,9 @@ class DesktopChatSource:
         return value
 
     def valid_snapshot_shape(self, value):
+        if (isinstance(value, dict) and self.provider == "claude" and self.visible_only and
+                set(value) == {"observed_at", "chats", "weekly_usage"}):
+            return True
         if isinstance(value, dict) and set(value) == {"observed_at", "chats"}:
             return True
         if not isinstance(value, dict) or set(value) != {"observed_at", "chats", "diagnostics"}:
@@ -1420,24 +1474,45 @@ class DesktopChatSource:
             if (not isinstance(ident, str) or ident in chats or not isinstance(title, str)
                     or len(title) > 500 or any(0xd800 <= ord(char) <= 0xdfff for char in title)):
                 raise ValueError("Invalid desktop chat.")
+            if status == "listed":
+                key = ident if ident.startswith("project:") else DESKTOP_CHAT_ID_PREFIX + ident
+                if not self.visible_only or not saved_desktop_identity(self.provider, key):
+                    raise ValueError("Invalid sidebar chat.")
+                title = " ".join(title.split())
+                if not title or (ident.startswith("project:") and ":thread:" not in ident):
+                    raise ValueError("Invalid sidebar chat.")
+                chats[ident] = (title, status)
+                continue
             if (self.provider == "claude" and re.fullmatch(
                     r"project:chan_[A-Za-z0-9_]{6,120}:thread:cmsg_[A-Za-z0-9_]{6,120}", ident)):
-                if status not in ("cooking", "open") or len(title) > 160:
+                index_state = self.visible_only and status in ("index_working", "index_needs_input", "index_idle", "index_resolved")
+                if (not index_state and status not in ("cooking", "open")) or len(title) > 160:
                     raise ValueError("Invalid desktop project thread.")
                 chats[ident] = (" ".join(title.split()) or "Claude project thread", status)
                 continue
-            open_route = self.provider == "claude" and status == "open" and DESKTOP_CHAT_ID.fullmatch(ident)
+            open_route = status == "open" and DESKTOP_CHAT_ID.fullmatch(ident)
             if not valid_desktop_chat_id(self.provider, ident) or (not open_route and status not in ("cooking", "idle")):
                 raise ValueError("Invalid desktop chat.")
             title = " ".join(title.split())
             if not title and not DESKTOP_CHAT_ID.fullmatch(ident):
                 raise ValueError("An unlinked desktop chat requires an observed title.")
             chats[ident] = (title or f"{self.name} chat", status)
-        return observed, fingerprint[-1], chats
+        weekly = value.get("weekly_usage")
+        desktop_usage = None
+        if isinstance(weekly, dict) and set(weekly) in ({"used_percent", "observed_at"}, {"used_percent", "observed_at", "reset_label"}):
+            used, seen, reset = weekly.get("used_percent"), weekly.get("observed_at"), weekly.get("reset_label")
+            if (BoardStore._finite_number(used) and 0 <= used <= 100 and BoardStore._finite_number(seen)
+                    and now - 30 <= seen <= now + 2 and (reset is None or isinstance(reset, str)
+                    and re.fullmatch(r"Resets (Mon|Tue|Wed|Thu|Fri|Sat|Sun) (1[0-2]|[1-9]):[0-5][0-9] [AP]M", reset))):
+                desktop_usage = {"id": "claude", "name": "Claude", "source": "desktop_control",
+                                 "available": True, "stale": False, "updated_at": seen, "stale_at": seen + 30,
+                                 "windows": [{"id": "weekly", "label": "Weekly", "remaining_percent": 100 - used,
+                                              "reset_at": None, "reset_label": reset}]}
+        return observed, fingerprint[-1], chats, desktop_usage
 
     def scan(self, store, now):
         try:
-            observed, content_hash, chats = self.read_snapshot(now)
+            observed, content_hash, chats, weekly_usage = self.read_snapshot(now)
             if self.observed_at is not None:
                 if observed < self.observed_at or (observed == self.observed_at and content_hash != self.content_hash):
                     raise ValueError("Desktop chat status is out of order.")
@@ -1445,8 +1520,18 @@ class DesktopChatSource:
                     return self.health()
             prior = (self.cooking if self.observed_at is not None
                      and observed - self.observed_at <= self.MAX_AGE else {})
-            observations, cooking, idle = [], {}, {}
+            indexed = {ident: (title, state) for ident, (title, state) in chats.items() if state.startswith("index_")}
+            consecutive = self.available and self.observed_at is not None and observed - self.observed_at <= self.MAX_AGE
+            announced_waits = {ident for ident, (_, state) in indexed.items() if state == "index_needs_input"
+                               and consecutive and (ident in self.announced_waits or self.indexed.get(ident, (None, None))[1] == "index_working")}
+            observations, cooking, idle, listed = [], {}, {}, {}
             for ident, (title, state) in chats.items():
+                if state == "listed":
+                    key = ident if ident.startswith("project:") else DESKTOP_CHAT_ID_PREFIX + ident
+                    listed[key] = title
+                    continue
+                if ident in indexed:
+                    continue
                 if ident.startswith("project:"):
                     if self.visible_only:
                         if state == "cooking":
@@ -1480,10 +1565,16 @@ class DesktopChatSource:
                           for ident, title in idle.items()]
                 visits.extend((self.provider, ident, title, observed)
                               for ident, (_, title) in cooking.items())
+                if indexed:
+                    self.record_index(store, indexed, observed, announced_waits)
+                    visits.extend((self.provider, ident, title, observed) for ident, (title, _) in indexed.items())
                 store.record_desktop_visits(visits)
             elif observations:
                 store.apply(observations, now)
-            self.cooking, self.idle = cooking, idle
+            self.cooking, self.idle, self.listed = cooking, idle, listed
+            self.announced_waits = announced_waits
+            self.indexed = indexed
+            self.weekly_usage = weekly_usage
             self.observed_at, self.content_hash = observed, content_hash
             self.available = True
         except (OSError, ValueError, RecursionError, sqlite3.DatabaseError):
@@ -1491,8 +1582,44 @@ class DesktopChatSource:
             # saved reply or its Review acknowledgement.
             self.cooking.clear()
             self.idle.clear()
+            self.listed.clear()
+            self.weekly_usage = None
+            self.indexed = {}
+            self.announced_waits = set()
             self.available = False
         return self.health()
+
+    def record_index(self, store, indexed, observed, announced_waits):
+        previous = store.get_many("claude:index:" + ident for ident in indexed)
+        changes = []
+        for ident, (title, state) in indexed.items():
+            prior = previous.get("claude:index:" + ident)
+            active = state in ("index_needs_input", "index_working")
+            if not active and prior is None:
+                continue
+            status = {"index_working": "cooking", "index_needs_input": "needs_you"}.get(state, "disconnected")
+            if prior and prior["status"] == status and prior["automatic_title"] == title:
+                continue
+            same = prior and prior["status"] == status
+            stamp = prior["updated_at"] if same else observed
+            # Only the provider's explicit transitions start a new event. Reopening
+            # the index or restarting the app must not advance a wait or undo Review.
+            generation = prior["turn_id"] if same else str(stamp)
+            detail = {"cooking": "Claude lists this project thread as working.",
+                      "needs_you": "Claude lists this project thread under Waiting on you.",
+                      "disconnected": "Claude no longer lists this thread as waiting or working."}[status]
+            changes.append({"provider": "claude", "id": ident, "title": title, **self.window_fields(ident),
+                            "source_kind": "desktop_project_index", "status": status, "event_id": generation,
+                            "turn_id": generation, "updated_at": stamp, "detail": detail,
+                            "confirmed_live": active, "notification_eligible": ident in announced_waits})
+        if changes:
+            store.apply(changes, observed)
+
+    def current_index(self, now):
+        if not self.available or self.observed_at is None or not 0 <= now - self.observed_at <= self.MAX_AGE:
+            return {}
+        return {ident: state for ident, (_, state) in self.indexed.items()
+                if state in ("index_working", "index_needs_input")}
 
     def open_chats(self, now):
         if not self.available or self.observed_at is None or not now - self.MAX_AGE <= self.observed_at <= now + 2:
@@ -1519,6 +1646,13 @@ class DesktopChatSource:
                            "detail": f"{self.name} shows this conversation is working.",
                            "notification_eligible": False, **self.window_fields(ident)}
         return rows
+
+    def listed_chats(self, now):
+        if (not self.visible_only or not self.available or self.observed_at is None
+                or not 0 <= now - self.observed_at <= self.MAX_AGE):
+            return {}
+        return {ident: {"provider": self.provider, "id": ident, "title": title, **self.window_fields(ident)}
+                for ident, title in self.listed.items()}
 
     def window_fields(self, ident):
         if ident.startswith("project:"):
@@ -1559,10 +1693,10 @@ class ChatGPTDesktopChatSource(DesktopChatSource):
     open_label = "Open ChatGPT"
     allow_window_ids = True
     def read_snapshot(self, now):
-        observed, fingerprint, chats = super().read_snapshot(now)
+        observed, fingerprint, chats, weekly = super().read_snapshot(now)
         if not self.allow_window_ids:
             chats = {ident: value for ident, value in chats.items() if DESKTOP_CHAT_ID.fullmatch(ident)}
-        return observed, fingerprint, chats
+        return observed, fingerprint, chats, weekly
 
     def health(self):
         health = super().health()

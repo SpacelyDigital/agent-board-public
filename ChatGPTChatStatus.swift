@@ -16,9 +16,15 @@ enum ChatGPTChatStatus {
         #endif
     }
 
-    static func statusSnapshot() -> [[String: String]]? {
+    static func statusSnapshot(includeSidebar: Bool = false) -> [[String: String]]? {
         guard isTrusted else { return nil }
-        return verifiedWindowRows(readWithDiagnostics().readings)
+        let rows = verifiedWindowRows(readWithDiagnostics().readings)
+        #if AGENT_BOARD_DIRECT
+        if includeSidebar {
+            return DesktopChatAccessibilityReader(profile: profile).appendingSidebar(to: rows)
+        }
+        #endif
+        return rows
     }
 
     static func verifiedWindowRows(_ readings: [ClaudeChatStatus.Reading]) -> [[String: String]] {
@@ -42,6 +48,10 @@ enum ChatGPTChatStatus {
 
     static func currentDesktopLinkID(from url: URL, current: String?) -> String? {
         guard current == "page" else { return nil }
+        return desktopLinkID(from: url)
+    }
+
+    static func desktopLinkID(from url: URL) -> String? {
         if let id = chatID(from: url) { return id }
         guard let parts = desktopParts(url) else { return nil }
         return chatID(fromPath: parts.percentEncodedPath)

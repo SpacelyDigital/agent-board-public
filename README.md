@@ -2,11 +2,21 @@
 
 Agent Board shows which coding chats are working, waiting for input or ready to review. Open returns to the original chat. Reviewed keeps a local history and leaves the source chat intact.
 
+## Remote Codex chats in the direct edition
+
+**Chats in app catalogs** can also display a recent remote Codex inventory captured by the Codex desktop app. To refresh it from a Codex desktop task, use the desktop `list_threads` action with `mode: recent` and `limit: 50`. Import the returned version 4 JSON object with its original capture time. The importer accepts the object on standard input and writes only remote Codex thread IDs, titles, and the capture time to the current user’s private Agent Board data directory. A later capture replaces the earlier one. The recent list covers up to 50 entries across providers and hosts, plus pinned chats.
+
+```sh
+python3 remote_codex_catalog.py --captured-at <unix-seconds-at-capture> < desktop-recent.json
+```
+
+The board picks up the local import on its next refresh and drops it after seven days. Imported names stay out of Cooking, Needs your attention, history, and notifications. Open the original host in Codex to check progress. Remove `~/Library/Application Support/Agent Board/data/remote-codex-catalog.json` to clear the catalog immediately. Agent Board does not connect to a remote computer or refresh this export on its own.
+
 ## Editions
 
-The direct Mac edition monitors local Codex and Claude Code sessions. With Accessibility permission, it can show activity in visible Claude and ChatGPT desktop windows that expose an exact conversation link. It can also show an active visible Claude project thread and local Codex usage when the source reports it. The Store edition uses read-only grants to the selected coding-session folders. Both editions run on Apple silicon with macOS 13 or later.
+The direct Mac edition monitors local Codex and Claude Code sessions. With Accessibility access, it also reads status from supported Claude and ChatGPT desktop windows and can display Claude’s weekly all-models allowance beside Codex usage. Enable **List chats from the selected apps’ sidebars** in Setup and Permissions to see discovered chats. An open Claude project’s Threads list can confirm which threads are Working or Waiting on you. Claude’s **Open in new window** action lets you leave that list open while working elsewhere. Previously observed project threads are available under **Saved on this Mac**.
 
-[Direct build 106](https://github.com/SpacelyDigital/agent-board-public/releases/tag/full-0.2.5-build106-candidate) shows recognized open Claude conversations on the board. Expand **Saved on this Mac** to find previously recorded chats and project threads. Live activity, saved visits, and quota readings are separate. In Setup and Permissions, **Connect Claude Usage…** opens instructions for the optional local quota exporter. [Coding-only preview 107](https://github.com/SpacelyDigital/agent-board-public/releases/tag/coding-only-0.2.5-build107-preview) uses the same source and a separate bundle identifier. The preview has not been delivered to TestFlight or submitted for review.
+The coding-only edition uses read-only grants for the selected coding-session folders. Both editions run on Apple silicon with macOS 13 or later. For the separate downloads, see [Direct build 110](https://github.com/SpacelyDigital/agent-board-public/releases/tag/full-0.2.5-build110-candidate) and [Coding-only preview 111](https://github.com/SpacelyDigital/agent-board-public/releases/tag/coding-only-0.2.5-build111-preview).
 
 ## Rebuilding the public source
 
@@ -97,8 +107,9 @@ Opening a chat does not mark it reviewed. New activity brings a reviewed chat
 back. Review and Snooze use the displayed event revision so a stale card cannot
 silence newer work. Cooking shows a local Claude project session while a verified assistant
 or tool step is recent, or its running process reports it is busy. If several sessions
-are active, **Show sessions** opens them in Background. When an open project thread
-is visibly working, Cooking shows that thread and the local workers stay in Background.
+are active, **Show sessions** opens them in Background. When a visible project thread
+and a local session are both working, Cooking shows the thread and a **Show sessions**
+control. Claude does not identify which project thread owns a local session.
 Finishing an internal session does not trigger a reply alert.
 Names, placement, review state and appearance persist locally.
 

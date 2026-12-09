@@ -1179,9 +1179,9 @@ Build a dashboard showing aircraft near the TV.
                          [("Prepare release", "claude://code/continue?session=local_123")])
         self.assertFalse(one["background"])
 
-        # An open project without an active reading cannot swallow local work.
-        # Only a fresh positively working parent takes precedence over a worker.
-        for parent_status, expected in (("disconnected", True), ("cooking", False)):
+        # There is no source relationship between the visible project and the
+        # local session. Both stay reachable when they are working at once.
+        for parent_status in ("disconnected", "cooking"):
             snap = board.store.snapshot()
             parent = {"key": "claude:project:chan_fixture:thread:cmsg_fixture", "provider": "claude",
                       "source_kind": "visible_project", "status": parent_status}
@@ -1189,10 +1189,16 @@ Build a dashboard showing aircraft near the TV.
             snap["sessions"].extend((parent, ordinary))
             board._show_local_project_work(snap, time.time())
             self.assertIn(ordinary, snap["sessions"])
-            self.assertIs(any(r.get("id") == "session-1" for r in snap["sessions"]), expected)
-            if not expected:
-                self.assertTrue(snap["background"][0]["active_project_worker"])
-                self.assertTrue(snap["background"][0]["can_open"])
+            self.assertIn(parent, snap["sessions"])
+            if parent_status == "cooking":
+                summary, = [r for r in snap["sessions"] if r.get("source_kind") == "project_worker_summary"]
+                self.assertEqual(summary["open_label"], "Show sessions")
+                self.assertFalse(summary["notification_eligible"])
+                worker, = snap["background"]
+                self.assertTrue(worker["active_project_worker"] and worker["can_open"])
+                self.assertEqual(worker["id"], "session-1")
+            else:
+                self.assertTrue(any(r.get("id") == "session-1" for r in snap["sessions"]))
         expired = board.store.snapshot()
         board._show_local_project_work(expired, time.time() + claude_source.INFERRED_ACTIVE_SECONDS)
         self.assertFalse(expired["sessions"])

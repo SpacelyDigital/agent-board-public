@@ -125,9 +125,17 @@ enum ClaudeChatStatus {
 
     /// Only publish recognized chat identities and controls. A missing grant
     /// is distinct from a successful scan with no eligible chat windows.
-    static func statusSnapshot() -> [[String: String]]? {
+    static func statusSnapshot(includeSidebar: Bool = false) -> [[String: String]]? {
         guard isTrusted else { return nil }
-        return read().map { ["id": $0.id, "title": $0.title, "status": $0.status.rawValue] }
+        let rows = read().map { ["id": $0.id, "title": $0.title, "status": $0.status.rawValue] }
+        #if AGENT_BOARD_DIRECT
+        if includeSidebar {
+            let index = DesktopChatAccessibilityReader(profile: .claude).projectIndex()
+            let combined = mergeProjectIndex(index, with: rows)
+            return DesktopChatAccessibilityReader(profile: .claude).appendingSidebar(to: combined)
+        }
+        #endif
+        return rows
     }
 
     static func readWithDiagnostics() -> Scan {
@@ -149,24 +157,72 @@ enum ClaudeChatStatus {
     }
 
     #if AGENT_BOARD_DIRECT
-    static func projectThreadID(from url: URL) -> String? {
+    struct WeeklyUsage: Equatable, Sendable {
+        let usedPercent: Double
+        let resetLabel: String?
+        let observedAt: TimeInterval
+
+        static func parse(_ label: String, at time: TimeInterval) -> Self? {
+            guard label.utf8.count <= 200 else { return nil }
+            let fields = label.components(separatedBy: ", ")
+            let prefix = "Usage: Weekly · all models: "
+            guard let first = fields.first, first.hasPrefix(prefix), first.hasSuffix("%") else { return nil }
+            let number = String(first.dropFirst(prefix.count).dropLast())
+            guard number.range(of: #"^[0-9]{1,3}(?:\.[0-9]{1,2})?$"#, options: .regularExpression) != nil,
+                  let value = Double(number), (0...100).contains(value) else { return nil }
+            let reset = fields.dropFirst().first { $0.range(of: #"^Resets (Mon|Tue|Wed|Thu|Fri|Sat|Sun) (1[0-2]|[1-9]):[0-5][0-9] [AP]M$"#, options: .regularExpression) != nil }
+            return .init(usedPercent: value, resetLabel: reset, observedAt: time)
+        }
+    }
+
+    static func mergeProjectIndex(_ index: [[String: String]], with windows: [[String: String]]) -> [[String: String]] {
+        var result = windows
+        let positions = Dictionary(uniqueKeysWithValues: windows.enumerated().compactMap { offset, row in
+            row["id"].map { ($0, offset) }
+        })
+        for indexed in index {
+            guard let id = indexed["id"] else { continue }
+            if let offset = positions[id] {
+                if result[offset]["status"] != "cooking" { result[offset] = indexed }
+            } else if result.count < 64 { result.append(indexed) }
+        }
+        return result
+    }
+
+    static func projectChannel(from url: URL) -> String? {
+        guard let route = projectRoute(url), route.query == nil || projectThreadID(from: url) != nil else { return nil }
+        return route.channel
+    }
+
+    private static func validProjectIdentifier(_ value: String, prefix: String) -> Bool {
+        guard value.hasPrefix(prefix) else { return false }
+        let bytes = value.utf8.dropFirst(prefix.utf8.count)
+        return (6...120).contains(bytes.count) && bytes.allSatisfy {
+            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 95
+        }
+    }
+
+    private static func projectRoute(_ url: URL) -> (channel: String, query: String?)? {
         guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
               parts.scheme?.lowercased() == "https", parts.percentEncodedHost?.lowercased() == "claude.ai",
               parts.user == nil, parts.password == nil, parts.port == nil || parts.port == 443,
-              parts.fragment == nil, let query = parts.percentEncodedQuery, query.hasPrefix("thread=") else { return nil }
+              parts.fragment == nil else { return nil }
         let path = parts.percentEncodedPath
         guard let prefix = ["/epitaxy/project/", "/code/project/"].first(where: { path.hasPrefix($0) }) else { return nil }
         let channel = String(path.dropFirst(prefix.count))
+        return validProjectIdentifier(channel, prefix: "chan_") ? (channel, parts.percentEncodedQuery) : nil
+    }
+
+    static func isProjectOverview(_ url: URL) -> Bool {
+        guard let route = projectRoute(url) else { return false }
+        return route.query == nil
+    }
+
+    static func projectThreadID(from url: URL) -> String? {
+        guard let route = projectRoute(url), let query = route.query, query.hasPrefix("thread=") else { return nil }
         let thread = String(query.dropFirst("thread=".count))
-        func valid(_ value: String, prefix: String) -> Bool {
-            guard value.hasPrefix(prefix) else { return false }
-            let bytes = value.utf8.dropFirst(prefix.utf8.count)
-            return (6...120).contains(bytes.count) && bytes.allSatisfy {
-                (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 95
-            }
-        }
-        guard valid(channel, prefix: "chan_"), valid(thread, prefix: "cmsg_") else { return nil }
-        return "project:" + channel + ":thread:" + thread
+        guard validProjectIdentifier(thread, prefix: "cmsg_") else { return nil }
+        return "project:" + route.channel + ":thread:" + thread
     }
     #endif
 
@@ -430,8 +486,8 @@ final class DesktopChatAccessibilityReader {
         "AXMenu", "AXMenuItem", "AXTabGroup", "AXDisclosureTriangle",
     ]
 
-    // General AX reads exclude values, text ranges and selected text. A single
-    // verified project status slot has its own exact-match accessor below.
+    // General AX reads exclude values, text ranges and selected text. Only
+    // verified fixed project status slots have exact-match accessors.
     private enum Attribute: String {
         case windows = "AXWindows", children = "AXChildren"
         case mainWindow = "AXMainWindow", focusedWindow = "AXFocusedWindow", visibleChildren = "AXVisibleChildren"
@@ -611,6 +667,323 @@ final class DesktopChatAccessibilityReader {
         return .init(readings: readings.values.sorted { $0.id < $1.id }, diagnostics: diagnostics)
     }
 
+    /// Only inspect controls adjacent to a recognized Claude composer's text field.
+    func weeklyUsage() -> ClaudeChatStatus.WeeklyUsage? {
+        guard ClaudeChatStatus.isTrusted,
+              let app = NSRunningApplication.runningApplications(withBundleIdentifier: profile.bundleID).first,
+              !app.isTerminated else { return nil }
+        phaseDeadline = ProcessInfo.processInfo.systemUptime + 1.0
+        let application = AXUIElementCreateApplication(app.processIdentifier)
+        let windows = [element(application, .mainWindow)].compactMap { $0 }
+            + elements(application, .windows, limit: 6)
+        var checked = [AXUIElement]()
+        for window in windows where available && !checked.contains(where: { CFEqual($0, window) }) {
+            checked.append(window)
+            guard flag(window, .hidden) != true, flag(window, .minimized) != true,
+                  let doc = document(in: window, allowProjectOverview: true),
+                  let originalURL = pageURL(of: doc.page) else { continue }
+            if let result = weeklyUsage(in: doc.page, originalURL: originalURL),
+               elements(application, .windows, limit: profile.windowLimit).contains(where: { CFEqual($0, window) }) {
+                return result
+            }
+        }
+        return nil
+    }
+
+    private func weeklyUsage(in page: AXUIElement, originalURL: URL) -> ClaudeChatStatus.WeeklyUsage? {
+        var composers = [Node]()
+        var controls = [(Node, ClaudeChatStatus.WeeklyUsage)]()
+        var stack = [Node(element: page, parents: [])]
+        var visited = 0
+        let observed = Date().timeIntervalSince1970
+        while let node = stack.popLast(), visited < 180, available {
+            visited += 1
+            guard let role = value(node.element, .role) as? String, flag(node.element, .hidden) != true else { continue }
+            if role == "AXTextArea" || role == "AXTextField" {
+                if matchesComposer(node.element, labels: ["Write your prompt to Claude", "Write your reply to Claude", "Reply to Claude"], desktopShell: false) {
+                    composers.append(node)
+                }
+            } else if role == "AXPopUpButton" {
+                for attr in [Attribute.description, .title, .label] {
+                    if let text = value(node.element, attr) as? String, let quota = ClaudeChatStatus.WeeklyUsage.parse(text, at: observed) {
+                        controls.append((node, quota))
+                        break
+                    }
+                }
+            }
+            // Web wrappers can put a dozen structural nodes between the input
+            // and the menu button. Require a common local composer ancestor.
+            let matched = controls.filter { control, _ in
+                composers.contains { input in
+                    input.parents.suffix(12).contains { parent in control.parents.suffix(4).contains { CFEqual($0, parent) } }
+                }
+            }
+            if let reading = matched.first?.1 {
+                guard matched.allSatisfy({ $0.1 == reading }), pageURL(of: page) == originalURL, flag(page, .hidden) != true else { return nil }
+                return reading
+            }
+            guard Self.containers.contains(role), node.parents.count < 36,
+                  role != "AXWebArea" || node.parents.isEmpty else { continue }
+            if role == "AXGroup" && (match(node.element, ["Sidebar", "Chat messages", "Thread messages", "Navigation", "Notifications"]) != nil
+                || (value(node.element, .subrole) as? String).map(Self.ignoredLandmarks.contains) == true) { continue }
+            let parents = node.parents + [node.element]
+            stack.append(contentsOf: elements(node.element, .children, limit: 18, preferEnd: true).map { Node(element: $0, parents: parents) })
+        }
+        return nil
+    }
+
+    private final class IndexWindowOrder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var offset = 0
+
+        func rotate(_ windows: [AXUIElement]) -> [AXUIElement] {
+            guard !windows.isEmpty else { return [] }
+            lock.lock()
+            defer { lock.unlock() }
+            let start = offset % windows.count
+            offset = (start + 1) % windows.count
+            return Array(windows[start...]) + Array(windows[..<start])
+        }
+    }
+
+    private static let indexWindowOrder = IndexWindowOrder()
+
+    /// Read the first-party Threads index only while the same project window is visible.
+    func projectIndex() -> [[String: String]] {
+        guard profile.bundleID == "com.anthropic.claudefordesktop",
+              let app = NSRunningApplication.runningApplications(withBundleIdentifier: profile.bundleID).first,
+              !app.isTerminated else { return [] }
+        let application = AXUIElementCreateApplication(app.processIdentifier)
+        phaseDeadline = ProcessInfo.processInfo.systemUptime + 1.5
+        requests = 3600
+        let listed = [element(application, .mainWindow), element(application, .focusedWindow)].compactMap { $0 }
+            + elements(application, .windows, limit: profile.windowLimit)
+        var windows = [AXUIElement](), rows = [[String: String]]()
+        for window in listed where !windows.contains(where: { CFEqual($0, window) }) { windows.append(window) }
+        let scanDeadline = phaseDeadline
+        for window in Self.indexWindowOrder.rotate(windows) {
+            guard ProcessInfo.processInfo.systemUptime < scanDeadline, requests > 0 else { break }
+            phaseDeadline = min(scanDeadline, ProcessInfo.processInfo.systemUptime + 0.5)
+            phaseRequests = 1500
+            rows.append(contentsOf: projectIndex(in: window))
+        }
+        // Distinct windows can show the same index or disagree during a refresh.
+        // Publish each exact row once; wait for agreement if the markers conflict.
+        let groups = Dictionary(grouping: rows) { $0["id"] ?? "" }
+        return groups.keys.sorted().compactMap { id in
+            guard let entries = groups[id], let first = entries.first,
+                  entries.allSatisfy({ $0 == first }) else { return nil }
+            return first
+        }
+    }
+
+    private func projectIndex(in window: AXUIElement) -> [[String: String]] {
+        guard flag(window, .hidden) != true, flag(window, .minimized) != true,
+              let doc = document(in: window, allowProjectOverview: true, allowDetachedIndex: true),
+              let url = pageURL(of: doc.page) else { return [] }
+        let channel = ClaudeChatStatus.projectChannel(from: url)
+        let detached = url.absoluteString == "about:blank"
+        guard channel != nil || detached else { return [] }
+
+        // Exclude both transcript trees before visiting their descendants. A
+        // thread link in a message, sidebar or artifact cannot establish status.
+        var tree = [Node(element: doc.page, parents: [])]
+        var inspected = 0
+        var panel: AXUIElement?, detachControl: AXUIElement?
+        while let node = tree.popLast(), inspected < 260, available {
+            if panel != nil && (!detached || detachControl != nil) { break }
+            inspected += 1
+            guard let role = value(node.element, .role) as? String, Self.containers.contains(role),
+                  flag(node.element, .hidden) != true, node.parents.count < 30,
+                  role != "AXWebArea" || node.parents.isEmpty else { continue }
+            if detached && role == "AXToolbar" && match(node.element, ["Page tools"]) != nil {
+                var controls = elements(node.element, .children, limit: 32)
+                for _ in 0..<4 where detachControl == nil && !controls.isEmpty {
+                    var next = [AXUIElement]()
+                    for item in controls.prefix(40) {
+                        switch value(item, .role) as? String {
+                        case "AXButton" where flag(item, .hidden) != true && match(item, ["Open in main window"]) != nil:
+                            detachControl = item
+                        case "AXGroup": next.append(contentsOf: elements(item, .children, limit: 16))
+                        default: break
+                        }
+                    }
+                    controls = next
+                }
+                continue
+            }
+            if role == "AXGroup" {
+                if match(node.element, ["Chat messages", "Thread messages", "Sidebar", "Navigation", "Notifications"]) != nil
+                    || (value(node.element, .subrole) as? String).map(Self.ignoredLandmarks.contains) == true { continue }
+                if match(node.element, ["Threads"]) != nil {
+                    let top = elements(node.element, .children, limit: 12)
+                    let controls = top + top.filter { value($0, .role) as? String == "AXGroup" }
+                        .flatMap { elements($0, .children, limit: 6) }
+                    if top.contains(where: { value($0, .role) as? String == "AXHeading" && match($0, ["Threads"]) != nil }),
+                       controls.contains(where: { value($0, .role) as? String == "AXToolbar" && match($0, ["Threads controls"]) != nil }) {
+                        panel = node.element
+                        continue
+                    }
+                }
+            }
+            let parents = node.parents + [node.element]
+            tree.append(contentsOf: elements(node.element, .children, limit: 20, preferEnd: true).map { Node(element: $0, parents: parents) })
+        }
+        guard let panel, !detached || detachControl != nil else { return [] }
+        reservingVerification = true
+        var rows = [[String: String]](), seen = Set<String>(), conflicts = Set<String>(), channels = Set<String>()
+        var blocks = [[panel]], nextBlock = 0
+        while nextBlock < blocks.count, available, inspected < 480, rows.count < 56 {
+            let block = blocks[nextBlock]
+            nextBlock += 1
+            for group in block where available && inspected < 480 && rows.count < 56 {
+                inspected += 1
+                guard value(group, .role) as? String == "AXGroup", flag(group, .hidden) != true else { continue }
+                let children = elements(group, .children, limit: 300)
+                var hasRows = false
+                for i in children.indices where i >= 2 && available && rows.count < 56 {
+                    guard value(children[i-2], .role) as? String == "AXCheckBox",
+                          value(children[i-1], .role) as? String == "AXLink" else { continue }
+                    hasRows = true
+                    let link = children[i-1], slot = children[i]
+                    guard flag(link, .hidden) != true, flag(slot, .hidden) != true, let route = pageURL(of: link),
+                          let id = ClaudeChatStatus.projectThreadID(from: route),
+                          let linkedChannel = ClaudeChatStatus.projectChannel(from: route) else { continue }
+                    channels.insert(linkedChannel)
+                    guard (channel == nil || channel == linkedChannel), let status = indexStatus(in: slot) else { continue }
+                    let title = readTitle(link)
+                    guard !title.isEmpty, title != profile.fallbackTitle, pageURL(of: link) == route else { continue }
+                    let entry = ["id": id, "title": title, "status": status]
+                    if seen.insert(id).inserted { rows.append(entry) }
+                    else if !rows.contains(entry) { conflicts.insert(id) }
+                }
+                if !hasRows && children.count <= 64 { blocks.append(children) }
+            }
+        }
+        reservingVerification = false
+        guard available, pageURL(of: doc.page) == url, flag(panel, .hidden) != true,
+              flag(window, .minimized) != true, flag(window, .hidden) != true else { return [] }
+        if detached {
+            guard channels.count == 1, let detachControl, flag(detachControl, .hidden) != true,
+                  match(detachControl, ["Open in main window"]) != nil else { return [] }
+        }
+        return rows.filter { !conflicts.contains($0["id"] ?? "") }
+    }
+
+    /// Reached only for an AXStaticText node immediately after an exact thread link
+    /// and its row selector inside the verified thread index. No message values.
+    private func indexStatus(in box: AXUIElement) -> String? {
+        let role = value(box, .role) as? String
+        let slot: AXUIElement
+        if role == "AXGroup" {
+            let children = elements(box, .children, limit: 2)
+            guard children.count == 1, value(children[0], .role) as? String == "AXStaticText",
+                  flag(children[0], .hidden) != true else { return nil }
+            slot = children[0]
+        } else {
+            guard role == "AXStaticText" else { return nil }
+            slot = box
+        }
+        guard budget(slot) else { return nil }
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(slot, kAXValueAttribute as CFString, &raw) == .success,
+              let raw, CFGetTypeID(raw) == CFStringGetTypeID() else { return nil }
+        let label = unsafeBitCast(raw, to: CFString.self)
+        for (name, state) in [("Working","index_working"),("Needs attention","index_needs_input"),
+                              ("Idle","index_idle"),("Resolved","index_resolved")] {
+            let expected = name as CFString
+            if CFStringGetLength(label) == CFStringGetLength(expected) && CFStringCompare(label, expected, []) == .compareEqualTo {
+                return state
+            }
+        }
+        return nil
+    }
+
+    func appendingSidebar(to rows: [[String: String]]) -> [[String: String]] {
+        var known = Set(rows.compactMap { $0["id"] })
+        var result = rows
+        for row in sidebarChats() {
+            guard result.count < 64 else { break }
+            if let id = row["id"], known.insert(id).inserted { result.append(row) }
+        }
+        return result
+    }
+
+    /// The catalog reads the current main window's recognized navigation only.
+    /// It never activates apps, navigates, or inspects the conversation pane.
+    func sidebarChats() -> [[String: String]] {
+        phaseDeadline = ProcessInfo.processInfo.systemUptime + 0.8
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: profile.bundleID).first,
+              !app.isTerminated else { return [] }
+        let application = AXUIElementCreateApplication(app.processIdentifier)
+        guard let window = element(application, .mainWindow) ?? element(application, .focusedWindow),
+              flag(window, .hidden) != true, flag(window, .minimized) != true else { return [] }
+        let isClaude = profile.bundleID == "com.anthropic.claudefordesktop"
+        let names: Set<String> = isClaude ? ["Sidebar"] : ["Chat history", "Home"]
+        var navigation: AXUIElement?
+        var page: AXUIElement?
+        var origin: URL?
+        var queue = [Node(element: window, parents: [])]
+        var index = 0
+        while index < queue.count && index < 180 && available {
+            let node = queue[index]
+            index += 1
+            guard let role = value(node.element, .role) as? String else { continue }
+            let subrole = role == "AXGroup" ? value(node.element, .subrole) as? String : nil
+            if role == "AXLandmarkNavigation" || subrole == "AXLandmarkNavigation"
+                || (isClaude && (role == "AXLandmarkComplementary" || subrole == "AXLandmarkComplementary")) {
+                if match(node.element, names, extra: [.label]) != nil,
+                   let webArea = node.parents.reversed().first(where: { value($0, .role) as? String == "AXWebArea" }),
+                   let url = pageURL(of: webArea), sidebarDocumentURL(url, isClaude: isClaude),
+                   flag(node.element, .hidden) != true,
+                   !node.parents.contains(where: { flag($0, .hidden) == true }) {
+                    navigation = node.element
+                    page = webArea
+                    origin = url
+                    break
+                }
+                continue
+            }
+            guard node.parents.count < 19,
+                  !["AXLandmarkMain", "AXStaticText", "AXTextArea", "AXLink", "AXButton", "AXMenuBar"].contains(role),
+                  let children = value(node.element, .children) as? [AXUIElement]
+            else { continue }
+            let parents = node.parents + [node.element]
+            queue.append(contentsOf: children.prefix(48).map { Node(element: $0, parents: parents) })
+        }
+        guard let navigation, let page, let origin else { return [] }
+        var rows: [[String: String]] = []
+        var seen: Set<String> = []
+        reservingVerification = true
+        for link in accessibleHistoryLinks(in: navigation, visibleOnly: false, limit: 128) {
+            guard available, rows.count < 56 else { break }
+            guard value(link, .role) as? String == "AXLink", flag(link, .hidden) != true,
+                  let url = pageURL(of: link) else { continue }
+            let id = isClaude ? (profile.chatID(url) ?? ClaudeChatStatus.projectThreadID(from: url))
+                : ChatGPTChatStatus.desktopLinkID(from: url)
+            guard let id, !seen.contains(id) else { continue }
+            let title = readTitle(link)
+            guard title != profile.fallbackTitle else { continue }
+            seen.insert(id)
+            rows.append(["id": id, "title": title, "status": "listed"])
+        }
+        reservingVerification = false
+        guard available, pageURL(of: page) == origin, flag(navigation, .hidden) != true,
+              match(navigation, names, extra: [.label]) != nil,
+              (element(application, .mainWindow) ?? element(application, .focusedWindow)).map({ CFEqual($0, window) }) == true
+        else { return [] }
+        return rows
+    }
+
+    private func sidebarDocumentURL(_ url: URL, isClaude: Bool) -> Bool {
+        if !isClaude && profile.shellIdentity?.acceptsURL(url) == true { return true }
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.scheme?.lowercased() == "https",
+              parts.percentEncodedHost?.lowercased() == (isClaude ? "claude.ai" : "chatgpt.com"),
+              parts.user == nil, parts.password == nil, parts.port == nil || parts.port == 443 else { return false }
+        return true
+    }
+
     private func scanClaudeWindows() -> ClaudeChatStatus.Scan {
         let schedule = Self.claudeSchedule
         schedule.lock.lock()
@@ -677,7 +1050,7 @@ final class DesktopChatAccessibilityReader {
         return classify(window: window, application: application, document: document)
     }
 
-    private func document(in window: AXUIElement) -> Document? {
+    private func document(in window: AXUIElement, allowProjectOverview: Bool = false, allowDetachedIndex: Bool = false) -> Document? {
         var page: AXUIElement?
         var pageID: String?
         var projectID: String?
@@ -691,12 +1064,22 @@ final class DesktopChatAccessibilityReader {
                   let url = self.pageURL(of: node.element) else { return false }
             self.diagnostics.pageURLs += 1
             if url.scheme?.lowercased() == "app" { self.diagnostics.shellURLs += 1 }
-            if isClaude && node.parents.contains(where: { self.flag($0, .hidden) == true }) { return false }
+            if node.parents.contains(where: { self.flag($0, .hidden) == true }) { return false }
             if let id = self.profile.chatID(url) {
                 if isClaude && page != nil { competingDocuments = true; return true }
                 page = node.element
                 pageID = id
                 return !isClaude
+            }
+            if isClaude && allowDetachedIndex && url.absoluteString == "about:blank" {
+                if page != nil { competingDocuments = true; return true }
+                page = node.element
+                return false
+            }
+            if isClaude, allowProjectOverview, ClaudeChatStatus.isProjectOverview(url) {
+                if page != nil { competingDocuments = true; return true }
+                page = node.element
+                return false
             }
             if isClaude, let id = ClaudeChatStatus.projectThreadID(from: url) {
                 if page != nil { competingDocuments = true; return true }
@@ -718,9 +1101,9 @@ final class DesktopChatAccessibilityReader {
 
     private func classify(window: AXUIElement, application: String, document: Document) -> ClaudeChatStatus.Reading? {
         let (page, pageID, projectID, shellURL) = document
-        let isClaude = profile.bundleID == "com.anthropic.claudefordesktop"
-        // Save enough budget for the same-page check even on an unusually large conversation.
-        reservingVerification = isClaude
+        // An exact document can remain open with its composer offscreen. Reserve
+        // enough budget to recheck its identity after the bounded control search.
+        reservingVerification = pageID != nil || projectID != nil
         defer { reservingVerification = false }
         func currentExactID() -> String? {
             reservingVerification = false
@@ -728,7 +1111,9 @@ final class DesktopChatAccessibilityReader {
             return projectID == nil ? profile.chatID(url) : ClaudeChatStatus.projectThreadID(from: url)
         }
         func openChat() -> ClaudeChatStatus.Reading? {
-            guard isClaude, let id = pageID else { return nil }
+            // Only a directly recognized document qualifies. The shared
+            // ChatGPT/Codex shell and its sidebar alone cannot identify an open chat.
+            guard let id = pageID, shellURL == nil else { return nil }
             reservingVerification = false
             return ClaudeChatStatus.exactReading(id: id, title: readTitle(page), status: nil, currentID: currentExactID)
         }
@@ -778,15 +1163,17 @@ final class DesktopChatAccessibilityReader {
         guard exactID != nil || fallbackTitle != nil else { return nil }
         diagnostics.verifiedPages += 1
 
-        // The shell fallback must not broaden its provider-specific composer
-        // label with generic/Work labels accepted on an exact chat URL.
-        let composerLabels = useTitle ? Set(fallback.map { [$0.composerLabel] } ?? []) : profile.composerLabels
+        // A selected history link can remain on screen in the shared Codex shell.
+        // Require the same provider-specific composer and model control even
+        // when the window title is generic and the selected link has an exact ID.
+        let sharedShell = shellURL != nil
+        let composerLabels = sharedShell ? Set(fallback.map { [$0.composerLabel] } ?? []) : profile.composerLabels
         let stopLabels = profile.stopLabels.union(fallback.map { [$0.stopLabel] } ?? [])
         let idleLabels = profile.idleLabels.union(fallback.map { [$0.idleLabel] } ?? [])
         let pageNode = Node(element: page, parents: [])
         var main: Node?
         walk(page, maxNodes: 36, maxDepth: 7, omitScrollAreas: true) { node, role, subrole in
-            guard role == "AXLandmarkMain" || subrole == "AXLandmarkMain" else { return false }
+            guard role == "AXLandmarkMain" else { return false }
             main = node
             return true
         }
@@ -799,20 +1186,20 @@ final class DesktopChatAccessibilityReader {
                 if role == "AXTextArea" || role == "AXTextField" {
                     self.diagnostics.textInputs += 1
                     if self.flag(node.element, .hidden) != true, self.flag(node.element, .enabled) != false,
-                       self.matchesComposer(node.element, labels: composerLabels, desktopShell: useTitle) {
+                       self.matchesComposer(node.element, labels: composerLabels, desktopShell: sharedShell) {
                         composer = node
                         return true
                     }
                 }
                 // Only an actual status element may expose a response marker.
-                if !useTitle, !responding, node.parents.count <= 6,
+                if !sharedShell, !responding, node.parents.count <= 6,
                    self.isResponseStatus(node.element, role: role, subrole: subrole) { responding = true }
                 return false
             }
         }
         // Prefer the main landmark and the tail of its structural branches. A
         // long transcript/sidebar no longer fills the queue before the composer.
-        if useTitle {
+        if sharedShell {
             if let main { lookForComposer(in: main, omitScrollAreas: false, maxNodes: 130) }
             if composer == nil { lookForComposer(in: pageNode, omitScrollAreas: false, maxNodes: 200) }
         } else {
@@ -826,7 +1213,7 @@ final class DesktopChatAccessibilityReader {
         var stop = false
         var send = false
         var idleScopeComplete = false
-        var providerVerified = !useTitle
+        var providerVerified = !sharedShell
         var providerControl: AXUIElement?
         var seenButtons: [AXUIElement] = []
         let controlLabels = stopLabels.union(idleLabels)
@@ -836,7 +1223,7 @@ final class DesktopChatAccessibilityReader {
             let scopeIsPage = CFEqual(ancestor, page)
             // Do not accept another composer's model picker or a global mode
             // selector from the page/sidebar as evidence for this composer.
-            if useTitle && (scopeIsPage || main.map({ CFEqual(ancestor, $0.element) }) == true) { break }
+            if sharedShell && (scopeIsPage || main.map({ CFEqual(ancestor, $0.element) }) == true) { break }
             scanningControls = true
             let initialControlReadFailures = readFailures
             // Claude's finished composer contains nested structural wrappers
@@ -848,7 +1235,7 @@ final class DesktopChatAccessibilityReader {
                     seenButtons.append(node.element)
                     self.diagnostics.buttons += 1
                     guard self.flag(node.element, .hidden) != true else { return false }
-                    if useTitle, let fallback,
+                    if sharedShell, let fallback,
                        let label = self.match(node.element, fallback.providerControlLabels, extra: [.help, .label]),
                        fallback.acceptsProviderControl(role: role, label: label,
                                                        enabled: self.flag(node.element, .enabled) != false, hidden: false) {
@@ -865,7 +1252,7 @@ final class DesktopChatAccessibilityReader {
                         send = true
                         self.diagnostics.sendControls += 1
                     }
-                } else if !useTitle && self.isResponseStatus(node.element, role: role, subrole: subrole) {
+                } else if !sharedShell && self.isResponseStatus(node.element, role: role, subrole: subrole) {
                     responding = true
                     return true
                 }
@@ -886,25 +1273,30 @@ final class DesktopChatAccessibilityReader {
             if providerVerified && (stop || responding || idleScopeComplete) { break }
         }
         if responding { diagnostics.respondingMarkers += 1 }
-        guard providerVerified,
-              let status = ClaudeChatStatus.classify(composer: true, stop: stop, responding: responding,
-                                                    send: send, idleScopeComplete: idleScopeComplete),
-              available else { return openChat() }
+        guard providerVerified, available else { return openChat() }
+        let activity = ClaudeChatStatus.classify(composer: true, stop: stop, responding: responding,
+                                                send: send, idleScopeComplete: idleScopeComplete)
+        if activity == nil && !sharedShell { return openChat() }
+        // A shell reading without activity still needs the verified ChatGPT
+        // composer control above and an exact selected link rechecked below.
+        let status = activity ?? .open
         reservingVerification = false
         // Recheck the page identity before returning evidence obtained in a UI
         // that can navigate while this scan is underway.
-        if let fallback, let fallbackTitle, let shellURL {
-            guard pageURL(of: page) == shellURL,
-                  windowChatTitle(window: window, page: page, using: fallback) == fallbackTitle,
-                  let providerControl,
+        if let fallback, let shellURL {
+            guard pageURL(of: page) == shellURL, let providerControl,
                   flag(providerControl, .hidden) != true, flag(providerControl, .enabled) != false,
                   match(providerControl, fallback.providerControlLabels, extra: [.help, .label]) != nil else { return nil }
+        }
+        if let fallback, let fallbackTitle, let shellURL {
+            guard windowChatTitle(window: window, page: page, using: fallback) == fallbackTitle else { return nil }
             if requests > 500, let shell = profile.shellIdentity, let verified = currentChatLink(in: page, using: shell),
                readTitle(verified.element) == String(fallbackTitle.prefix(160)),
                pageURL(of: page) == shellURL,
                currentChatID(of: verified.element, using: shell) == verified.id {
                 return .init(id: verified.id, title: String(fallbackTitle.prefix(160)), status: status)
             }
+            guard activity != nil else { return nil }
             let token = Self.windowTokens.token(for: window, application: application)
             return .init(id: fallback.identifier(token, fallbackTitle), title: String(fallbackTitle.prefix(160)), status: status)
         }
@@ -949,7 +1341,7 @@ final class DesktopChatAccessibilityReader {
             if current == nil { current = CurrentLink(element: link, id: id) }
             return false
         }
-        let links = visibleHistoryLinks(in: navigation)
+        let links = accessibleHistoryLinks(in: navigation, visibleOnly: true, limit: 64)
         if links.isEmpty {
             walk(navigation, maxNodes: 180, maxDepth: 23, includeNavigation: true, leadingDepthFirst: true) { node, role, _ in
                 role == "AXLink" && consider(node.element)
@@ -963,15 +1355,15 @@ final class DesktopChatAccessibilityReader {
         return ambiguous ? nil : current
     }
 
-    private func visibleHistoryLinks(in navigation: AXUIElement) -> [AXUIElement] {
+    private func accessibleHistoryLinks(in navigation: AXUIElement, visibleOnly: Bool, limit: Int) -> [AXUIElement] {
         guard budget(navigation) else { return [] }
-        let search: [String: Any] = ["AXSearchKey": "AXLinkSearchKey", "AXVisibleOnly": true,
-                                     "AXDirection": "AXDirectionNext", "AXResultsLimit": 64]
+        let search: [String: Any] = ["AXSearchKey": "AXLinkSearchKey", "AXVisibleOnly": visibleOnly,
+                                     "AXDirection": "AXDirectionNext", "AXResultsLimit": limit]
         var result: CFTypeRef?
         let status = AXUIElementCopyParameterizedAttributeValue(
             navigation, "AXUIElementsForSearchPredicate" as CFString, search as CFDictionary, &result
         )
-        guard status == .success, let links = result as? [AXUIElement], links.count <= 64 else { return [] }
+        guard status == .success, let links = result as? [AXUIElement], links.count <= limit else { return [] }
         return links
     }
 
