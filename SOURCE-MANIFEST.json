@@ -73,7 +73,7 @@
     {
       "path": "README.md",
       "bytes": 17774,
-      "sha256": "847df44b0a6c4563f500bbbcb8a6337f2a4fde241b5a9f496ad7c465831a0e99",
+      "sha256": "3f7da8fdf431066adabed983db0109be3d37555c9d2b09fa93c205c40367e324",
       "mode": 420
     },
     {
@@ -96,8 +96,8 @@
     },
     {
       "path": "board_store.py",
-      "bytes": 63762,
-      "sha256": "69599b40a7f16eaa2b6788cbe2c437ebb78d11ed4b502bb7359045f56e03093e",
+      "bytes": 66947,
+      "sha256": "8a0eea67ad436c4eeb7c5a2c00c5bafbddb7dd5829db3046d8baea8aef9a0518",
       "mode": 420
     },
     {
@@ -174,14 +174,14 @@
     },
     {
       "path": "claude_source.py",
-      "bytes": 89385,
-      "sha256": "2b7998cffb5b2ec7bfa7be37a478c5aa667de74fa64e832db1b1f516ad0e26ba",
+      "bytes": 89715,
+      "sha256": "b852a99adedf17c11e9d0195d93eb2fa4dc245fd031bf565adf1ec469ab10d85",
       "mode": 420
     },
     {
       "path": "codex_source.py",
-      "bytes": 77043,
-      "sha256": "35a8b1d263814deacbf63d116a0600ce0c1450a1d8d6c7ac39347e59908109f7",
+      "bytes": 80773,
+      "sha256": "8dd67c90021f5fb03ea83da89073504ccd1125fc5161bff7e8b368456a56fc1d",
       "mode": 420
     },
     {
@@ -978,8 +978,8 @@
     },
     {
       "path": "tests/test_board_write_budget.py",
-      "bytes": 16977,
-      "sha256": "195feb5c12a021c4443dca37ae4a918bb1c7861afca7418f6a40e34914899892",
+      "bytes": 22720,
+      "sha256": "05f525296e3966667afa4a114552b9601aba1d533a67f9edf1f910795b1bae4d",
       "mode": 420
     },
     {
@@ -1014,8 +1014,8 @@
     },
     {
       "path": "tests/test_claude.py",
-      "bytes": 77168,
-      "sha256": "46bc7a4bd3490f79831c69f8e26d79f44687bdbeedfcb1ccd405508f472a872c",
+      "bytes": 78425,
+      "sha256": "3e215b28891910cb4d7b6af5e37cc42cd5f908d19c70d6720711f457fa7dfc45",
       "mode": 420
     },
     {
@@ -1056,8 +1056,8 @@
     },
     {
       "path": "tests/test_codex.py",
-      "bytes": 33216,
-      "sha256": "261efa69e0f827a3ea21be5e2b1d98e09fb55b03e477ebee4cbae2f17e28f820",
+      "bytes": 33422,
+      "sha256": "e3db973a7d83b549fcb3cba938c283045fa91e7019daa8ea7b6aafd5f58239fa",
       "mode": 420
     },
     {
@@ -1068,8 +1068,8 @@
     },
     {
       "path": "tests/test_codex_history_verification.py",
-      "bytes": 36791,
-      "sha256": "5a3f0e57e98318064613ab8297323a80f75dcb83e2a32bb835250092875be9cf",
+      "bytes": 40620,
+      "sha256": "21e57d54e67cc87e9674ca5c25898eb2030ea951712b0f35015346d4532b0b3f",
       "mode": 420
     },
     {
