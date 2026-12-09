@@ -350,6 +350,76 @@ class CodexHistoryVerificationTests(unittest.TestCase):
             self.path.write_bytes(b'{"type":"session_meta","payload":{"id":"wrong"}}\n')
             self.assertFalse(check(4096).get("codex_live_turn"))
 
+    def test_full_cursor_hands_fresh_identity_and_state_to_bounded_growth(self):
+        from codex_source import _LiveBudget
+        from claude_source import _TranscriptBudget
+
+        self.append(self.event("task_started", "first-full"),
+                    {"type": "turn_context", "payload": {"pad": "a" * 32000}})
+        self.assertTrue(self.drain()["history_verified"])
+        prior = self.source._live_receipts[self.path]
+        self.assertFalse(prior.head_size)  # Full verification finished before any tail reader.
+        prior.checked_at -= 30
+        self.assertTrue(self.scan()["history_verified"])
+        self.assertLess(time.monotonic() - prior.checked_at, 1)
+
+        def read(parse_bytes, digest_bytes):
+            parser = _TranscriptBudget()
+            parser.remaining = 8
+            budget = _LiveBudget(time.monotonic() + 1, remaining=parse_bytes)
+            budget.hash_budget = _LiveBudget(budget.deadline, remaining=digest_bytes)
+            state, _, error = self.source._read(self.path, parser, self.identifier, budget)
+            self.assertIsNone(error)
+            self.assertGreaterEqual(budget.remaining, 0)
+            self.assertGreaterEqual(budget.hash_budget.remaining, 0)
+            return state
+
+        with patch("codex_source.LIVE_SUFFIX_BYTES", 256), patch("codex_source.MAX_TAIL_BYTES", 1024):
+            step = {"type": "turn_context", "payload": {"pad": "b" * 900}}
+            self.append(step)
+            # Exhaust the digest allowance after consuming the appended records.
+            # Grace reports the last confirmed turn without extending its time.
+            deferred = read(8000, 500)
+            self.assertTrue(deferred.live_check_deferred)
+            checked_at = prior.checked_at
+            self.assertTrue(read(8000, 500).live_check_deferred)
+            self.assertEqual(prior.checked_at, checked_at)
+            self.assertTrue(read(8000, 64000).live_suffix)
+            for _ in range(8):
+                self.append(step)
+                state = read(8000, 64000)
+                self.assertEqual(state.status, "cooking")
+                self.assertTrue(state.live_suffix)
+                self.assertFalse(state.live_check_deferred)
+            self.append(self.event("turn_aborted", "first-full"))
+            self.assertFalse(read(8000, 64000).live_suffix)
+            self.assertNotIn(self.path, self.source._live_receipts)
+
+    def test_full_history_anchor_recovers_the_current_turn_without_rehashing_old_tools(self):
+        from codex_source import _LiveBudget
+        from claude_source import _TranscriptBudget
+
+        padding = {"type": "turn_context", "payload": {"pad": "a" * 450}}
+        self.append(*([padding] * 180), self.event("task_started", "anchor"), *([padding] * 25))
+        self.assertTrue(self.drain()["history_verified"])
+        prior = self.source._live_receipts[self.path]
+        self.assertGreater(prior.verified_turn_start, 80000)
+        self.append(padding)
+        with patch("codex_source.LIVE_SUFFIX_BYTES", 2000), patch("codex_source.MAX_TAIL_BYTES", 5000):
+            for _ in range(12):
+                parser = _TranscriptBudget()
+                parser.remaining = 8
+                live = _LiveBudget(time.monotonic() + 1, remaining=6000)
+                live.hash_budget = _LiveBudget(live.deadline, remaining=20000)
+                state, _, _ = self.source._read(self.path, parser, self.identifier, live)
+                self.assertEqual(state.status, "cooking")
+                receipt = self.source._live_receipts[self.path]
+                if receipt.head_size:
+                    break
+            self.assertEqual(receipt.turn_offset, prior.verified_turn_start)
+            self.assertEqual(receipt.signature[2], self.path.stat().st_size)
+            self.assertFalse(state.live_check_deferred)
+
     def test_cold_turn_larger_than_production_poll_budget_eventually_verifies(self):
         from codex_source import LIVE_POLL_BYTES
         self.append(self.event("task_started", "big"))

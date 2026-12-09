@@ -38,6 +38,10 @@ RECENT_TRANSCRIPT_SECONDS = 60
 LIVE_SUFFIX_BYTES = 2 * 1024 * 1024
 LIVE_SUFFIX_SECONDS = .035
 LIVE_POLL_BYTES = 24 * 1024 * 1024
+# Spend this shared allowance only on digest checks of already parsed turns.
+# It never expands JSON parsing, cold discovery, or retained provider data.
+LIVE_HASH_POLL_BYTES = 72 * 1024 * 1024
+LIVE_HASH_SECONDS = .055
 LIVE_PROBE_BYTES = 16 * 1024
 LIVE_COLD_SEARCH_BYTES = 4 * 1024 * 1024
 LIVE_COLD_CACHE_LIMIT = 16
@@ -540,12 +544,22 @@ class _CodexTranscriptConsumer:
     def __init__(self, session_id, captions):
         self.session_id, self.captions = session_id, captions
         self.file = _FileState()
+        self.records_end = self.header_end = self.turn_start = 0
         self.unknown = False
         self.background = SimpleNamespace(identity_count=0, limit=0)
 
     def consume(self, event, offset):
+        previous = self.file.event_id
+        canonical = not self.file.metadata_seen
         if not self.file.consume_event(event):
             self.unknown = True
+        elif canonical and self.file.metadata_seen:
+            self.header_end = offset
+        elif (self.file.event_id != previous and self.file.status == "cooking"
+              and event.get("type") == "event_msg" and event["payload"].get("type") in _START):
+            # The previous complete record ends immediately before this turn.
+            self.turn_start = self.records_end
+        self.records_end = offset
 
     def snapshot(self):
         identifier = self.file.metadata.get("id")
@@ -563,12 +577,16 @@ class _LiveReceipt:
     turn_offset: int
     turn_hash: Any
     state: _FileState
+    observed_signature: tuple | None = None
+    verified_turn_start: int = 0
+    verified_header_end: int = 0
 
 
 @dataclass
 class _LiveBudget:
     deadline: float
     remaining: int = LIVE_POLL_BYTES
+    hash_budget: _LiveBudget | None = None
 
     def read(self, descriptor, size, offset):
         if size > self.remaining or time.monotonic() >= self.deadline:
@@ -584,6 +602,7 @@ class _ColdLiveTurn:
     expected: tuple | None = None
     head: bytes = b""
     head_size: int = 0
+    header_hint: int = 0
     search: int = 0
     start: int | None = None
     offset: int = 0
@@ -599,6 +618,13 @@ class _ColdLiveTurn:
     def resume(cls, receipt):
         if receipt is None:
             return cls()
+        if (receipt.verified_turn_start > LIVE_SUFFIX_BYTES
+                and 0 < receipt.verified_header_end <= MAX_RECORD_BYTES):
+            # The full parser located this explicit start. The offset is only
+            # a hint: recheck the canonical identity and read the entire turn.
+            return cls(expected=receipt.signature, header_hint=receipt.verified_header_end, search=receipt.verified_turn_start,
+                       start=receipt.verified_turn_start, offset=receipt.verified_turn_start,
+                       digest=hashlib.sha256())
         return cls(expected=receipt.signature, head=receipt.head_digest, head_size=receipt.head_size,
                    start=receipt.turn_offset, offset=receipt.signature[2], digest=receipt.turn_hash.copy(),
                    state=copy.deepcopy(receipt.state), started=True)
@@ -625,8 +651,8 @@ class _ColdLiveTurn:
                 self.verify_hash = None
             if self.rejected:
                 return None
-            if not self.head:
-                size = min(signature[2], LIVE_PROBE_BYTES)
+            if not self.head and (self.start is None or self.state is None):
+                size = min(signature[2], self.header_hint or LIVE_PROBE_BYTES)
                 head = budget.read(fd, size, 0)
                 while b"\n" not in head and size < min(signature[2], MAX_RECORD_BYTES):
                     added = min(size, signature[2] - size, MAX_RECORD_BYTES - size)
@@ -733,11 +759,12 @@ class _ColdLiveTurn:
             if self.verify_hash is None:
                 self.verify_hash = hashlib.sha256()
                 self.verify_offset = self.start
+            hashing = budget.hash_budget or budget
             while self.verify_offset < self.offset:
-                length = min(TRANSCRIPT_READ_CHUNK, budget.remaining, self.offset - self.verify_offset)
+                length = min(TRANSCRIPT_READ_CHUNK, hashing.remaining, self.offset - self.verify_offset)
                 if not length:
                     raise TimeoutError()
-                chunk = budget.read(fd, length, self.verify_offset)
+                chunk = hashing.read(fd, length, self.verify_offset)
                 if len(chunk) != length:
                     return None
                 self.verify_hash.update(chunk)
@@ -745,10 +772,13 @@ class _ColdLiveTurn:
             if self.verify_hash.digest() != self.digest.digest():
                 self.__init__()
                 return None
-            header = budget.read(fd, self.head_size, 0).partition(b"\n")
-            if not header[1] or hashlib.sha256(header[0]).digest() != self.head:
-                self.__init__()
-                return None
+            # A full-history receipt starts at byte zero, so this digest
+            # already covers the canonical header as well as its transcript.
+            if self.head_size:
+                header = hashing.read(fd, self.head_size, 0).partition(b"\n")
+                if not header[1] or hashlib.sha256(header[0]).digest() != self.head:
+                    self.__init__()
+                    return None
             return _live_receipt(path, fd, signature, self.head, self.head_size, self.start, self.digest.copy(), copy.deepcopy(self.state))
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):
             self.rejected = True
@@ -1102,9 +1132,14 @@ class CodexSource:
                         stat = snapshot
                         signature = _TranscriptCursor.signature(stat)
                         use_stream = (previous is not None and previous.signature != signature
-                                      and (stat.st_size - previous.turn_offset > MAX_TAIL_BYTES
+                                      and (not previous.head_size or stat.st_size - previous.turn_offset > MAX_TAIL_BYTES
                                            or stat.st_size - previous.signature[2] > LIVE_SUFFIX_BYTES))
-                        if not use_stream and (cold is None or previous):
+                        if (previous and not previous.head_size and previous.signature != signature and cold is None
+                                and previous.signature[2] > LIVE_SUFFIX_BYTES and live_budget.remaining >= LIVE_PROBE_BYTES):
+                            # A short current turn may follow a huge completed
+                            # history. Obtain its independent anchor when cheap.
+                            live = _live_suffix(path, stat, identifier, live_budget)
+                        elif not use_stream and (cold is None or previous):
                             live = _live_suffix(path, stat, identifier, live_budget, previous)
                         if live is None and cold is None and not use_stream:
                             latest = path.lstat()
@@ -1140,10 +1175,11 @@ class CodexSource:
                     # Ready, and is inapplicable to a known invalid record,
                     # replacement, truncate or equal-length rewrite.
                     signature = _TranscriptCursor.signature(stat)
-                    if (previous and (cold is None or cold.state is None or cold.state.status == "cooking")
+                    last_seen = (previous.observed_signature or previous.signature) if previous else None
+                    if (previous and (cold is None or cold.state is None or not cold.started or cold.state.status == "cooking")
                             and previous.state.status == "cooking" and previous.state.metadata.get("id") == identifier
-                            and signature[:2] == previous.signature[:2] and signature[2] > previous.signature[2]
-                            and time.monotonic() - previous.checked_at < LIVE_DEFER_SECONDS
+                            and signature[:2] == last_seen[:2] and signature[2] > last_seen[2]
+                            and 0 <= time.monotonic() - previous.checked_at < LIVE_DEFER_SECONDS
                             and _TranscriptCursor.signature(path.lstat()) == signature):
                         state = copy.copy(previous.state)
                         state.live_check_deferred = True
@@ -1160,19 +1196,35 @@ class CodexSource:
                 else:
                     self._live_receipts.pop(cache_key, None)
             elif cursor.phase == "idle":
-                # Full prefix verification may finish between tool steps.
-                # Keep the independently verified active-turn anchor so the
-                # next append can validate its bytes before switching to live
-                # mode. An earlier turn or a terminal row has no authority.
+                # Either verifier may reach a stable working revision first.
+                # Full verification checks identity, lifecycle and every byte.
+                # Its current stat check is fresh evidence even on a quiet poll.
                 prior = self._live_receipts.get(cache_key)
-                same_turn = (prior is not None and cursor.indexed_signature is not None
-                             and not state.history_checking and state.status == "cooking"
-                             and prior.state.metadata.get("id") == identifier
-                             and prior.signature[:2] == cursor.indexed_signature[:2]
-                             and state.turn_id == prior.state.turn_id and state.event_id == prior.state.event_id)
-                if not same_turn:
+                signature = cursor.indexed_signature
+                if (signature and not state.history_checking and state.history_revision
+                        and state.status == "cooking" and state.turn_id and identifier
+                        and state.metadata.get("id") == identifier and not _is_subagent(state.metadata)):
+                    if (prior and prior.head_size and prior.signature[:2] == signature[:2]
+                            and prior.state.turn_id == state.turn_id and prior.state.event_id == state.event_id):
+                        prior.checked_at = time.monotonic()
+                        prior.observed_signature = signature
+                    elif prior and not prior.head_size and prior.signature == signature:
+                        prior.checked_at = time.monotonic()
+                    else:
+                        # With no matching suffix anchor the full digest and
+                        # parser state can seed the same bounded append reader.
+                        # Prefix verification still runs before a new receipt
+                        # is published or a completion becomes eligible.
+                        active = copy.copy(state)
+                        active.live_suffix = True
+                        active.history_revision = None
+                        self._live_receipts[cache_key] = _LiveReceipt(
+                            time.monotonic(), signature, b"", 0, 0, cursor.indexed_hash.copy(), active,
+                            verified_turn_start=cursor.consumer.turn_start,
+                            verified_header_end=cursor.consumer.header_end)
+                else:
                     self._live_receipts.pop(cache_key, None)
-                    self._cold_turns.pop(cache_key, None)
+                self._cold_turns.pop(cache_key, None)
             self._files[cache_key] = state
             return state, stat.st_mtime, None
         except (OSError, ValueError) as error:
@@ -1266,6 +1318,8 @@ class CodexSource:
         budget = _TranscriptBudget()
         full_deadline = budget.deadline
         live_budget = _LiveBudget(full_deadline + LIVE_SUFFIX_SECONDS)
+        live_budget.hash_budget = _LiveBudget(live_budget.deadline + LIVE_HASH_SECONDS,
+                                             remaining=LIVE_HASH_POLL_BYTES)
         reserved_bytes = 0
         if priority and background:
             reserved_bytes = int(budget.remaining * BACKGROUND_BUDGET_FRACTION)
