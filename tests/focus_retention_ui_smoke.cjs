@@ -43,7 +43,7 @@ const server=http.createServer(async(req,res)=>{
     });
     const update=async()=>{phase++;await page.evaluate(()=>dispatchEvent(new Event('online')));await page.locator('#monitor-message').filter({hasText:'Focus phase '+phase}).waitFor();};
     const open=key=>page.locator(`article[data-key="${key}"] [data-action="open"]`);
-    const active=()=>page.evaluate(()=>({tag:document.activeElement?.tagName,key:document.activeElement?.closest('[data-key]')?.dataset.key||null,action:document.activeElement?.dataset.action||null,menu:document.activeElement?.dataset.menu||null,select:document.activeElement?.dataset.select||null,id:document.activeElement?.id||null,usable:!!(document.activeElement?.isConnected&&!document.activeElement.disabled&&document.activeElement.getClientRects().length)}));
+    const active=()=>page.evaluate(()=>({tag:document.activeElement?.tagName,parent:document.activeElement?.parentElement?.id,key:document.activeElement?.closest('[data-key]')?.dataset.key||null,action:document.activeElement?.dataset.action||null,menu:document.activeElement?.dataset.menu||null,select:document.activeElement?.dataset.select||null,id:document.activeElement?.id||null,usable:!!(document.activeElement?.isConnected&&!document.activeElement.disabled&&document.activeElement.getClientRects().length)}));
     const check=async(layout,name,expected)=>{const actual=await active();results.push({layout,name,expected,actual,passed:Object.entries(expected).every(([k,v])=>actual[k]===v)});};
     // Option-Tab includes all controls in headless WebKit. The native app enables
     // ordinary Tab traversal through WKPreferences.tabFocusesLinks.
@@ -117,7 +117,11 @@ const server=http.createServer(async(req,res)=>{
             await page.waitForFunction(()=>![...document.querySelectorAll('button')].some(button=>button.textContent==='Working…'));
             await check(layout,name,movedFocus?{id:'sound-toggle',usable:true}:{key:'a',action,usable:true});
             await page.keyboard.press('Alt+Tab');
-            await check(layout,name+' allows the next keyboard step',movedFocus?{id:'fullscreen-toggle',usable:true}:action==='open'?{key:'a',action:'review',usable:true}:{key:'a',menu:'a',usable:true});
+            await check(layout,name+' allows the next keyboard step',movedFocus?{tag:'SUMMARY',parent:'appearance-menu',usable:true}:action==='open'?{key:'a',action:'review',usable:true}:{key:'a',menu:'a',usable:true});
+            if(movedFocus){
+              await page.keyboard.press('Alt+Tab');
+              await check(layout,name+' reaches Full Screen after Appearance',{id:'fullscreen-toggle',usable:true});
+            }
           }finally{release();actionGate=null;}
         }
       }

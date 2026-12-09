@@ -760,9 +760,11 @@ def _fetch(now: float, cutoff: float, tracked_ids: set[str], previous: dict[str,
 
 
 class ClaudeProjectSource:
-    def __init__(self, *, revision_reader=None):
+    def __init__(self, *, revision_reader=None, ownership_receipt=None):
         self._revision_reader = revision_reader or (lambda: account_file_revision("claude"))
         self._revision = None
+        self._ownership_receipt = ownership_receipt
+        self._verify_after = None
         self.tracked_ids: set[str] = set()
         self._at = float("-inf")
         self._retry_at = float("-inf")
@@ -772,13 +774,25 @@ class ClaudeProjectSource:
 
     def scan(self, now: float, cutoff: float) -> tuple[list[dict], dict]:
         revision = self._revision_reader()
-        if self._revision != revision:
-            self._at = float("-inf")
+        if self._revision != revision and self._verify_after is not None:
+            self._verify_after = now
+        elif self._revision != revision:
             self._observations = []
             self._discovery = {}
             self._health = {"id": "claude_projects", "name": "Claude projects", "available": False,
                             "detail": "Waiting to verify the current Claude workspace.", "last_seen": None}
-            self._revision = revision
+        self._revision = revision
+
+        # When file churn coincides with a completed fetch, the independent
+        # chat monitor may verify the same workspace on its next local check.
+        # Only inspect its already-published identity. Never start an auth read.
+        if self._verify_after is not None and now - self._at <= 35:
+            scope, verified_at = self._ownership_receipt() if self._ownership_receipt else (None, None)
+            if (revision is not None and scope and scope == self._health.get("_account_scope") and type(verified_at) in (int, float)
+                    and self._verify_after <= verified_at <= now and now - verified_at <= POLL_SECONDS):
+                self._verify_after = None
+                return copy.deepcopy(self._observations), copy.deepcopy(self._health)
+
         elapsed = now - self._at
         # The monitor uses a monotonic start-to-start cadence. Allow clock and
         # call-site jitter at the boundary rather than skipping a whole cycle.
@@ -791,12 +805,18 @@ class ClaudeProjectSource:
             previous["__project_scan__"] = self._discovery
             try:
                 self._observations, self._health = _fetch(now, cutoff, self.tracked_ids, previous)
-                if self._revision_reader() != revision or (revision is None and self._health.get("_account_scope")):
-                    raise ProjectUnavailable("Claude's workspace changed during the project check.")
+                final_revision = self._revision_reader()
+                if revision is None and self._health.get("_account_scope"):
+                    raise ProjectUnavailable("Waiting to verify the current Claude workspace.")
+                # A new independent poll can return the same verified owner
+                # even when this file changes repeatedly between provider reads.
+                self._verify_after = time.time() if final_revision != revision else None
+                self._revision = final_revision
                 self._discovery = {key: self._health[key] for key in ("_root_checks", "_timeline_cursors", "_account_scope")
                                    if key in self._health}
                 retry_after = self._health.get("_retry_after")
             except ProjectUnavailable as error:
+                self._verify_after = None
                 self._observations = []
                 self._health = {"id": "claude_projects", "name": "Claude projects", "available": False,
                                 "detail": str(error), "last_seen": None}
@@ -804,6 +824,9 @@ class ClaudeProjectSource:
             if type(retry_after) in (int, float) and 0 < retry_after <= 86400:
                 self._retry_at = now + retry_after
             self._at = now
+        if self._verify_after is not None:
+            return [], {"id": "claude_projects", "name": "Claude projects", "available": False,
+                        "detail": "Waiting to verify the current Claude workspace.", "last_seen": None}
         if self._health.get("available") and now - self._at > 35:
             return [], {"id": "claude_projects", "name": "Claude projects", "available": False, "last_seen": None,
                         "detail": "Claude project status has expired while waiting to retry."}

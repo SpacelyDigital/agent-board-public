@@ -54,6 +54,26 @@ class ClaudeProjectRetryTests(unittest.TestCase):
             self.assertEqual(source.scan(700, 0), new)
             self.assertEqual(fetch.call_args.args[-1]["__project_scan__"], {})
 
+    def test_unrelated_file_change_requires_a_new_same_owner_receipt(self):
+        for renewed_scope, confirmed in (("a"*64, True), ("b"*64, False), (None, False)):
+            with self.subTest(scope=renewed_scope):
+                revisions = iter(("before", "after", "after", "after"))
+                attestation = ["a"*64, 100]
+                source = ClaudeProjectSource(revision_reader=lambda: next(revisions), ownership_receipt=lambda: attestation)
+                result = ([{"id": "project:fixture", "title": "Private"}],
+                          {"available": True, "_account_scope": "a"*64, "_retry_after": 600})
+                with patch("claude_project_source.time.time", return_value=104), patch(
+                        "claude_project_source._fetch", return_value=result) as fetch:
+                    pending, health = source.scan(100, 0)
+                    self.assertFalse(pending or health["available"] or health.get("_account_scope"))
+                    self.assertEqual(source.scan(106, 0)[0], [])
+                    attestation[:] = [renewed_scope, 114]
+                    rows, health = source.scan(115, 0)
+                    self.assertEqual(bool(rows), confirmed)
+                    self.assertEqual(health["available"], confirmed)
+                    self.assertEqual(fetch.call_count, 1)
+                    self.assertEqual(source._retry_at, 700)
+
     def test_discovery_progress_survives_a_failed_poll(self):
         source = ClaudeProjectSource(revision_reader=lambda: "fixture")
         progress = {"_root_checks": {"fixture": {"thread": 100}},

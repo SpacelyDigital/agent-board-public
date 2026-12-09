@@ -16,7 +16,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from usage_source import (UsageSource, UsageUnavailable, parse_codex_usage, parse_claude_usage,
+from usage_source import (CodexUsageReader, UsageSource, UsageUnavailable, parse_codex_usage, parse_claude_usage,
                           _claude_usage_grant, _copy_keychain_item, fetch_codex_usage, fetch_claude_usage, _fetch_claude_in_process)
 from privacy_network import ProviderRequestError
 from local_quota import parse_codex_observation
@@ -605,6 +605,34 @@ process.stdout.write('PASS');
                 self.assertEqual(_claude_usage_grant(folder, self.now)[0], "right-token")
                 with self.assertRaises(UsageUnavailable):
                     _claude_usage_grant(folder, self.now + 4000)
+
+    def test_repeated_codex_reads_reuse_one_owned_process_and_reconnect_after_exit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "local-codex"
+            write_python_fixture(path, f'''
+import sys,json,os
+for line in sys.stdin:
+    msg=json.loads(line)
+    if msg["method"]=="initialize":
+        print(json.dumps({{"id":1,"result":{{}}}}),flush=True)
+    elif msg["method"]=="account/rateLimits/read":
+        bucket={{"limitId":"codex","primary":{{"usedPercent":12,"windowDurationMins":10080,"resetsAt":{self.now+9999}}}}}
+        print(json.dumps({{"id":msg["id"],"result":{{"rateLimits":bucket}}}}),flush=True)
+''')
+            path.chmod(0o700)
+            reader = CodexUsageReader()
+            self.addCleanup(reader.close)
+            with patch("usage_source._codex_binary", return_value=str(path)):
+                first = reader.read()
+                child = reader.process
+                self.assertEqual(reader.read(), first)
+                self.assertIs(reader.process, child)
+                child.terminate()
+                child.wait(timeout=3)
+                self.assertEqual(reader.read(), first)
+                self.assertIsNot(reader.process, child)
+                reader.close()
+                self.assertIsNone(reader.process)
 
     def test_codex_cold_start_budget_is_independent_of_claude_http_timeout(self):
         with tempfile.TemporaryDirectory() as directory:

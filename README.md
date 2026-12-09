@@ -74,9 +74,11 @@ finish between status polls. Title changes and old completed conversations do
 not create new reply alerts. Account-scoped completion markers survive restarts.
 Catalog-only chats remain accessible in Background with their status marked
 unavailable. Claude discovery reads up to 100 recent conversations per check.
-Both account readers require the corresponding account's existing sign-in on
-this Mac; they do not depend on the active browser tab or Accessibility access.
-Missing access remains visible rather than manufacturing completion.
+The full edition uses the account already signed in on this Mac. Account updates
+can arrive while the browser tab is closed. If Claude omits live status from its
+account feed, optional macOS Accessibility access can confirm that an open
+Claude Desktop chat is working. A browser-only chat can show a confirmed
+completion even when its live working status is unavailable.
 Saved account-chat replies are checked against the current sign-in before they
 can count as attention or send notifications. Replies from another sign-in stay
 saved locally with an unconfirmed status; returning to their original

@@ -168,7 +168,8 @@ class Monitor:
         self.stop = threading.Event()
         self.last_scan = None
         self.token = secrets.token_urlsafe(32)
-        self.project_source = ClaudeProjectSource() if not sandbox and projects_enabled and codex_root is None and claude_root is None else None
+        self.project_source = (ClaudeProjectSource(ownership_receipt=self._claude_ownership_receipt)
+                               if not sandbox and projects_enabled and codex_root is None and claude_root is None else None)
         self.project_scope = None
         self.project_failed_channels = set()
         self.project_confirmed = set()
@@ -486,6 +487,13 @@ class Monitor:
                                     stale=False, error="Usage could not be refreshed.")
                         item.pop("credits", None)
             self.stop.wait(60)
+
+    def _claude_ownership_receipt(self):
+        with self.lock:
+            view = self.desktop_views.get("claude")
+            if view is not None and getattr(view, "ownership_checked_at", None) is not None:
+                return view.ownership_scope(), view.ownership_checked_at
+        return None, None
 
     def scan_projects(self):
         if self.project_source is None:

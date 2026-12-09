@@ -68,12 +68,72 @@ class BoardWriteBudgetTests(unittest.TestCase):
         self.assertEqual(self.store._db.total_changes, changes + 1)
         self.store.apply([row], self.now + 119)
         self.assertEqual(self.store._db.total_changes, changes + 1)
-        self.assertEqual(self.persisted_time(), self.now + 60)
+        self.assertEqual(self.persisted_time(), self.now, "A heartbeat must not rewrite the display row")
+        with self.store.connect() as db:
+            saved = db.execute("SELECT observed_at FROM session_freshness WHERE key=?", ("codex:fixture",)).fetchone()
+            self.assertEqual(saved[0], self.now + 60)
         self.store.close()
         reopened = BoardStore(self.path)
         self.addCleanup(reopened.close)
         self.assertEqual(reopened.get("codex:fixture")["observed_at"], self.now + 60)
         self.assertEqual(reopened._db.execute("PRAGMA synchronous").fetchone()[0], 2)
+
+    def test_staggered_freshness_and_five_growing_turns_have_bounded_wal_and_exact_restart_anchors(self):
+        rows = [self.observation(f"{i:03d}", status="cooking" if i < 5 else "ready",
+                                 preview="A fictional reply. " * 40 if i >= 5 else "")
+                for i in range(200)]
+        for tick in range(30):
+            self.store.apply(rows[tick::30], self.now + tick * 2)
+        db = self.store._db
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        db.execute("""CREATE TEMP TRIGGER guard_display_rewrites BEFORE UPDATE ON sessions
+                        BEGIN SELECT RAISE(ABORT, 'same turn rewrote a display row'); END""")
+        for tick in range(33):
+            for i in range(5):
+                rows[i].update(history_verified=True, history_revision={
+                    "file_id": f"{i:064x}", "size": (tick + 1) * 1024,
+                    "sha256": f"{tick:064x}", "generation": "c" * 64})
+            # Stop confirming one unchanged row; a neighbor's heartbeat must
+            # never make it appear to have been seen more recently.
+            self.store.apply(rows[:-1], self.now + 60 + 2*tick)
+        wal = Path(str(self.path) + "-wal")
+        page = db.execute("PRAGMA page_size").fetchone()[0]
+        self.assertLess(wal.stat().st_size, 65 * (page+24))
+        saved_missing = self.store.get("codex:199")["observed_at"]
+        self.store.close()
+        reopened = BoardStore(self.path)
+        self.addCleanup(reopened.close)
+        for i in range(5):
+            self.assertEqual(reopened.transcript_revision(f"{i:03d}", "codex"), rows[i]["history_revision"])
+        self.assertEqual(reopened.get("codex:199")["observed_at"], saved_missing)
+        self.assertEqual(reopened.get("codex:005")["observed_at"], self.now + 120)
+
+    def test_legacy_checkpoint_migrates_atomically_and_newest_revision_survives_restart(self):
+        original = {"file_id": "a" * 64, "size": 128, "sha256": "b" * 64, "generation": "c" * 64}
+        row = self.observation(history_verified=True, history_revision=original)
+        self.store.apply([row], self.now)
+        saved = self.store.get("codex:fixture")
+        self.store.review(saved["key"], saved["event_id"])
+        with self.store.connect() as db:
+            # Recreate the schema used by build 84.
+            extra = json.loads(db.execute("SELECT extra FROM sessions WHERE key=?", (saved["key"],)).fetchone()[0])
+            extra["history_revision"] = original
+            db.execute("UPDATE sessions SET extra=? WHERE key=?", (json.dumps(extra), saved["key"]))
+            db.execute("DELETE FROM transcript_checkpoints")
+            db.execute("""CREATE TEMP TRIGGER reject_legacy_migration BEFORE UPDATE ON sessions
+                          BEGIN SELECT RAISE(ABORT, 'injected interrupted migration'); END""")
+        new = dict(original, size=256, sha256="d" * 64)
+        changed = dict(row, history_revision=new)
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.store.apply([changed], self.now+1)
+        self.assertEqual(self.store.transcript_revision("fixture", "codex"), original)
+        self.store._db.execute("DROP TRIGGER reject_legacy_migration")
+        self.store.apply([changed], self.now+2)
+        self.store.close()
+        reopened = BoardStore(self.path)
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.transcript_revision("fixture", "codex"), new)
+        self.assertEqual(reopened.get(saved["key"])["reviewed_event"], saved["event_id"])
 
     def test_semantic_change_persists_immediately_without_losing_review(self):
         row = self.observation()

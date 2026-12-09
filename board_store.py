@@ -42,6 +42,8 @@ class BoardStore:
         self._db = None
         self._closed = False
         self._observed_at = {}
+        self._pending_observations = {}
+        self._last_freshness_checkpoint = None
         self.recovery_notice = None
         # Independent app launches must not both quarantine the same database.
         with self._initialization_lock():
@@ -60,6 +62,8 @@ class BoardStore:
                 if hasattr(self._db, "setconfig") and hasattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE"):
                     self._db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
                 self._retire_legacy_chatgpt_windows()
+                with self.connect() as db:
+                    self._observed_at.update(db.execute("SELECT key, observed_at FROM session_freshness"))
             except BaseException:
                 self._close_connection()
                 raise
@@ -240,6 +244,12 @@ class BoardStore:
                 CREATE TABLE IF NOT EXISTS background_sessions (
                     key TEXT PRIMARY KEY, reason TEXT NOT NULL, added_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS session_freshness (
+                    key TEXT PRIMARY KEY, observed_at REAL NOT NULL
+                ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS transcript_checkpoints (
+                    key TEXT PRIMARY KEY, revision TEXT NOT NULL
+                ) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS session_preferences (
                     key TEXT PRIMARY KEY, title_override TEXT,
                     placement TEXT NOT NULL DEFAULT 'auto',
@@ -340,7 +350,7 @@ class BoardStore:
             self._closed = True
 
     @staticmethod
-    def _changed(previous, values, now=None):
+    def _changed(previous, values):
         if previous is None:
             return True
         for field, value in values.items():
@@ -353,7 +363,7 @@ class BoardStore:
                 except (ValueError, TypeError, RecursionError):
                     pass
             return True
-        return now is not None and now - previous["observed_at"] >= OBSERVATION_PERSIST_SECONDS
+        return False
 
     def _fresh_row(self, row):
         if row is None:
@@ -365,12 +375,47 @@ class BoardStore:
     def apply(self, observations, now=None):
         now = now if now is not None else time.time()
         with self.lock:
+            flush = self._last_freshness_checkpoint is not None and now - self._last_freshness_checkpoint >= OBSERVATION_PERSIST_SECONDS
             with self.connect() as db:
                 observed = self._apply(db, observations, now)
-            # Only committed observations can refresh confidence. A failed
-            # transaction must neither publish freshness nor consume a retry.
+                if flush:
+                    # A confirmation belongs to its own session. Never advance a
+                    # missing or unavailable row when checkpointing its neighbors.
+                    pending = dict(self._pending_observations)
+                    for key, stamp in observed.items():
+                        pending[key] = max(pending.get(key, 0), stamp)
+                    db.executemany("""INSERT INTO session_freshness VALUES (?,?)
+                        ON CONFLICT(key) DO UPDATE SET observed_at=excluded.observed_at
+                        WHERE excluded.observed_at > session_freshness.observed_at""", pending.items())
+            # Failed transactions must neither advance confidence nor consume a retry.
             for key, stamp in observed.items():
-                self._observed_at[key] = max(stamp, self._observed_at.get(key, 0))
+                if stamp > self._observed_at.get(key, 0):
+                    self._observed_at[key] = stamp
+                    if not flush:
+                        self._pending_observations[key] = stamp
+            if flush:
+                self._pending_observations.clear()
+            if flush or self._last_freshness_checkpoint is None:
+                self._last_freshness_checkpoint = now
+
+    @classmethod
+    def _read_checkpoint(cls, value):
+        try:
+            return cls._history_revision(json.loads(value))
+        except (TypeError, ValueError, RecursionError):
+            return None
+
+    def _save_revision(self, db, key, extra, prior, previous):
+        # File progress changes with every tool append. Keep its exact durable
+        # restart anchor out of the much larger display rows and preview pages.
+        revision = extra.pop("history_revision", None)
+        if revision is not None:
+            if revision != prior or (previous and "history_revision" in self._extra(previous["extra"])):
+                db.execute("""INSERT INTO transcript_checkpoints VALUES (?,?)
+                    ON CONFLICT(key) DO UPDATE SET revision=excluded.revision""",
+                    (key, json.dumps(revision, separators=(",", ":"))))
+        elif prior is not None:
+            db.execute("DELETE FROM transcript_checkpoints WHERE key=?", (key,))
 
     def _apply(self, db, observations, now):
         observed = {}
@@ -379,7 +424,8 @@ class BoardStore:
             obs = self.normalize(source, now)
             if obs is None:
                 continue
-            previous = db.execute("SELECT * FROM sessions WHERE key=?", (obs["key"],)).fetchone()
+            previous = db.execute("""SELECT s.*, c.revision AS saved_revision FROM sessions s
+                LEFT JOIN transcript_checkpoints c ON c.key=s.key WHERE s.key=?""", (obs["key"],)).fetchone()
             resolved_thread = source.get("_project_thread_resolved") is True and source.get("metadata_only") is True
             if previous is None:
                 if source.get("discovery_eligible") is False:
@@ -422,7 +468,7 @@ class BoardStore:
                         extra["history_quiet_at"] = now
                     extra["history_quiet_event"] = previous["event_id"]
                 values = {"extra": json.dumps(extra)}
-                if self._changed(previous, values, now):
+                if self._changed(previous, values):
                     db.execute("UPDATE sessions SET extra=?,observed_at=? WHERE key=?",
                                (values["extra"], now, obs["key"]))
                 observed[obs["key"]] = now
@@ -449,7 +495,8 @@ class BoardStore:
                         source_extra[field] = previous_extra[field]
             obs["extra"] = json.dumps(source_extra)
             revision = source_extra.get("history_revision")
-            prior_revision = previous_extra.get("history_revision")
+            prior_revision = (self._read_checkpoint(previous["saved_revision"]) if previous and previous["saved_revision"]
+                              else previous_extra.get("history_revision"))
             if (source.get("codex_live_turn") is True and obs["provider"] == "codex"
                     and obs["status"] == "cooking" and source_extra.get("turn_id")
                     and obs["updated_at"] > 0 and not revision):
@@ -536,6 +583,8 @@ class BoardStore:
                         extra[field] = source_extra[field]
                     else:
                         extra.pop(field, None)
+                if revision:
+                    self._save_revision(db, obs["key"], extra, prior_revision, previous)
                 values = {"title": obs["title"], "cwd": obs["cwd"],
                           "can_open": obs["can_open"], "extra": json.dumps(extra)}
                 if self._changed(previous, values):
@@ -552,8 +601,9 @@ class BoardStore:
                 old_extra = self._extra(previous["extra"]) if previous else {}
                 extra["attention_since"] = (old_extra.get("attention_since", previous["updated_at"])
                     if previous and previous["event_id"] == obs["event_id"] else obs["updated_at"])
+            self._save_revision(db, obs["key"], extra, prior_revision, previous)
             obs["extra"] = json.dumps(extra)
-            if self._changed(previous, obs, now):
+            if self._changed(previous, obs):
                 db.execute("""
                     INSERT INTO sessions
                     (key,provider,id,title,cwd,status,detail,started_at,updated_at,observed_at,event_id,can_open,extra)
@@ -973,8 +1023,12 @@ class BoardStore:
         if provider not in ("claude", "codex"):
             return None
         with self.lock, self.connect() as db:
-            row = db.execute("SELECT extra FROM sessions WHERE provider=? AND id=?", (provider, ident)).fetchone()
-            return self._extra(row["extra"]).get("history_revision") if row else None
+            key = provider + ":" + ident
+            row = db.execute("""SELECT s.extra,c.revision FROM sessions s
+                LEFT JOIN transcript_checkpoints c ON c.key=s.key WHERE s.key=?""", (key,)).fetchone()
+            if not row:
+                return None
+            return self._read_checkpoint(row["revision"]) if row["revision"] else self._extra(row["extra"]).get("history_revision")
 
     def set_background_sessions(self, provider, reasons, now=None):
         """Route internal sessions separately without deleting chats or reviews."""

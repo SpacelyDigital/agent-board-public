@@ -121,6 +121,7 @@ class ClaudeChatConversationSource:
         self.available = False
         self.observed_at = None
         self._catalog_checked_at = None
+        self.ownership_checked_at = None
         self.cooking = {}
         self.latest_metadata = {}
         self._closed = False
@@ -268,6 +269,7 @@ class ClaudeChatConversationSource:
                 for item in metadata.values():
                     item.update(live_status="unavailable", status_omitted=True, needs_input=False,
                                 needs_input_kind=None, live_started_at=None)
+            self.ownership_checked_at = now if snapshot.get("catalog_verified_at") == now else None
             self._catalog_checked_at = now if catalog_only else observed
             if self._processed_at is not None and observed < self._processed_at:
                 return self.health()

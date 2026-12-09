@@ -154,69 +154,88 @@ def _codex_binary() -> str:
     raise UsageUnavailable("Codex is not installed or its account reader could not be found.")
 
 
-def fetch_codex_usage(*, include_credits: bool = False) -> list[dict[str, Any]] | dict[str, Any]:
-    """Use only initialize + account/rateLimits/read; never start a thread/turn."""
-    process = None
-    selector = selectors.DefaultSelector()
-    pending = b""
-    deadline = time.monotonic() + CODEX_TIMEOUT
-    try:
-        process = start_process(
-            [_codex_binary(), "app-server", "--stdio", "-c", "analytics.enabled=false"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            bufsize=0,
-            env={**{key: value for key, value in os.environ.items()
-                    if not key.startswith(("OTEL_", "SENTRY_"))},
-                 "OTEL_SDK_DISABLED": "true"},
-        )
-        selector.register(process.stdout, selectors.EVENT_READ)
+class CodexUsageReader:
+    """Reuse one owned stdio connection for the existing rate-limit request."""
 
-        def send(message: dict[str, Any]) -> None:
-            process.stdin.write(json.dumps(message).encode() + b"\n")
-            process.stdin.flush()
+    def __init__(self):
+        self.process = None
+        self.selector = None
+        self.pending = b""
+        self.next_id = 2
 
-        def receive(ident: int) -> dict[str, Any]:
-            nonlocal pending
-            while time.monotonic() < deadline:
-                while b"\n" in pending:
-                    line, pending = pending.split(b"\n", 1)
-                    try:
-                        value = json.loads(line)
-                    except (ValueError, UnicodeError):
-                        continue
-                    if isinstance(value, dict) and value.get("id") == ident:
-                        if "error" in value:
-                            raise UsageUnavailable("Codex could not read account usage. Check its existing sign-in.")
-                        result = value.get("result")
-                        if isinstance(result, dict):
-                            return result
-                        raise UsageUnavailable("Codex returned an unsupported account usage response.")
-                if not selector.select(max(0, deadline - time.monotonic())):
-                    break
-                chunk = os.read(process.stdout.fileno(), 65536)
-                if not chunk:
-                    break
-                pending += chunk
-                if len(pending) > 1024 * 1024:
+    def close(self):
+        if self.selector is not None:
+            self.selector.close()
+            self.selector = None
+        if self.process is not None:
+            stop_process(self.process)
+            self.process = None
+        self.pending = b""
+
+    def _send(self, message):
+        self.process.stdin.write(json.dumps(message).encode() + b"\n")
+        self.process.stdin.flush()
+
+    def _receive(self, ident, deadline):
+        while time.monotonic() < deadline:
+            while b"\n" in self.pending:
+                line, self.pending = self.pending.split(b"\n", 1)
+                try:
+                    value = json.loads(line)
+                except (ValueError, UnicodeError):
+                    continue
+                if isinstance(value, dict) and value.get("id") == ident:
+                    if "error" in value:
+                        raise UsageUnavailable("Codex could not read account usage. Check its existing sign-in.")
+                    if isinstance(value.get("result"), dict):
+                        return value["result"]
                     raise UsageUnavailable("Codex returned an unsupported account usage response.")
-            raise UsageUnavailable("The Codex account usage read timed out or the reader stopped.")
+            if not self.selector.select(max(0, deadline - time.monotonic())):
+                break
+            chunk = os.read(self.process.stdout.fileno(), 65536)
+            if not chunk:
+                break
+            self.pending += chunk
+            if len(self.pending) > 1024 * 1024:
+                raise UsageUnavailable("Codex returned an unsupported account usage response.")
+        raise UsageUnavailable("The Codex account usage read timed out or the reader stopped.")
 
-        send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-            "clientInfo": {"name": "agent_board", "version": "1.0.0"},
-            "capabilities": {"experimentalApi": False},
-        }})
-        receive(1)
-        send({"jsonrpc": "2.0", "method": "initialized"})
-        send({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}})
-        return parse_codex_usage(receive(2), include_credits=include_credits)
-    except UsageUnavailable:
-        raise
-    except (OSError, subprocess.SubprocessError):
-        raise UsageUnavailable("The Codex account reader could not be started.") from None
+    def read(self, *, include_credits=True):
+        deadline = time.monotonic() + CODEX_TIMEOUT
+        try:
+            if self.process is None or self.process.poll() is not None:
+                self.close()
+                self.process = start_process(
+                    [_codex_binary(), "app-server", "--stdio", "-c", "analytics.enabled=false"],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+                    env={**{key: value for key, value in os.environ.items()
+                            if not key.startswith(("OTEL_", "SENTRY_"))}, "OTEL_SDK_DISABLED": "true"})
+                self.selector = selectors.DefaultSelector()
+                self.selector.register(self.process.stdout, selectors.EVENT_READ)
+                self._send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                    "clientInfo": {"name": "agent_board", "version": "1.0.0"},
+                    "capabilities": {"experimentalApi": False}}})
+                self._receive(1, deadline)
+                self._send({"jsonrpc": "2.0", "method": "initialized"})
+                self.next_id = 2
+            ident = self.next_id
+            self.next_id += 1
+            self._send({"jsonrpc": "2.0", "id": ident, "method": "account/rateLimits/read", "params": {}})
+            return parse_codex_usage(self._receive(ident, deadline), include_credits=include_credits)
+        except UsageUnavailable:
+            self.close()
+            raise
+        except (OSError, subprocess.SubprocessError):
+            self.close()
+            raise UsageUnavailable("The Codex account reader could not be started.") from None
+
+
+def fetch_codex_usage(*, include_credits: bool = False) -> list[dict[str, Any]] | dict[str, Any]:
+    reader = CodexUsageReader()
+    try:
+        return reader.read(include_credits=include_credits)
     finally:
-        selector.close()
-        if process:
-            stop_process(process)
+        reader.close()
 
 
 def _copy_keychain_item(security, query, result, *, allow_interaction: bool):
@@ -489,7 +508,9 @@ class UsageSource:
 
     def __init__(self, fetchers: dict[str, Callable[[], list[dict[str, Any]] | dict[str, Any]]] | None = None,
                  *, revision_reader=None):
-        self._fetchers = fetchers or {"codex": lambda: fetch_codex_usage(include_credits=True), "claude": fetch_claude_usage}
+        self._codex_reader = CodexUsageReader() if fetchers is None else None
+        self._fetchers = ({"codex": self._codex_reader.read, "claude": fetch_claude_usage}
+                          if self._codex_reader is not None else fetchers)
         self._revision_reader = revision_reader or (account_file_revision if fetchers is None else lambda provider: None)
         self._require_revision = fetchers is None or revision_reader is not None
         self._revisions = {}
@@ -513,6 +534,8 @@ class UsageSource:
                           "windows": [], "loading": False, "retry_at": self._next_attempts.get(ident)}
                 self._cache[ident] = cached
                 self._owners.pop(ident, None)
+                if ident == "codex" and self._codex_reader is not None:
+                    self._codex_reader.close()
             self._revisions[ident] = revision
             last_attempt = self._attempts.get(ident)
             if last_attempt is None or now >= self._next_attempts.get(ident, 0) or now < last_attempt:
