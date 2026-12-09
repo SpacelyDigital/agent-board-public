@@ -30,8 +30,8 @@
     },
     {
       "path": "ClaudeChatStatus.swift",
-      "bytes": 55019,
-      "sha256": "04b67f11751b5afa104eb63ad8a8ab23b1b57a6109e46e3c80af4de780d3133e",
+      "bytes": 63894,
+      "sha256": "e47c3cca51a475b238f55f2126c3dcd26b275fd368e5ac4c5d59be3b4ae340fc",
       "mode": 420
     },
     {
@@ -73,7 +73,7 @@
     {
       "path": "README.md",
       "bytes": 12538,
-      "sha256": "32741b9f4ffca82a8788a6e9e3359f7cfa4938e3c97a21545ac9836f016b083b",
+      "sha256": "5be27f272f024e5cd1fd8aee53c8efbf7ba6a44e09b3dab0c32d682f837ec669",
       "mode": 420
     },
     {
@@ -120,8 +120,8 @@
     },
     {
       "path": "build_release.py",
-      "bytes": 8669,
-      "sha256": "c206278a9e2f0486195c68d892bbca2c75f533f0988421fafa0597aab4388aea",
+      "bytes": 8667,
+      "sha256": "8768837616606dddf27bd67f74a49d630941cba1741243932a429ff1fa6d587d",
       "mode": 420
     },
     {
@@ -150,8 +150,8 @@
     },
     {
       "path": "codex_source.py",
-      "bytes": 81042,
-      "sha256": "296384edd5aeb1111aac38a4f2facb5b5437926d990020531d096cfe9b2911ca",
+      "bytes": 85323,
+      "sha256": "6a76c488584ebc53891559b84973685e544dfa9c47ea0c5e820cd9d50054cd20",
       "mode": 420
     },
     {
@@ -492,8 +492,8 @@
     },
     {
       "path": "static/app.js",
-      "bytes": 68197,
-      "sha256": "2aba984e8f6f806c6f807c6332d8d2d9548b4a4cd5aa97b2018bc96125b06595",
+      "bytes": 68698,
+      "sha256": "2c608c84ec735d149ec4d540ac66bfddd59baa276bc7f639241dbe9e9499bbe9",
       "mode": 420
     },
     {
@@ -684,8 +684,8 @@
     },
     {
       "path": "store-listing/site/direct-privacy.html",
-      "bytes": 5883,
-      "sha256": "09ca788627812562af787a7c72845ed6ad3dd7dcd57311e33f2319d56ef097ec",
+      "bytes": 5892,
+      "sha256": "807a8968b10e27045810c179a268540a2208ef6300f1bdac7501dd6fb2782863",
       "mode": 420
     },
     {
@@ -702,8 +702,8 @@
     },
     {
       "path": "store-listing/site/support.html",
-      "bytes": 4722,
-      "sha256": "e378455b103413399d7ce11f049b0af3167ec0aeec53936c357d0c99416f8bc6",
+      "bytes": 4679,
+      "sha256": "3b4d381f953a14f86ae43a6b0716807b9a771e6551da33a97641a80c9a934ec6",
       "mode": 420
     },
     {
@@ -714,8 +714,8 @@
     },
     {
       "path": "tests/ClaudeChatStatusProof.swift",
-      "bytes": 15071,
-      "sha256": "838b1d98eab9d6833241c8777a7d479e9b724d0cc7ddde90edb31f48930ba90c",
+      "bytes": 21910,
+      "sha256": "a0cb16ad583cc7b0f7d8bd4aae4630421bcb98c3e471df5494b7a4bc5c3720d1",
       "mode": 420
     },
     {
@@ -858,14 +858,14 @@
     },
     {
       "path": "tests/packaged_workflow_smoke.cjs",
-      "bytes": 7812,
-      "sha256": "0f802e79996ec553fc817b84851775608b2a32ed9df37682ee0e4cd00d1053fd",
+      "bytes": 10159,
+      "sha256": "f4da71b471ba229f3aad340fe9920be4bd1d06b98103cbafa7898694d2796118",
       "mode": 420
     },
     {
       "path": "tests/packaged_workflow_smoke.py",
-      "bytes": 11832,
-      "sha256": "d298eed795470253642e1277f09a94cf6e47dbcb9a488cd169fdadffc6dbbc1f",
+      "bytes": 11963,
+      "sha256": "bba47e4415514802f531696ca466f1ea1b4a5580657597c0a85e33015728e359",
       "mode": 420
     },
     {
@@ -960,8 +960,8 @@
     },
     {
       "path": "tests/test_codex_history_verification.py",
-      "bytes": 42618,
-      "sha256": "ddaa13d55b44af36935dfc6247ada3a8dcba4ed09d31490aa200bc9518c35123",
+      "bytes": 47837,
+      "sha256": "c1eb223f4e503050e2e88f451433a5ba5a9fe4529e77fe125d01ef9847df9664",
       "mode": 420
     },
     {
