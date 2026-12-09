@@ -8,7 +8,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from board_store import BoardStore
 from claude_project_source import (ClaudeProjectSource, ProjectUnavailable, _Client,
-                                   _collect, _session_token, _thread_preview, _idle_thread_completion, _event_id)
+                                   _collect, _session_token, _thread_preview, _thread_status,
+                                   _idle_thread_completion, _event_id)
 
 
 CHANNEL = "chan_12345678"
@@ -133,6 +134,13 @@ class ClaudeProjectTests(unittest.TestCase):
                     current, _ = self.collect(client, (TASK,), previous)
                     self.assertEqual(current[TASK]["status"], "ready")
                     self.assertEqual(current[TASK]["event_id"], initial[TASK]["event_id"])
+
+    def test_resolved_thread_ignores_leftover_prompt_unless_work_resumes(self):
+        resolved = root(thread_status="resolved", thread_waits_on_live_prompt=True, has_unread=False)
+        self.assertEqual(_thread_status(resolved)[0], "ready")
+        resumed = dict(resolved, thread_any_session_working=True)
+        self.assertEqual(_thread_status(resumed)[0], "cooking")
+        self.assertEqual(_thread_status(root(thread_status="needs_input", has_unread=False))[0], "needs_you")
 
     def test_legacy_id_ack_survives_resolved_and_work_cycles_with_restart(self):
         for preference in ("reviewed", "snoozed"):

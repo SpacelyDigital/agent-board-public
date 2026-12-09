@@ -130,16 +130,17 @@ def _project_status(session: dict) -> tuple[str, str]:
 
 def _thread_status(root: dict) -> tuple[str, str]:
     # These fields describe the user-facing thread itself, not a child outcome.
-    # A current live prompt remains actionable even if another bound worker
-    # is busy. An older needs_input label alone cannot override resumed work.
-    if root.get("thread_waits_on_live_prompt") is True:
+    status = root.get("thread_status")
+    # An open thread's live prompt remains actionable while another worker is
+    # busy. A resolved thread can retain an obsolete prompt flag.
+    if status != "resolved" and root.get("thread_waits_on_live_prompt") is True:
         return "needs_you", "This project thread needs your input."
-    if root.get("thread_status") == "working" or root.get("thread_any_session_working") is True:
+    if status == "working" or root.get("thread_any_session_working") is True:
         return "cooking", "Claude is working in this project thread."
-    if root.get("thread_status") == "needs_input":
-        return "needs_you", "This project thread needs your input."
-    if root.get("thread_status") == "resolved":
+    if status == "resolved":
         return "ready", "This project thread is resolved."
+    if status == "needs_input":
+        return "needs_you", "This project thread needs your input."
     return "disconnected", "This project thread is idle; completion is unconfirmed."
 
 
