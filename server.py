@@ -155,6 +155,7 @@ class Monitor:
         self.health = []
         self.source_completed = {}
         self.desktop_views = {}
+        self.active_project_workers = {}
         self.lock = threading.RLock()
         # This lock never covers storage or provider reads, so a stalled scan
         # cannot also prevent the HTTP endpoint from reporting stale health.
@@ -366,6 +367,7 @@ class Monitor:
     def _scan_local_source(self, source, provider):
         now = time.time()
         local_codex_readings = []
+        worker_proofs = {}
         source.revision_lookup = lambda ident, provider=provider: self.store.transcript_revision(ident, provider)
         if provider == "claude":
             source.tracked_ids = {ident for ident in self.store.session_ids("claude")
@@ -405,9 +407,14 @@ class Monitor:
                                          and normalized["status"] == stored["status"])):
                             continue
                         present_keys.add(normalized["key"])
+                        if (provider == "claude" and stored and observation.get("project_worker_active_until")
+                                and stored["event_id"] == normalized["event_id"]):
+                            worker_proofs[stored["key"]] = (stored["event_id"], observation["project_worker_active_until"])
                 self.store.mark_unavailable(provider,
                     "This conversation was not found in the latest source scan. Its last working state is unconfirmed.",
                     present_keys=present_keys, source_kind="local" if provider == "claude" else None)
+            if provider == "claude":
+                self.active_project_workers = worker_proofs
             self._publish_health(status, True)
         if (self.sandbox or self.local_sources_only) and provider == "codex":
             self.refresh_local_usage(local_codex_readings, now)
@@ -620,6 +627,40 @@ class Monitor:
                     snapshot["sessions"].append(row)
                     snapshot["counts"]["cooking"] += 1
 
+    def _show_local_project_work(self, snapshot, now):
+        if not self.active_project_workers:
+            return
+        # Local worker IDs carry no project/thread identity. Prefer the exact
+        # working parent when available; a merely open thread is not evidence.
+        workers = []
+        for row in snapshot["background"]:
+            proof = self.active_project_workers.get(row["key"])
+            if (proof and row.get("source_background_reason") == "internal_project_worker"
+                    and row.get("placement_override") == "auto" and not row.get("source_unavailable")
+                    and row["status"] == "cooking" and proof[0] == row["event_id"] and now < proof[1]):
+                row["active_project_worker"] = True
+                workers.append(row)
+        if not workers:
+            return
+        if any(row.get("source_kind") in ("project", "visible_project")
+               and row["status"] == "cooking" and not row.get("source_unavailable")
+               for row in snapshot["sessions"]):
+            return
+        if len(workers) == 1:
+            row = workers[0]
+            snapshot["background"].remove(row)
+            row.pop("background_reason", None)
+        else:
+            row = {"key": "summary:claude-project-workers", "id": "active-project-workers",
+                   "provider": "claude", "source_kind": "project_worker_summary",
+                   "title": f"Claude is working in {len(workers)} project sessions",
+                   "status": "cooking", "updated_at": max(item["updated_at"] for item in workers),
+                   "open_label": "Show sessions", "can_open": False,
+                   "detail": "Open Background to see the individual local project sessions.",
+                   "notification_eligible": False, "source_unavailable": False}
+        snapshot["sessions"].append(row)
+        snapshot["counts"]["cooking"] += 1
+
     def snapshot(self, reviewed_before=None):
         if not self.lock.acquire(timeout=SNAPSHOT_LOCK_TIMEOUT):
             raise SnapshotBusy("The local collector is still refreshing.")
@@ -698,6 +739,7 @@ class Monitor:
                         " ".join(detail.split())[:240] if isinstance(detail, str) and detail.strip()
                         else "The source is unavailable. This is its last saved state."
                     ) if unavailable else ""
+            self._show_local_project_work(snapshot, now)
             # Both clients count the same actionable events. Sample replies can
             # be reviewed in the window, but never deliver real notifications.
             for item in snapshot["sessions"]:

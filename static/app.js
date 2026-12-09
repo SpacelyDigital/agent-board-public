@@ -241,16 +241,19 @@
     }
     if (!hasPreview) { previewContent.hidden = true; previewToggle.setAttribute("aria-expanded", "false"); }
     previewToggle.setAttribute("aria-label", `${previewToggle.getAttribute("aria-expanded") === "true" ? "Hide" : "Show"} ${session.preview_kind === "permission" ? "request details" : "reply preview"}: ${title.textContent}`);
+    const workerSummary = session.source_kind === "project_worker_summary";
     setText(open, session.open_label || "Open");
-    const canOpen = session.can_open && session.open_kind !== "app";
+    open.dataset.action = workerSummary ? "show-project-workers" : "open";
+    const canOpen = workerSummary || (session.can_open && session.open_kind !== "app");
     open.disabled = !connected || isPending || !canOpen;
     open.title = canOpen ? "Open this conversation" : session.open_error || "A direct link to this conversation is unavailable.";
+    if (workerSummary) open.title = "Show the active project sessions in Background";
     review.dataset.action = archived ? "restore" : "review";
-    review.hidden = background || session.visible_only === true;
+    review.hidden = background || workerSummary || session.visible_only === true;
     setText(review, isPending ? "Working…" : archived ? "Restore" : "Reviewed");
     review.disabled = !connected || isPending || (!archived && status === "cooking");
     review.title = !archived && status === "cooking" ? "You can mark this reviewed when the agent stops working." : archived ? "Return this conversation to the board" : "Remove this conversation from the board";
-    options.hidden = openOnly || session.visible_only === true;
+    options.hidden = openOnly || workerSummary || session.visible_only === true;
     menuToggle.disabled = !connected || isPending || options.hidden;
     menuItems.rename.disabled = !connected || isPending;
     menuItems["automatic-title"].hidden = !session.title_override;
@@ -387,7 +390,8 @@
       if (elements["background-list"].children.length) elements["background-list"].replaceChildren();
       return;
     }
-    background.sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0) || String(a.key).localeCompare(String(b.key)));
+    background.sort((a, b) => Number(b.active_project_worker === true) - Number(a.active_project_worker === true)
+      || Number(b.updated_at || 0) - Number(a.updated_at || 0) || String(a.key).localeCompare(String(b.key)));
     elements["background-empty"].hidden = !!background.length;
     setText(elements["background-empty"].querySelector("p"), !state ? "Loading background sessions." : "There are no background sessions.");
     reconcileList(elements["background-list"], background, false, true);
@@ -946,6 +950,11 @@
     if (!button || button.disabled || !state) return;
     const key = button.closest(".session").dataset.key;
     const action = button.dataset.action;
+    if (action === "show-project-workers") {
+      selectTab("background");
+      elements["background-tab"].focus();
+      return;
+    }
     const session = findSession(key);
     await performAction(key, action, ["review", "restore"].includes(action) ? { event_id: session?.event_id } : {});
   });

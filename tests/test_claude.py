@@ -1117,6 +1117,106 @@ Build a dashboard showing aircraft near the TV.
         self.assertEqual(set(self.source.background_reasons), {"session-1"})
         self.assertEqual(self.source.background_reasons["session-1"], "internal_project_worker")
 
+    def test_project_worker_proof_requires_recent_positive_work_and_expires_from_event_time(self):
+        self.desktop_metadata(remoteControlSpawn={"projectThreadChild": True, "rcChild": True})
+        self.write(self.prompt())
+        self.assertNotIn("project_worker_active_until", self.scan())
+        tool = self.assistant(stop_reason="tool_use", timestamp=self.now - 2)
+        tool["message"]["content"] = [{"type": "tool_use", "name": "Read", "id": "t"}]
+        self.write(tool)
+        self.assertEqual(self.scan()["project_worker_active_until"],
+                         self.now - 2 + claude_source.INFERRED_ACTIVE_SECONDS)
+        self.registry(pid=os.getpid(), status="idle", statusUpdatedAt=self.now - 12)
+        self.assertIn("project_worker_active_until", self.scan())
+        self.registry(pid=os.getpid(), status="idle", statusUpdatedAt=self.now - 1)
+        self.assertNotIn("project_worker_active_until", self.scan())
+        registry = self.root / "sessions" / "123.json"
+        registry.unlink()
+        expiry = self.now + claude_source.INFERRED_ACTIVE_SECONDS
+        os.utime(self.path, (expiry, expiry))
+        expired, _ = self.source.scan(expiry, self.now - 3600)
+        self.assertNotIn("project_worker_active_until", expired[0])
+        self.write(self.assistant(timestamp=self.now - 1))
+        self.registry(pid=os.getpid(), status="busy", statusUpdatedAt=self.now - 4)
+        self.assertNotIn("project_worker_active_until", self.scan())
+
+    def test_running_registry_worker_uses_verified_process_and_its_own_status_timestamp(self):
+        self.desktop_metadata(remoteControlSpawn={"projectThreadChild": True, "rcChild": True})
+        self.registry(pid=os.getpid(), status="busy", statusUpdatedAt=self.now - 2)
+        self.assertIn("project_worker_active_until", self.scan())
+        self.registry(pid=os.getpid(), status="busy", statusUpdatedAt=self.now - 600)
+        self.assertNotIn("project_worker_active_until", self.scan())
+        self.registry(pid=os.getpid(), status="busy", statusUpdatedAt=self.now + 10)
+        self.assertNotIn("project_worker_active_until", self.scan())
+        self.registry(pid=os.getpid(), status="busy", statusUpdatedAt=self.now - 2)
+        self.desktop_metadata(isArchived=True, remoteControlSpawn={"projectThreadChild": True, "rcChild": True})
+        self.assertNotIn("project_worker_active_until", self.scan())
+
+    def test_granted_local_project_workers_reach_board_and_complete_silently(self):
+        from server import Monitor
+
+        meta = self.desktop_metadata(title="Prepare release", remoteControlSpawn={"projectThreadChild": True, "rcChild": True})
+        desktop = meta.parents[2]
+        self.now = time.time()
+        self.write(self.prompt(), self.assistant(stop_reason="tool_use", timestamp=self.now - 1))
+        os.utime(self.path, (self.now - 1, self.now - 1))
+        codex = self.root / "codex"
+        codex.mkdir()
+        grants = {"codex": True, "claude": True, "claude_desktop": True}
+        board = Monitor(self.root / "board", codex, self.root, sandbox=True, source_grants=grants,
+                        claude_desktop_root=desktop, store_profile=True)
+        self.addCleanup(board.store.close)
+        board.sources[1].app_available = True
+
+        def scan():
+            board.scan()
+            snapshot = board.snapshot()
+            self.assertEqual(snapshot["attention_count"], 0)
+            return snapshot
+
+        one = scan()
+        self.assertEqual([(r["title"], r["open_url"]) for r in one["sessions"]],
+                         [("Prepare release", "claude://code/continue?session=local_123")])
+        self.assertFalse(one["background"])
+
+        # An open project without an active reading cannot swallow local work.
+        # Only a fresh positively working parent takes precedence over a worker.
+        for parent_status, expected in (("disconnected", True), ("cooking", False)):
+            snap = board.store.snapshot()
+            parent = {"key": "claude:project:chan_fixture:thread:cmsg_fixture", "provider": "claude",
+                      "source_kind": "visible_project", "status": parent_status}
+            ordinary = {"key": "claude:ordinary", "id": "ordinary", "provider": "claude", "status": "cooking"}
+            snap["sessions"].extend((parent, ordinary))
+            board._show_local_project_work(snap, time.time())
+            self.assertIn(ordinary, snap["sessions"])
+            self.assertIs(any(r.get("id") == "session-1" for r in snap["sessions"]), expected)
+            if not expected:
+                self.assertTrue(snap["background"][0]["active_project_worker"])
+                self.assertTrue(snap["background"][0]["can_open"])
+        expired = board.store.snapshot()
+        board._show_local_project_work(expired, time.time() + claude_source.INFERRED_ACTIVE_SECONDS)
+        self.assertFalse(expired["sessions"])
+        other_meta = json.loads(meta.read_text())
+        other_meta.update(sessionId="local_456", cliSessionId="session-2", title="Review package")
+        (meta.parent / "local_456.json").write_text(json.dumps(other_meta))
+        second = self.path.with_name("session-2.jsonl")
+        second.write_text(self.path.read_text().replace("session-1", "session-2"))
+        both = scan()
+        self.assertEqual([r["source_kind"] for r in both["sessions"]], ["project_worker_summary"])
+        self.assertEqual(both["counts"]["cooking"], 1)
+        self.assertEqual({r["title"] for r in both["background"] if r["active_project_worker"]},
+                         {"Prepare release", "Review package"})
+        board.store.move("claude:session-2", "background")
+        self.assertEqual([r["id"] for r in scan()["sessions"]], ["session-1"])
+        board.store.move("claude:session-2", "auto")
+        self.write(self.assistant(timestamp=time.time()))
+        self.assertEqual([r["id"] for r in scan()["sessions"]], ["session-2"])
+        second.write_text(self.path.read_text().replace("session-1", "session-2"))
+        ended = scan()
+        self.assertFalse(ended["sessions"])
+        self.assertFalse(any(r["notification_eligible"] for r in ended["background"]))
+        self.assertFalse(ended["history"])
+
     def test_old_tracked_worker_returns_background_but_untracked_old_history_does_not_import(self):
         old = self.now - 72 * 3600
         self.write(self.prompt(timestamp=old), self.assistant(timestamp=old + 20))

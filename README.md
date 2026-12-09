@@ -95,7 +95,11 @@ excluded from clean source distribution. See
 
 Opening a chat does not mark it reviewed. New activity brings a reviewed chat
 back. Review and Snooze use the displayed event revision so a stale card cannot
-silence newer work. Internal workers and archived sessions stay in Background.
+silence newer work. Cooking shows a local Claude project session while a verified assistant
+or tool step is recent, or its running process reports it is busy. If several sessions
+are active, **Show sessions** opens them in Background. When an open project thread
+is visibly working, Cooking shows that thread and the local workers stay in Background.
+Finishing an internal session does not trigger a reply alert.
 Names, placement, review state and appearance persist locally.
 
 Appearance provides five layouts with Ledger as the default, and fifteen themes

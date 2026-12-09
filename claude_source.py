@@ -448,6 +448,7 @@ class _TranscriptConsumer:
         text = content if isinstance(content, str) else " ".join(
             b.get("text", "") for b in blocks if b.get("type") == "text" and isinstance(b.get("text"), str))
         status = detail = None
+        working_step = False
         # Desktop queues a task notification before the model receives its
         # next user/meta record. That queue entry already settles the task.
         notification_text = (event.get("content", "")
@@ -469,6 +470,7 @@ class _TranscriptConsumer:
             elif any(b.get("type") == "tool_result" for b in blocks) or "toolUseResult" in event:
                 # A tool result has role=user but is still the same turn.
                 status, detail = "cooking", "Claude is continuing after a tool result."
+                working_step = True
                 result = event.get("toolUseResult")
                 task_id = _background_id(result.get("backgroundTaskId")) if isinstance(result, dict) else ""
                 if isinstance(result, dict) and result.get("backgroundTaskId") not in (None, "") and not task_id:
@@ -529,6 +531,7 @@ class _TranscriptConsumer:
                         state.update(preview=preview, preview_kind="permission", preview_at=stamp)
                 else:
                     status, detail = "cooking", "Claude is responding or using tools."
+                    working_step = bool(blocks or text.strip())
             else:
                 status, detail = "disconnected", "The reply ended without a completed turn."
         elif kind == "system" and event.get("subtype") in ("api_error", "error", "turn_aborted", "interrupted"):
@@ -537,6 +540,7 @@ class _TranscriptConsumer:
             if status != "ready" and not (status == "needs_you" and _question_preview(blocks)):
                 for field in ("preview", "preview_kind", "preview_at"):
                     state.pop(field, None)
+            state["working_step_at"] = stamp if working_step else 0
             state.update(status=status, detail=detail, updated_at=stamp or state["updated_at"],
                          event_id=_identity(event, offset))
 
@@ -1422,7 +1426,7 @@ class ClaudeSource:
                         from source_access import require_source_path
                         require_source_path(path, self.root)
                     info = path.stat()
-                    if (info.st_mtime < cutoff and path.stem not in registry and path.stem not in live
+                    if (info.st_mtime < min(cutoff, now - INFERRED_ACTIVE_SECONDS) and path.stem not in registry and path.stem not in live
                             and path.stem not in self.tracked_ids):
                         continue
                     if path.stem in transcript_paths and transcript_paths[path.stem] != path:
@@ -1562,6 +1566,13 @@ class ClaudeSource:
             status_row = current if verified else registered if registry_usable else {}
             process_status = status_row.get("status")
             task_state = status_row.get("state")
+            project_worker = (self.background_reasons.get(session_id) == "internal_project_worker"
+                              and not desktop.get("isArchived"))
+            registry_stamp = _timestamp(status_row.get("statusUpdatedAt"), _timestamp(status_row.get("updatedAt")))
+            if (project_worker and process_status == "idle" and transcript.get("history_revision")
+                    and 0 < registry_stamp < transcript.get("working_step_at", 0)):
+                # A newer verified tool step belongs to work after the last idle transition.
+                process_status = None
             history_checking = (transcript.get("history_checking") is True
                 and task_state not in ("failed", "stopped", "blocked", "working")
                 and process_status not in ("busy", "waiting"))
@@ -1601,8 +1612,22 @@ class ClaudeSource:
             if history_checking:
                 status = "disconnected"
                 detail = transcript.get("history_checking_detail", "Checking local chat history before confirming its status.")
+            # A worker launched by a Claude project cannot identify its parent
+            # thread. Only a positive, current lifecycle can represent its work.
+            # A touched file, initial prompt or retained idle process is insufficient.
+            worker_until = 0
+            if project_worker and status == "cooking":
+                step = transcript.get("working_step_at", 0)
+                if (transcript.get("history_revision") and not transcript.get("history_checking")
+                        and 0 < step <= now < step + INFERRED_ACTIVE_SECONDS
+                        and process_status != "idle" and proc is not False):
+                    worker_until = step + INFERRED_ACTIVE_SECONDS
+                if ((proc is True or verified) and (process_status == "busy" or task_state == "working")
+                        and registry_stamp >= transcript.get("updated_at", 0)
+                        and 0 < registry_stamp <= now < registry_stamp + REGISTRY_FRESH_SECONDS):
+                    worker_until = max(worker_until, registry_stamp + REGISTRY_FRESH_SECONDS)
             if (updated < cutoff and not verified and session_id not in self.tracked_ids
-                    and not (registry_usable and process_status in ("busy", "waiting"))):
+                    and not worker_until and not (registry_usable and process_status in ("busy", "waiting"))):
                 continue
             cwd = _short(row.get("cwd") or transcript.get("cwd") or desktop.get("cwd"), 2048)
             candidates = ((desktop.get("title"), "desktop"), (row.get("name"), "cli"),
@@ -1643,6 +1668,7 @@ class ClaudeSource:
                 "started_at": transcript.get("started_at") or _timestamp(row.get("startedAt")) or None,
                 "detail": detail, "can_open": bool(open_url),
                 "confirmed_live": confirmed_live,
+                **({"project_worker_active_until": worker_until} if worker_until else {}),
                 "history_checking": history_checking,
                 "history_verified": bool(transcript.get("history_revision")),
                 **({"history_revision": transcript["history_revision"]} if transcript.get("history_revision") else {}),
