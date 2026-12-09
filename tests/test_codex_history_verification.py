@@ -420,6 +420,96 @@ class CodexHistoryVerificationTests(unittest.TestCase):
             self.assertEqual(receipt.signature[2], self.path.stat().st_size)
             self.assertFalse(state.live_check_deferred)
 
+    @patch("codex_source.APPEND_CHECK_MIN_BYTES", 8192)
+    def test_small_working_appends_coalesce_reads_without_renewing_lifecycle(self):
+        self.append(self.event("task_started"), {"type": "turn_context", "payload": {"padding": "a" * 60000}})
+        initial = self.drain()
+        cursor = self.source._cursors[self.path]
+        proof = self.source._live_receipts[self.path]
+        append = {"type": "response_item", "timestamp": self.now, "payload": {"type": "function_call_output"}}
+        with patch.object(cursor, "advance", wraps=cursor.advance) as advance:
+            for _ in range(5):
+                self.append(append)
+                row = self.scan()
+                self.assertEqual(row["status"], "cooking")
+                self.assertEqual(row["event_id"], initial["event_id"])
+                self.assertIn("Checking newer activity", row["detail"])
+                self.assertFalse(row["history_verified"])
+                self.assertNotIn("history_revision", row)
+                self.assertIs(proof, self.source._live_receipts[self.path])
+            advance.assert_not_called()
+            proof.checked_at -= 9
+            refreshed = self.scan()
+            self.assertEqual(refreshed["status"], "cooking")
+            self.assertTrue(refreshed["history_verified"])
+            self.assertEqual(advance.call_count, 1)
+            self.assertEqual(refreshed["history_revision"]["size"], self.path.stat().st_size)
+            self.append(self.event("approval_requested", timestamp=self.now + 1))
+            requested = self.scan()
+            self.assertEqual(requested["status"], "needs_you")
+            self.assertTrue(requested["history_verified"])
+            self.assertEqual(advance.call_count, 2)
+
+    @patch("codex_source.APPEND_CHECK_MIN_BYTES", 8192)
+    def test_append_probes_check_exact_identity_and_terminal_integrity(self):
+        self.append(self.event("task_started"), self.event("task_started", "newer", self.now + 1),
+                    {"type": "turn_context", "payload": {"padding": "a" * 20000}})
+        first = self.drain()
+        self.append({"type": "turn_context", "payload": {"step": 1}})
+        pending = self.scan()
+        self.assertFalse(pending["history_verified"])
+        # Change the actual active anchor, keeping the inode and adding a neutral record.
+        data = self.path.read_bytes().replace(b'"newer"', b'"other"')
+        with self.path.open("r+b") as handle:
+            handle.write(data)
+        self.append({"type": "turn_context", "payload": {"step": 2}})
+        updated = self.drain()
+        self.assertEqual(updated["turn_id"], "other")
+        self.assertNotEqual(updated["history_revision"]["generation"], first["history_revision"]["generation"])
+
+        # A middle rewrite leaves both landmarks intact. A terminal appended
+        # after it must read and validate that middle before it can notify.
+        data = self.path.read_bytes().replace(b'"turn_context"', b'"turn_contex!"', 1)
+        with self.path.open("r+b") as handle:
+            handle.write(data)
+        self.append(self.event("task_complete", "other", self.now + 2))
+        row = self.drain()
+        self.assertEqual(row["status"], "ready")
+        self.assertTrue(row["history_verified"])
+        self.assertEqual(row["history_revision"]["sha256"], hashlib.sha256(self.path.read_bytes()).hexdigest())
+        self.assertNotEqual(row["history_revision"]["generation"], updated["history_revision"]["generation"])
+        self.path.write_text('{"type":"session_meta","payload":{"id":"different"}}\n')
+        self.assertNotEqual(self.scan()["status"], "ready")
+
+    @patch("codex_source.APPEND_CHECK_MIN_BYTES", 8192)
+    def test_unobserved_middle_rewrite_expires_on_its_original_deadline(self):
+        self.append(self.event("task_started", timestamp=self.now - 2))
+        filler = {"type": "turn_context", "payload": {"padding": "x" * 16000}}
+        self.append(filler)
+        hidden_end = self.event("task_complete", timestamp=self.now - 1)
+        encoded = json.dumps(hidden_end).encode()
+        slot = self.path.stat().st_size
+        with self.path.open("ab") as stream:
+            placeholder = b'{"type":"turn_context","payload":{}}'.ljust(len(encoded))
+            stream.write(placeholder + b"\n")
+        self.append(filler)
+        first = self.drain()
+        clock = self.source._live_receipts[self.path].checked_at
+        with self.path.open("r+b") as stream:
+            stream.seek(slot)
+            stream.write(encoded)
+        with patch("codex_source.time.monotonic", return_value=clock + 2):
+            self.append({"type": "turn_context", "payload": {"step": 1}})
+            pending = self.scan()
+            self.assertFalse(pending["history_verified"])
+            self.assertEqual(pending["event_id"], first["event_id"])
+            self.assertIn("Checking newer activity", pending["detail"])
+        with patch("codex_source.time.monotonic", return_value=clock + 8):
+            final = self.scan()
+        self.assertTrue(final["history_verified"])
+        self.assertEqual(final["status"], "ready")
+        self.assertEqual(final["history_revision"]["sha256"], hashlib.sha256(self.path.read_bytes()).hexdigest())
+
     def test_alternating_turn_proofs_keep_one_card_and_durable_completion(self):
         store = BoardStore(self.root / "fixture-board.sqlite3")
         self.addCleanup(store.close)

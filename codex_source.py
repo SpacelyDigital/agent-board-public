@@ -46,6 +46,10 @@ LIVE_PROBE_BYTES = 16 * 1024
 LIVE_COLD_SEARCH_BYTES = 4 * 1024 * 1024
 LIVE_COLD_CACHE_LIMIT = 16
 LIVE_DEFER_SECONDS = 8.0
+# Coalesce small tool appends to a fully indexed, already working turn.
+# An unchanged old prefix cannot be proven from an append-shaped stat alone.
+APPEND_CHECK_MIN_BYTES = 4 * 1024 * 1024
+APPEND_CHECK_MAX_BYTES = 128 * 1024
 # Reserve a small part of each existing poll budget for older histories. Recent
 # appends still get work on every poll, without starving cold history indexing.
 BACKGROUND_BUDGET_FRACTION = 1 / 8
@@ -795,6 +799,74 @@ class _ColdLiveTurn:
             os.close(fd)
 
 
+def _ongoing_tool_append(path, info, identifier, cursor, receipt, budget):
+    """Keep only the prior Cooking state until the next full-prefix check."""
+    if (not identifier or receipt is None or budget is None or cursor.phase != "idle"
+            or cursor.indexed_size < APPEND_CHECK_MIN_BYTES
+            or receipt.signature != cursor.indexed_signature or cursor.consumer.unknown
+            or receipt.state.waiting_call
+            or receipt.state.metadata.get("id") != identifier or receipt.state.status != "cooking"
+            or not 0 <= time.monotonic() - receipt.checked_at < LIVE_DEFER_SECONDS):
+        return False
+    signature = _TranscriptCursor.signature(info)
+    growth = signature[2] - cursor.indexed_size
+    if signature[:2] != receipt.signature[:2] or not 0 < growth <= APPEND_CHECK_MAX_BYTES:
+        return False
+    # Read the entire appended range from the last full checkpoint each time.
+    # A rewrite touching that range therefore cannot hide a terminal in it.
+    # Never advance the checkpoint, last-verified time or any lifecycle here.
+    consumer = cursor.consumer
+    span = consumer.records_end - consumer.turn_start
+    if not 0 < consumer.header_end <= LIVE_PROBE_BYTES or span <= 0:
+        return False
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        if _TranscriptCursor.signature(os.fstat(fd)) != signature:
+            return False
+        raw = budget.read(fd, consumer.header_end, 0)
+        meta = _live_record(raw)
+        canonical = _FileState()
+        if (not canonical.consume_event(meta) or canonical.metadata != receipt.state.metadata
+                or not canonical.metadata_seen or _is_subagent(canonical.metadata)):
+            return False
+        raw = budget.read(fd, min(span, LIVE_PROBE_BYTES), consumer.turn_start)
+        line, final, _ = raw.partition(b"\n")
+        if not final:
+            return False
+        anchor = _FileState()
+        record = _live_record(line)
+        if (not anchor.consume_event(record) or record.get("type") != "event_msg"
+                or record["payload"].get("type") not in _START or anchor.turn_id != receipt.state.turn_id
+                or anchor.started_at != receipt.state.started_at):
+            return False
+        delta = budget.read(fd, growth, cursor.indexed_size)
+        if len(delta) != growth or not delta.endswith(b"\n"):
+            return False
+        continuation = copy.copy(receipt.state)
+        for line in delta[:-1].split(b"\n"):
+            if time.monotonic() >= budget.deadline:
+                return False
+            record = _live_record(line)
+            payload = record.get("payload") if isinstance(record, dict) else None
+            if not isinstance(payload, dict) or not continuation.consume_event(record):
+                return False
+            kind = record.get("type")
+            if kind == "response_item":
+                if payload.get("type") not in ("function_call_output", "custom_tool_call_output", "function_call"):
+                    return False
+            elif kind != "turn_context" and not (kind == "event_msg" and payload.get("type") == "agent_message"):
+                return False
+            if (continuation.event_id != receipt.state.event_id or continuation.status != "cooking"
+                    or continuation.preview or payload.get("phase") == "final"):
+                return False
+        return (_TranscriptCursor.signature(os.fstat(fd)) == signature
+                and _TranscriptCursor.signature(path.lstat()) == signature)
+    except (ValueError, TypeError, RecursionError, OverflowError, UnicodeError, TimeoutError):
+        return False
+    finally:
+        os.close(fd)
+
+
 def _live_suffix(path: Path, expected, identifier: str, budget: _LiveBudget,
                  previous: _LiveReceipt | None = None) -> _LiveReceipt | None:
     """Confirm working from a complete recent suffix while the prefix indexes."""
@@ -1110,6 +1182,12 @@ class CodexSource:
                 self._cursors[cache_key] = cursor
             self._cursor_tick += 1
             cursor.last_used = self._cursor_tick
+            prior = self._live_receipts.get(cache_key)
+            if _ongoing_tool_append(path, stat, identifier, cursor, prior, live_budget):
+                state = copy.copy(prior.state)
+                state.live_check_deferred = True
+                self._files[cache_key] = state
+                return state, stat.st_mtime, None
             others = sum(item.buffer_size for item in self._cursors.values() if item is not cursor)
             reservation = min(TRANSCRIPT_RECORD_BYTES + TRANSCRIPT_READ_CHUNK, TRANSCRIPT_MAX_BUFFER_BYTES)
             while others > TRANSCRIPT_MAX_BUFFER_BYTES - reservation:
