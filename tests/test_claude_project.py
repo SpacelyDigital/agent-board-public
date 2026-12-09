@@ -988,7 +988,8 @@ class ClaudeProjectTests(unittest.TestCase):
             client.thread = None
             client.messages = [reply(created_at=NOW, thread_root_id="cmsg_reply123456")]
             partial, health = self.collect(client, (IDENT, TASK), rows)
-            self.assertFalse(health["available"])
+            self.assertTrue(health["available"])
+            self.assertTrue(health["coverage_limited"])
             self.assertNotIn("background_routing_uncertain", partial[IDENT])
 
     def test_newer_top_level_coordinator_reply_is_independent(self):
@@ -1018,7 +1019,7 @@ class ClaudeProjectTests(unittest.TestCase):
 
     def test_multiple_task_roots_are_kept_individually_with_one_background_overview(self):
         client = FakeClient(thread=root(thread_any_session_working=True))
-        second = root(id="cmsg_second123456", thread_any_session_working=True)
+        second = root(id="cmsg_second123456", thread_root_id="cmsg_second123456", thread_any_session_working=True)
         client.messages = [second]
         rows, _ = self.collect(client)
         self.assertEqual(rows[IDENT]["background_reason"], "project_overview")
@@ -1311,6 +1312,163 @@ class ClaudeProjectTests(unittest.TestCase):
         rows, _ = self.collect(client, [TASK])
         self.assertIn(TASK, rows)
         self.assertFalse(rows[TASK]["discovery_eligible"])
+
+    def test_expanded_timeline_finds_active_root_and_keeps_old_history_off_board(self):
+        client = FakeClient(status="working")
+        discarded = "cmsg_olderhistory123"
+        pages = {"": ([], "older+1"), "older+1": ([], "older/2"),
+                 "older/2": ([root(created_at=NOW - 100000, last_reply_at=NOW - 100000,
+                                   thread_status="working", thread_any_session_working=True),
+                              root(id=discarded, thread_root_id=discarded, last_reply_at=NOW - 100000)], None)}
+
+        def get(path):
+            if "/timeline?" not in path:
+                return FakeClient.get(client, path)
+            client.calls.append(path)
+            cursor = parse_qs(urlsplit(path).query).get("cursor", [""])[0]
+            page, next_cursor = pages[cursor]
+            return {"data": page, "next_cursor": next_cursor}
+
+        client.get = get
+        rows, health = self.collect(client)
+        self.assertTrue(health["available"])
+        self.assertEqual(rows[TASK]["status"], "cooking")
+        self.assertNotIn("background_reason", rows[TASK])
+        self.assertEqual(rows[IDENT]["background_reason"], "project_overview")
+        self.assertNotIn(IDENT + ":thread:" + discarded, rows)
+        self.assertEqual(sum("/timeline?" in path for path in client.calls), 3)
+
+    def test_deep_timeline_cursor_rotates_while_recent_page_remains_visible(self):
+        client = FakeClient(status="working")
+        cursors = {"": "second", "second": "third", "third": "fourth", "fourth": None}
+
+        def get(path):
+            if "/timeline?" not in path:
+                return FakeClient.get(client, path)
+            client.calls.append(path)
+            cursor = parse_qs(urlsplit(path).query).get("cursor", [""])[0]
+            return {"data": [root(thread_status="working")] if cursor == "fourth" else [],
+                    "next_cursor": cursors[cursor]}
+
+        client.get = get
+        rows, first = self.collect(client)
+        self.assertNotIn(TASK, rows)
+        self.assertTrue(first["available"])
+        self.assertTrue(first["coverage_limited"])
+        self.assertEqual(first["_timeline_cursors"], {CHANNEL: "fourth"})
+        client.calls.clear()
+        rows, second = self.collect(client, previous={"__project_scan__": first}, now=NOW + 15)
+        self.assertEqual(rows[TASK]["status"], "cooking")
+        self.assertEqual(second["_timeline_cursors"], {})
+        self.assertEqual([urlsplit(path).query for path in client.calls if "/timeline?" in path],
+                         ["limit=100", "limit=100&cursor=fourth"])
+
+    def test_coordinator_reference_discovers_hidden_active_thread_and_verified_reply(self):
+        client = self.idle_reply_client(in_timeline=False, thread_any_session_working=True)
+        reference = reply(id="cmsg_reference123", channel_id=CHANNEL, created_at=NOW - 3,
+                          has_thread=True, thread_root_id="cmsg_reference123",
+                          referenced_thread_ids=[THREAD, THREAD, None, "invalid", "cmsg_reference123"])
+        foreign = dict(reference, channel_id="chan_other123", referenced_thread_ids=["cmsg_foreignref123"])
+
+        def get(path):
+            if "/timeline?" in path:
+                return {"data": [reference, foreign]}
+            return FakeClient.get(client, path)
+
+        client.get = get
+        with tempfile.TemporaryDirectory() as folder:
+            with patch("board_store.time.time", return_value=NOW - 3600):
+                store = BoardStore(Path(folder) / "board.sqlite3")
+            try:
+                rows, health = self.collect(client)
+                self.assertTrue(health["available"])
+                self.assertEqual(rows[TASK]["status"], "cooking")
+                self.assertEqual(sum(f"/threads/{THREAD}?limit=1" in path for path in client.calls), 1)
+                self.assertFalse(any("/threads/cmsg_foreignref123" in path for path in client.calls))
+                store.apply([rows[TASK]], NOW)
+                client.thread["thread_any_session_working"] = False
+                completed, _ = self.collect(client, [TASK], rows, now=NOW + 15)
+                store.apply([completed[TASK]], NOW + 15)
+                self.assertEqual([(row["id"], row["status"]) for row in store.snapshot()["sessions"]], [(TASK, "ready")])
+                self.assertEqual(completed[TASK]["project_reply_id"], client.messages[0]["id"])
+            finally:
+                store.close()
+
+    def test_recent_reply_reference_finds_true_root_and_preserves_uncertain_background_card(self):
+        client = FakeClient(status="working", thread=root(thread_status="idle", thread_any_session_working=False,
+            has_unread=False, last_reply_at=NOW - 100000, thread_preview="Native task caption"))
+        message = reply(channel_id=CHANNEL, thread_root_id=THREAD, created_at=NOW - 1)
+        foreign = reply(id="cmsg_otherreply123", channel_id="chan_other123", thread_root_id="cmsg_otherroot123", created_at=NOW)
+        notice = reply(id="cmsg_noticereply123", channel_id=CHANNEL, thread_root_id="cmsg_noticeroot123",
+                       created_at=NOW, server_notice=True)
+
+        def get(path):
+            if "/timeline?" in path:
+                return {"data": [message, foreign, notice]}
+            return FakeClient.get(client, path)
+
+        client.get = get
+        rows, health = self.collect(client)
+        self.assertTrue(health["available"])
+        self.assertEqual(rows[TASK]["title"], "Test project · Native task caption")
+        self.assertEqual(rows[TASK]["status"], "disconnected")
+        self.assertFalse(rows[TASK]["pending_review"])
+        self.assertEqual(rows[TASK]["updated_at"], NOW - 100000)
+        self.assertEqual(rows[TASK]["last_activity_at"], NOW - 1)
+        self.assertEqual(rows[TASK]["background_reason"], "unconfirmed_project_thread")
+        self.assertFalse(any("cmsg_otherroot123" in path or "cmsg_noticeroot123" in path for path in client.calls))
+        with tempfile.TemporaryDirectory() as folder:
+            with patch("board_store.time.time", return_value=NOW - 3600):
+                store = BoardStore(Path(folder) / "board.sqlite3")
+            try:
+                store.apply([rows[TASK]], NOW)
+                self.assertEqual([item["id"] for item in store.snapshot()["background"]], [TASK])
+                later, _ = self.collect(client, [TASK], now=NOW + 86400)
+                store.apply([later[TASK]], NOW + 86400)
+                self.assertEqual([item["id"] for item in store.snapshot()["background"]], [TASK])
+                self.assertEqual(store.snapshot()["sessions"], [])
+                client.thread["thread_any_session_working"] = True
+                while_recent, _ = self.collect(client, [TASK], now=NOW + 16)
+                self.assertEqual(while_recent[TASK]["status"], "cooking")
+                self.assertNotIn("background_reason", while_recent[TASK])
+                resumed, _ = self.collect(client, [TASK], now=NOW + 86415)
+                store.apply([resumed[TASK]], NOW + 86415)
+                self.assertEqual([(item["id"], item["status"]) for item in store.snapshot()["sessions"]],
+                                 [(TASK, "cooking")])
+            finally:
+                store.close()
+
+    def test_exact_status_budget_rotates_and_failed_discovery_keeps_confirmed_rows_healthy(self):
+        client = FakeClient(status="working")
+        roots = {f"cmsg_fixture{index:03}": root(id=f"cmsg_fixture{index:03}", thread_root_id=f"cmsg_fixture{index:03}",
+                                                thread_status="working") for index in range(9)}
+        tracked = {IDENT + ":thread:" + ident for ident in roots}
+        exact_requests = []
+
+        def get(path):
+            if "/timeline?" in path:
+                return {"data": []}
+            if "/threads/" in path:
+                ident = urlsplit(path).path.rsplit("/", 1)[-1]
+                exact_requests.append(ident)
+                if ident == sorted(roots)[0]:
+                    raise ProjectUnavailable("Fixture optional root failure")
+                return {"data": [roots[ident]]}
+            return FakeClient.get(client, path)
+
+        client.get = get
+        prior = {}
+        for poll in range(3):
+            start = len(exact_requests)
+            rows, health = self.collect(client, tracked, prior, now=NOW + poll * 15)
+            self.assertTrue(health["available"])
+            self.assertTrue(health["coverage_limited"])
+            self.assertTrue(all(row["status"] == "cooking" for row in rows.values()))
+            self.assertLessEqual(len(exact_requests), (poll + 1) * 4)
+            failed = {IDENT + ":thread:" + ident for ident in exact_requests[start:] if ident == sorted(roots)[0]}
+            self.assertEqual(set(health["_deferred_thread_ids"]), tracked - rows.keys() - failed)
+            prior = {**rows, "__project_scan__": health}
+        self.assertEqual(set(exact_requests), roots.keys())
 
     def test_preview_page_without_end_never_exports_old_reply(self):
         class ManyPages:

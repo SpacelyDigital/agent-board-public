@@ -157,6 +157,7 @@ extendedKeyUsage=serverAuth
     def test_every_supported_read_route_reaches_only_the_provider(self):
         paths = ["/v1/code/channels?scope=all", "/v1/code/sessions/cse_fixture123",
                  "/v1/code/channels/chan_fixture123/timeline?limit=100",
+                 "/v1/code/channels/chan_fixture123/timeline?limit=100&cursor=fixture%2B%2F%3D",
                  "/v1/code/channels/chan_fixture123/threads/cmsg_fixture123?limit=1",
                  "/v1/code/channels/chan_fixture123/threads/cmsg_fixture123?limit=100&cursor=fixture%2B%2F%3D",
                  "/v1/code/channels/chan_fixture123/threads/cmsg_fixture123?limit=100&newest_first=true",
@@ -178,6 +179,16 @@ extendedKeyUsage=serverAuth
             for path in paths:
                 with self.subTest(path=path), self.assertRaises(network.ProviderRequestError):
                     self.read(path, purpose="projects")
+        self.assertFalse(self.connects)
+
+    def test_timeline_cursor_requires_one_fixed_page_size_and_valid_opaque_cursor(self):
+        timeline = "/v1/code/channels/chan_fixture123/timeline"
+        with self.transport():
+            for query in ("cursor=fixture", "limit=101&cursor=fixture", "limit=100&cursor=",
+                          "limit=100&cursor=one&cursor=two", "limit=100&cursor=fixture%00",
+                          "limit=100&cursor=" + "x" * 4097):
+                with self.subTest(query=query[:50]), self.assertRaises(network.ProviderRequestError):
+                    self.read(timeline + "?" + query, purpose="projects")
         self.assertFalse(self.connects)
 
     def test_foreign_origins_ports_credentials_fragments_and_write_routes_never_connect(self):

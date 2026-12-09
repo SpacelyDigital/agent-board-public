@@ -86,18 +86,19 @@ def _validate_url(url: str, purpose: str) -> None:
     query = dict(pairs)
     if len(query) != len(pairs):
         raise ProviderRequestError("request")
+    cursor = query.get("cursor")
+    valid_cursor = (cursor is None or (query.get("limit") == "100" and 0 < len(cursor) <= 4096
+                    and not any(ord(char) < 32 or ord(char) == 127 for char in cursor)))
     if parts.path == "/v1/code/channels":
         valid = query == {"scope": "all"}
     elif parts.path.startswith("/v1/code/sessions/"):
         valid = not query
     elif parts.path.endswith("/timeline"):
-        valid = query == {"limit": "100"}
+        valid = set(query) <= {"limit", "cursor"} and query.get("limit") == "100" and valid_cursor
     else:
-        cursor = query.get("cursor")
         valid = (set(query) <= {"limit", "cursor", "newest_first"} and query.get("limit") in ("1", "100")
                  and ("newest_first" not in query or query["newest_first"] == "true" and query["limit"] == "100")
-                 and (cursor is None or (query["limit"] == "100" and 0 < len(cursor) <= 4096
-                      and not any(ord(char) < 32 or ord(char) == 127 for char in cursor))))
+                 and valid_cursor)
     if not valid:
         raise ProviderRequestError("request")
 

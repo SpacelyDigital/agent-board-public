@@ -1684,4 +1684,20 @@ class ClaudeSource:
         source.update(coverage)
         if detail and source["available"]:
             source["detail"] += " " + detail
+        # Transcript coverage only sees sessions admitted to the board.
+        # A successful CLI call does not confirm the missing Desktop mappings.
+        active_tasks = {session_id for session_id, row in live.items()
+                        if type(row.get("pid")) is int and row["pid"] > 0
+                        and row.get("state") in ("blocked", "working")}
+        recently_active = active_ids | active_tasks | {
+            session_id for session_id, stamp in transcript_mtimes.items()
+            if stamp / 1_000_000_000 >= now - TRANSCRIPT_RECENT_SECONDS
+        }
+        unverified = sum(classification == "desktop_metadata_unavailable"
+                         and session_id in recently_active
+                         for session_id, classification in self.classifications.items())
+        if unverified and source["available"]:
+            source["coverage_limited"] = True
+            noun = "session" if unverified == 1 else "sessions"
+            source["detail"] += f" Could not verify the Claude Desktop mapping for {unverified} recently active {noun}."
         return observations, source

@@ -1,6 +1,8 @@
 from pathlib import Path
 import tempfile
+import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from board_store import BoardStore
@@ -90,6 +92,28 @@ class FreshProjectStatusTests(unittest.TestCase):
                     monitor.run_projects()
                 self.assertEqual(calls, ["scan"])
                 self.assertAlmostEqual(monitor.stop.delay, expected)
+
+    def test_deferred_exact_checks_preserve_work_without_publishing_discovery_state(self):
+        deferred = self.row("cooking", "deferred", self.at)
+        absent = dict(deferred, id="project:fixture:thread:absent", event_id="absent")
+        self.store.apply([deferred, absent], self.at)
+        before = self.store.get("claude:" + deferred["id"])
+        monitor = object.__new__(Monitor)
+        monitor.lock = threading.RLock()
+        monitor.store = self.store
+        monitor.project_source = SimpleNamespace(scan=lambda now, cutoff: ([], {
+            "id": "claude_projects", "available": True, "coverage_limited": True,
+            "_deferred_thread_ids": [deferred["id"]], "_root_checks": {"private": {}},
+            "_timeline_cursors": {"private": "cursor"}, "_retry_after": 60,
+        }))
+        monitor._scan_projects()
+        kept = self.store.get("claude:" + deferred["id"])
+        self.assertEqual(kept["status"], "cooking")
+        self.assertEqual(kept["event_id"], before["event_id"])
+        self.assertEqual(kept["observed_at"], self.at)
+        self.assertEqual(self.store.get("claude:" + absent["id"])["status"], "disconnected")
+        self.assertEqual(monitor.project_health, {"id": "claude_projects", "available": True,
+                                                  "coverage_limited": True})
 
 
 if __name__ == "__main__":

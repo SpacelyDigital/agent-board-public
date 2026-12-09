@@ -384,7 +384,8 @@ class BoardStore:
                 active_work = obs["status"] in ("cooking", "needs_you") and now - obs["updated_at"] < 86400
                 confirmed_live = source.get("confirmed_live") is True and obs["status"] in ("cooking", "needs_you")
                 pending_review = source.get("source_kind") == "project" and source.get("pending_review") is True and obs["status"] == "ready"
-                project_history = source.get("source_kind") == "project" and source.get("background_reason") in ("older_project_thread", "project_overview")
+                project_history = source.get("source_kind") == "project" and source.get("background_reason") in (
+                    "older_project_thread", "project_overview", "unconfirmed_project_thread")
                 if not (fresh_event or active_work or confirmed_live or pending_review or project_history):
                     continue
             # Routing is decided by the source. A later valid Desktop

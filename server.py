@@ -444,10 +444,14 @@ class Monitor:
             self.project_source.tracked_ids = {ident for ident in self.store.session_ids("claude") if ident.startswith("project:")}
         now = time.time()
         observations, health = self.project_source.scan(now, self.store.activated_at)
+        deferred = health.pop("_deferred_thread_ids", [])
+        for field in ("_root_checks", "_timeline_cursors", "_retry_after"):
+            health.pop(field, None)
         with self.lock:
             received_at = time.time()
             self.store.apply(observations, received_at)
             present = {row["provider"] + ":" + row["id"] for row in observations if self.store.normalize(row, received_at) is not None}
+            present.update("claude:" + ident for ident in deferred if ident in self.project_source.tracked_ids)
             # A partial response can still confirm its successful rows. Missing
             # working rows become uncertain without changing completed replies.
             self.store.mark_unavailable("claude", "The project's working state could not be confirmed in the latest check.",

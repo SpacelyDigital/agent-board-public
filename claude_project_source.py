@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from threading import Lock
 import time
 from typing import Any
 from urllib.parse import urlencode
@@ -33,6 +34,8 @@ POLL_SECONDS = 15
 COMPLETION_CACHE_SECONDS = 60
 FETCH_TIMEOUT = 30
 THREAD_STATUS_CHECKS_PER_CHANNEL = 4
+TIMELINE_PAGES_PER_CHANNEL = 3
+RECENT_THREAD_REFERENCE_SECONDS = 86400
 _CHANNEL = re.compile(r"^chan_[A-Za-z0-9_]{6,120}$")
 _SESSION = re.compile(r"^cse_[A-Za-z0-9_]{6,120}$")
 _MESSAGE = re.compile(r"^cmsg_[A-Za-z0-9_]{6,120}$")
@@ -40,7 +43,9 @@ _PATH = re.compile(r"^/v1/code/(?:channels(?:/chan_[A-Za-z0-9_]{6,120}/(?:timeli
 
 
 class ProjectUnavailable(Exception):
-    pass
+    def __init__(self, message: str, *, retry_after: float | None = None):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 def _session_token(folder: Path, now: float) -> str:
@@ -89,10 +94,20 @@ def _session_token(folder: Path, now: float) -> str:
 class _Client:
     def __init__(self, token: str):
         self.token = token
+        self._lock = Lock()
+        self._retry_at = 0.0
+
+    @property
+    def retry_after(self) -> float:
+        with self._lock:
+            return max(0.0, self._retry_at - time.monotonic())
 
     def get(self, path: str) -> dict:
         if not _PATH.fullmatch(path):
             raise ProjectUnavailable("The Claude project request path was not recognized.")
+        retry_after = self.retry_after
+        if retry_after > 0:
+            raise ProjectUnavailable("Claude temporarily limited project status checks.", retry_after=retry_after)
         try:
             return read_provider_json(ORIGIN + path, self.token, purpose="projects",
                                       timeout=5, max_bytes=MAX_RESPONSE)
@@ -104,7 +119,10 @@ class _Client:
             if error.status in (401, 403):
                 raise ProjectUnavailable("Claude did not accept its existing Code-session sign-in. Open Claude to check its sign-in.") from None
             if error.status == 429:
-                raise ProjectUnavailable("Claude temporarily limited project status checks.") from None
+                wait = max(POLL_SECONDS, error.retry_after if error.retry_after is not None else 60)
+                with self._lock:
+                    self._retry_at = max(self._retry_at, time.monotonic() + wait)
+                raise ProjectUnavailable("Claude temporarily limited project status checks.", retry_after=wait) from None
             if error.status is not None:
                 raise ProjectUnavailable(f"Claude project status is unavailable (HTTP {error.status}).") from None
             raise ProjectUnavailable("The Claude project status read failed or timed out.") from None
@@ -153,6 +171,38 @@ def _exact_thread_root(client: _Client, channel_id: str, thread_id: str) -> dict
             or matches[0].get("thread_status") not in ("idle", "resolved", "working", "needs_input")):
         raise ProjectUnavailable("Claude returned an unsupported project thread status.")
     return matches[0]
+
+
+def _timeline_page(client: _Client, channel_id: str, cursor: str = "") -> tuple[list[dict], str]:
+    query = urlencode({"limit": 100, **({"cursor": cursor} if cursor else {})})
+    page = client.get(f"/v1/code/channels/{channel_id}/timeline?{query}")
+    rows = _rows(page)
+    next_cursor = page.get("next_cursor")
+    if len(rows) > 100 or (next_cursor not in (None, "") and (
+            not isinstance(next_cursor, str) or len(next_cursor) > 4096
+            or any(ord(char) < 32 or ord(char) == 127 for char in next_cursor))):
+        raise ProjectUnavailable("Claude returned an unsupported project timeline page.")
+    return rows, next_cursor or ""
+
+
+def _recent_thread_references(timeline: list[dict], channel_id: str, now: float) -> dict[str, float]:
+    references = {}
+    for message in timeline:
+        root_id, reply_id = message.get("thread_root_id"), message.get("id")
+        stamp = _timestamp(message.get("created_at"))
+        if (message.get("channel_id") != channel_id or not isinstance(reply_id, str)
+                or not _MESSAGE.fullmatch(reply_id) or message.get("server_notice")
+                or not (message.get("author_account_id") or message.get("author_agent_id"))
+                or not 0 <= now - stamp <= RECENT_THREAD_REFERENCE_SECONDS):
+            continue
+        # Claude can start a thread outside the main timeline. Coordinator
+        # messages link to these roots without being replies to them.
+        linked = message.get("referenced_thread_ids")
+        linked = linked[:32] if isinstance(linked, list) else []
+        for candidate in [root_id, *linked]:
+            if isinstance(candidate, str) and candidate != reply_id and _MESSAGE.fullmatch(candidate):
+                references[candidate] = max(stamp, references.get(candidate, 0))
+    return references
 
 
 def _event_id(ident: str, status: str, values: list[Any]) -> str:
@@ -373,22 +423,47 @@ def _collect(now: float, cutoff: float, tracked_ids: set[str], previous: dict[st
         raise ProjectUnavailable("Claude returned more project channels than this reader supports.")
     observations: list[dict] = []
     errors = []
+    discovery_errors = []
+    root_checks = {}
+    timeline_cursors = {}
+    deferred_thread_ids = []
+    discovery_cache = previous.get("__project_scan__", {})
 
-    def read_channel(channel: dict) -> tuple[list[dict], list[str]]:
+    def read_channel(channel: dict):
         channel_id = channel["id"]
         ident = "project:" + channel_id
         title = _short(channel.get("name")) or "Claude project"
         result, failures = [], []
+        optional_failures = []
         coordinator = None
         coordinator_prompt = False
         coordinator_reply_at = 0.0
         coordinator_input_at = 0.0
         permissions = []
+        cursor = ""
         try:
-            timeline = _rows(client.get(f"/v1/code/channels/{channel_id}/timeline?limit=100"))
+            timeline, cursor = _timeline_page(client, channel_id)
         except ProjectUnavailable as error:
             timeline = []
             failures.append(str(error))
+        head_ids = {row.get("id") for row in timeline if isinstance(row.get("id"), str)}
+        if cursor:
+            cursor = discovery_cache.get("_timeline_cursors", {}).get(channel_id, cursor)
+            seen_cursors = set()
+            for _ in range(TIMELINE_PAGES_PER_CHANNEL - 1):
+                if not cursor:
+                    break
+                seen_cursors.add(cursor)
+                try:
+                    page, next_cursor = _timeline_page(client, channel_id, cursor)
+                    timeline.extend(page)
+                    if next_cursor in seen_cursors:
+                        raise ProjectUnavailable("Claude repeated a project timeline page.")
+                    cursor = next_cursor
+                except ProjectUnavailable as error:
+                    optional_failures.append(str(error))
+                    cursor = ""
+                    break
         session_id = channel.get("channel_session_id")
         if isinstance(session_id, str) and _SESSION.fullmatch(session_id):
             try:
@@ -429,40 +504,50 @@ def _collect(now: float, cutoff: float, tracked_ids: set[str], previous: dict[st
                 result.append(row)
             except ProjectUnavailable as error:
                 failures.append(str(error))
-        roots = {r["id"]: r for r in timeline if r.get("has_thread") is True
-                 and _MESSAGE.fullmatch(str(r.get("id", "")))}
+        roots = {}
+        for row in timeline:
+            if (row.get("has_thread") is True and isinstance(row.get("id"), str)
+                    and _MESSAGE.fullmatch(row["id"]) and row.get("channel_id") in (None, channel_id)
+                    and row.get("thread_root_id") in (None, row["id"])):
+                roots.setdefault(row["id"], row)
         # Already tracked tasks remain addressable even when older than the
         # bounded timeline page. Fetch their own root instead of importing history.
         prefix = ident + ":thread:"
         # A timeline can retain an old prompt after the exact thread resolves.
         # Refresh tracked attention and resolution candidates before applying
         # either state. Give the least recently checked candidates priority.
-        candidates = sorted((thread for thread, root in roots.items()
-                             if prefix + thread in tracked_ids
-                             and _thread_status(root)[0] in ("needs_you", "ready")),
-                            key=lambda thread: (previous.get(prefix + thread, {}).get("_root_checked_at", 0),
-                                                -_timestamp(roots[thread].get("last_reply_at")), thread))
-        checked: dict[str, float] = {}
+        tracked_threads = {ident[len(prefix):] for ident in tracked_ids if ident.startswith(prefix)
+                           and _MESSAGE.fullmatch(ident[len(prefix):])}
+        references = _recent_thread_references(timeline, channel_id, now)
+        # A reply is only a discovery lead. Status and links always come from
+        # the corresponding root in the same project, never from the reply.
+        referenced = references.keys() - roots.keys()
+        watched = {thread for thread in tracked_threads & roots.keys()
+                   if _thread_status(roots[thread])[0] in ("needs_you", "ready")}
+        missing = tracked_threads - roots.keys()
+        checks = discovery_cache.get("_root_checks", {}).get(channel_id, {})
+        candidates = sorted(referenced | watched | missing,
+                            key=lambda thread: (checks.get(thread, 0),
+                                                thread not in referenced,
+                                                -references.get(thread, _timestamp(roots.get(thread, {}).get("last_reply_at"))),
+                                                thread))
+        checked = {thread: checks[thread] for thread in candidates if thread in checks}
         pending_checks = set(candidates)
+        deferred = set(candidates[THREAD_STATUS_CHECKS_PER_CHANNEL:]) & missing
         for thread_id in candidates[:THREAD_STATUS_CHECKS_PER_CHANNEL]:
             checked[thread_id] = now
             try:
                 roots[thread_id] = _exact_thread_root(client, channel_id, thread_id)
                 pending_checks.remove(thread_id)
             except ProjectUnavailable as error:
-                failures.append(str(error))
+                if thread_id in missing and error.retry_after is not None:
+                    deferred.add(thread_id)
+                if thread_id in watched and error.retry_after is None:
+                    failures.append(str(error))
+                else:
+                    optional_failures.append(str(error))
         # A failed exact read leaves the timeline entry available for display,
         # but it cannot establish a new lifecycle state or move the card.
-        for tracked in tracked_ids:
-            if not tracked.startswith(prefix):
-                continue
-            thread_id = tracked[len(prefix):]
-            if thread_id in roots or not _MESSAGE.fullmatch(thread_id):
-                continue
-            try:
-                roots[thread_id] = _exact_thread_root(client, channel_id, thread_id)
-            except ProjectUnavailable as error:
-                failures.append(str(error))
         for thread_id, root in roots.items():
             task_id = prefix + thread_id
             status, detail = _thread_status(root)
@@ -503,7 +588,16 @@ def _collect(now: float, cutoff: float, tracked_ids: set[str], previous: dict[st
             older_thread = (updated > 0 and updated < cutoff
                             and status != "cooking"
                             and root.get("thread_waits_on_live_prompt") is not True)
-            if not discovery and not older_thread and task_id not in tracked_ids:
+            identity_verified = thread_id not in pending_checks and (thread_id in checked
+                or (root.get("channel_id") == channel_id and root.get("thread_root_id") == thread_id))
+            recent_idle = (identity_verified and status == "disconnected" and root.get("thread_status") == "idle"
+                           and (thread_id in references or thread_id not in head_ids and thread_id not in tracked_threads)
+                           and max(updated, references.get(thread_id, 0)) >= max(cutoff, now - RECENT_THREAD_REFERENCE_SECONDS))
+            if not discovery and not older_thread and not recent_idle and task_id not in tracked_ids:
+                continue
+            # Extra pages look for live or recently active work. Only the
+            # ordinary first page keeps importing older background records.
+            if older_thread and thread_id not in head_ids and task_id not in tracked_ids and not recent_idle:
                 continue
             bound = root.get("bound_sessions")
             titles = [_short(item.get("title"), 140) for item in bound
@@ -523,7 +617,7 @@ def _collect(now: float, cutoff: float, tracked_ids: set[str], previous: dict[st
             token = _event_id(task_id, status, event_values)
             row = _base(channel, task_id, status, detail, updated, token, title + " · " + caption, thread_id)
             row.update(pending_review=status == "ready" and unread,
-                       discovery_eligible=discovery or older_thread)
+                       discovery_eligible=discovery or older_thread or recent_idle)
             if thread_id in checked or "_root_checked_at" in old:
                 row["_root_checked_at"] = checked.get(thread_id, old.get("_root_checked_at"))
             if awaiting_status:
@@ -534,8 +628,15 @@ def _collect(now: float, cutoff: float, tracked_ids: set[str], previous: dict[st
             if unverified_resolved:
                 row["metadata_only"] = True
                 row["_project_thread_resolved"] = True
-            if older_thread:
+            if recent_idle:
+                row["background_reason"] = "unconfirmed_project_thread"
+                # A provider-authored reference proves recent activity, but
+                # it cannot advance the root's saved lifecycle timestamp.
+                row["last_activity_at"] = max(updated, references.get(thread_id, 0))
+            elif older_thread:
                 row["background_reason"] = "older_project_thread"
+            elif root.get("thread_status") == "idle" and status == "disconnected":
+                row["background_routing_uncertain"] = True
             if completion:
                 row.update(completion)
                 row.update(project_reply_id=completion["_completion_reply_id"],
@@ -580,17 +681,23 @@ def _collect(now: float, cutoff: float, tracked_ids: set[str], previous: dict[st
                 if current_tasks:
                     coordinator["background_reason"] = "project_overview"
                     coordinator["discovery_eligible"] = True
-                elif failures or pending_checks:
+                elif failures or optional_failures or pending_checks or cursor:
                     # A failed task read cannot prove the prior overlap ended.
                     # Keep an existing stored route until a healthy scan can
                     # confirm fallback, including immediately after restart.
                     coordinator["background_routing_uncertain"] = True
-        return result, failures
+        return result, failures, optional_failures, checked, cursor, [prefix + ident for ident in sorted(deferred)]
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        for result, failures in pool.map(read_channel, channels):
+        for channel, (result, failures, optional_failures, checked, cursor, deferred) in zip(channels, pool.map(read_channel, channels)):
             observations.extend(result)
             errors.extend(failures)
+            discovery_errors.extend(optional_failures)
+            if checked:
+                root_checks[channel["id"]] = checked
+            if cursor:
+                timeline_cursors[channel["id"]] = cursor
+            deferred_thread_ids.extend(deferred)
     # A thread can resume before its last_reply_at changes. Keep the receipt's
     # status observation time separate from that message timestamp so a fresh
     # active state can supersede old attention without treating cached polls as
@@ -600,7 +707,11 @@ def _collect(now: float, cutoff: float, tracked_ids: set[str], previous: dict[st
     health = {"id": "claude_projects", "name": "Claude projects", "available": not errors,
               "detail": ("Reading project and task status from Claude." if not errors else
                          "Some Claude project statuses could not be read. " + errors[0]),
-              "last_seen": max((r["updated_at"] for r in observations), default=None)}
+              "last_seen": max((r["updated_at"] for r in observations), default=None),
+              "_root_checks": root_checks, "_timeline_cursors": timeline_cursors,
+              "_deferred_thread_ids": deferred_thread_ids}
+    if not errors and (discovery_errors or timeline_cursors or deferred_thread_ids):
+        health.update(coverage_limited=True, detail="Reading confirmed Claude project statuses. Some threads still need to be checked.")
     return observations, health
 
 
@@ -615,7 +726,7 @@ def _fetch(now: float, cutoff: float, tracked_ids: set[str], previous: dict[str,
         if not isinstance(result, dict):
             raise ValueError
         if "error" in result:
-            raise ProjectUnavailable(result["error"])
+            raise ProjectUnavailable(result["error"], retry_after=result.get("retry_after"))
         if not isinstance(result.get("observations"), list) or not isinstance(result.get("source"), dict):
             raise ValueError
         return result["observations"], result["source"]
@@ -631,25 +742,34 @@ class ClaudeProjectSource:
     def __init__(self):
         self.tracked_ids: set[str] = set()
         self._at = float("-inf")
+        self._retry_at = float("-inf")
         self._observations: list[dict] = []
         self._health: dict = {}
+        self._discovery: dict = {}
 
     def scan(self, now: float, cutoff: float) -> tuple[list[dict], dict]:
         elapsed = now - self._at
         # The monitor uses a monotonic start-to-start cadence. Allow clock and
         # call-site jitter at the boundary rather than skipping a whole cycle.
-        if elapsed >= POLL_SECONDS or math.isclose(elapsed, POLL_SECONDS, rel_tol=0, abs_tol=0.05):
+        if now >= self._retry_at and (elapsed >= POLL_SECONDS or math.isclose(elapsed, POLL_SECONDS, rel_tol=0, abs_tol=0.05)):
             previous = {row["id"]: {k: row[k] for k in ("event_id", "preview", "preview_kind", "preview_at",
                                                        "_overlap_activity_at", "_coordinator_bound_to_thread",
                                                        "_idle_reply_revision", "_completion_reply_id",
                                                        "_completion_verified_at", "_root_checked_at") if k in row}
                         for row in self._observations}
+            previous["__project_scan__"] = self._discovery
             try:
                 self._observations, self._health = _fetch(now, cutoff, self.tracked_ids, previous)
+                self._discovery = {key: self._health[key] for key in ("_root_checks", "_timeline_cursors")
+                                   if key in self._health}
+                retry_after = self._health.get("_retry_after")
             except ProjectUnavailable as error:
                 self._observations = []
                 self._health = {"id": "claude_projects", "name": "Claude projects", "available": False,
                                 "detail": str(error), "last_seen": None}
+                retry_after = error.retry_after
+            if type(retry_after) in (int, float) and 0 < retry_after <= 86400:
+                self._retry_at = now + retry_after
             self._at = now
         return copy.deepcopy(self._observations), copy.deepcopy(self._health)
 
@@ -657,10 +777,14 @@ class ClaudeProjectSource:
 if __name__ == "__main__" and sys.argv[1:] == ["--read-projects"]:
     try:
         request = json.loads(sys.stdin.buffer.read(MAX_RESPONSE + 1))
-        observations, source = _collect(float(request["now"]), float(request["cutoff"]),
-                                        set(request.get("tracked_ids", [])), request.get("previous", {}))
+        now = float(request["now"])
+        client = _Client(_session_token(CLAUDE_DESKTOP, now))
+        observations, source = _collect(now, float(request["cutoff"]),
+                                        set(request.get("tracked_ids", [])), request.get("previous", {}), client)
+        if client.retry_after:
+            source["_retry_after"] = client.retry_after
         print(json.dumps({"observations": observations, "source": source}))
     except ProjectUnavailable as error:
-        print(json.dumps({"error": str(error)}))
+        print(json.dumps({"error": str(error), "retry_after": error.retry_after}))
     except Exception:
         print(json.dumps({"error": "Claude project status could not be read."}))

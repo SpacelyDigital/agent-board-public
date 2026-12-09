@@ -1149,18 +1149,43 @@ Build a dashboard showing aircraft near the TV.
 
     def test_missing_or_corrupt_metadata_index_cannot_reclassify_an_unmapped_session(self):
         self.write(self.prompt(), self.assistant())
+        os.utime(self.path, (self.now - 10, self.now - 10))
         self.source.tracked_ids = {"session-1"}
         self.source.desktop_only = True
         self.source.desktop_root = self.root / "missing"
-        items, _ = self.source.scan(self.now, self.now - 86400)
+        items, health = self.source.scan(self.now, self.now - 86400)
         self.assertEqual(items, [])
         self.assertEqual(self.source.background_reasons, {})
+        self.assertTrue(health["available"])
+        self.assertTrue(health["coverage_limited"])
         path = self.desktop_metadata()
         path.write_text('{"sessionId":')
-        items, _ = self.source.scan(self.now, self.now - 86400)
+        items, health = self.source.scan(self.now, self.now - 86400)
         self.assertEqual(items, [])
         self.assertEqual(self.source.background_reasons, {})
         self.assertFalse(self.source._desktop_index_complete)
+        self.assertTrue(health["coverage_limited"])
+        self.assertIn("Claude Desktop mapping for 1 recently active session.", health["detail"])
+
+    def test_cli_success_with_unverified_active_desktop_mapping_reports_limited_coverage(self):
+        self.desktop_metadata(title="Mapped live task")
+        unmapped = self.source.desktop_root / "account" / "org" / "local_456.json"
+        unmapped.write_text(json.dumps({"cliSessionId": "unverified", "title": "Private task caption"}))
+        rows = {"session-1": {"pid": 123, "status": "busy"},
+                "unverified": {"pid": 456, "state": "working"}}
+        with patch.object(self.source, "_live_sessions", return_value=(rows, True)):
+            items, health = self.source.scan(self.now, self.now - 86400)
+        self.assertEqual([(item["id"], item["status"]) for item in items], [("session-1", "cooking")])
+        self.assertTrue(health["available"])
+        self.assertTrue(health["coverage_limited"])
+        self.assertIn("Claude Desktop mapping for 1 recently active session.", health["detail"])
+        self.assertNotIn("Private task caption", health["detail"])
+
+        unmapped.unlink()
+        with patch.object(self.source, "_live_sessions", return_value=(rows, True)):
+            _, recovered = self.source.scan(self.now, self.now - 86400)
+        self.assertTrue(recovered["available"])
+        self.assertFalse(recovered["coverage_limited"])
 
     def test_older_tracked_desktop_mapping_is_not_lost_after_128_newer_headers(self):
         old = self.now - 72 * 3600
