@@ -72,8 +72,8 @@
     },
     {
       "path": "README.md",
-      "bytes": 17460,
-      "sha256": "5a002223acd9f35535b660ef620eb1f37dc8a06e9de5e7b4315955398b734232",
+      "bytes": 17774,
+      "sha256": "847df44b0a6c4563f500bbbcb8a6337f2a4fde241b5a9f496ad7c465831a0e99",
       "mode": 420
     },
     {
@@ -180,8 +180,8 @@
     },
     {
       "path": "codex_source.py",
-      "bytes": 74505,
-      "sha256": "1a4e7eade3342df40ae00f0a11968d0582c95053b45988ed36ae73caa26049b2",
+      "bytes": 77043,
+      "sha256": "35a8b1d263814deacbf63d116a0600ce0c1450a1d8d6c7ac39347e59908109f7",
       "mode": 420
     },
     {
@@ -780,8 +780,8 @@
     },
     {
       "path": "tests/codex_concurrent_workflow.py",
-      "bytes": 12177,
-      "sha256": "4c38922272efb02a0eab945eacb6e7658ac2a4a6eabc386b8267b752402c9fb4",
+      "bytes": 12645,
+      "sha256": "caf5375fe427863d5f6e766e4fc3d053d100a97f28fe055ef627ad964a535b34",
       "mode": 420
     },
     {
@@ -1068,8 +1068,8 @@
     },
     {
       "path": "tests/test_codex_history_verification.py",
-      "bytes": 30559,
-      "sha256": "9952f1814047d204855a459590d3b409f599faa4dc33da61f48af9174cb4704d",
+      "bytes": 36791,
+      "sha256": "5a3f0e57e98318064613ab8297323a80f75dcb83e2a32bb835250092875be9cf",
       "mode": 420
     },
     {
