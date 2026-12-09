@@ -30,8 +30,8 @@
     },
     {
       "path": "ClaudeChatStatus.swift",
-      "bytes": 47878,
-      "sha256": "f5b71388b0ff9163e0ff9e81af9016a8b7c4624d267166c223ecf89007bd924b",
+      "bytes": 49897,
+      "sha256": "18b1e3ec52f1edf7f3f074d8dba512e6cbfe392950fd0340a61c644dafdc45e9",
       "mode": 420
     },
     {
@@ -72,8 +72,8 @@
     },
     {
       "path": "README.md",
-      "bytes": 12025,
-      "sha256": "ef89f1e471fa577c37ec7cb42445cf179d402a1b9b0fd807974f53421e85d0fb",
+      "bytes": 12037,
+      "sha256": "af7a3b64d3ea93bcf0f8722b4d36d022595c0c2a41170b69ace0d4efb9ec9382",
       "mode": 420
     },
     {
@@ -684,8 +684,8 @@
     },
     {
       "path": "store-listing/site/direct-privacy.html",
-      "bytes": 5494,
-      "sha256": "e9b681c95819312f5d3d6ebfacaee79ef4174e5020240685566176cc01963d15",
+      "bytes": 5562,
+      "sha256": "754357e6017f3e0063203036a3b503ec92bd50cd4a288e93f04fe8d1fb91e8db",
       "mode": 420
     },
     {
@@ -714,8 +714,8 @@
     },
     {
       "path": "tests/ClaudeChatStatusProof.swift",
-      "bytes": 10200,
-      "sha256": "ab57618cb3704c373e7b8c3a72a89f284b59338fc9b30f5f14719eb6a0169fab",
+      "bytes": 12522,
+      "sha256": "6999bf3636e37e65db009e5d2600a5b39acdd69c2a4b3e2557ffddca844ac0a3",
       "mode": 420
     },
     {
@@ -1068,8 +1068,8 @@
     },
     {
       "path": "tests/test_store_privacy.py",
-      "bytes": 11907,
-      "sha256": "806e380017dc53b9f9aa836a949393e9e87fc45cf83870eb5d7ef7f88fa18987",
+      "bytes": 12437,
+      "sha256": "fb551a52476bb6d5ce2f5cda735399caeb93f281fc17d0f07d44938c14899256",
       "mode": 420
     },
     {

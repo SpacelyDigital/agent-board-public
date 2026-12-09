@@ -1,7 +1,6 @@
 {
   "product": "Agent Board",
-  "kind": "public local-source export",
+  "kind": "source snapshot",
   "source_files": 185,
-  "source_manifest_sha256": "0b014e24cc99544398b8a8ff8f17c24887a391fb0ea688663577ad399262fe48",
-  "artifact_provenance": "SIGNED-ARTIFACT-PROVENANCE.json"
+  "source_manifest_sha256": "01581ecf8543b84d81c672326dc5b3e4dc00e43a95c0fadf4d3a957add75c54f"
 }
