@@ -655,6 +655,7 @@ class Monitor:
         """
         seen = getattr(view, "index_seen", {}) if view is not None else {}
         retain = getattr(view, "INDEX_RETAIN", DesktopChatSource.INDEX_RETAIN)
+        cooking_retain = getattr(view, "INDEX_COOKING_RETAIN", DesktopChatSource.INDEX_COOKING_RETAIN)
         for group in ("sessions", "history", "background"):
             for row in snapshot[group]:
                 if row.get("source_kind") == "desktop_project_index" and isinstance(row.get("title"), str):
@@ -664,7 +665,8 @@ class Monitor:
             if row.get("source_kind") != "desktop_project_index" or row["key"] in index_keys:
                 continue
             last = seen.get(row["id"]) or row.get("observed_at") or row.get("updated_at") or 0
-            if row["status"] not in ("cooking", "needs_you", "ready") or not 0 <= now - last <= retain:
+            limit = cooking_retain if row["status"] == "cooking" else retain
+            if row["status"] not in ("cooking", "needs_you", "ready") or not 0 <= now - last <= limit:
                 snapshot["sessions"].remove(row)
                 snapshot["counts"][row["status"]] -= 1
                 row["background_reason"] = "project_thread_not_listed"
@@ -697,7 +699,7 @@ class Monitor:
             return " ".join(str(title or "").split()).casefold()
         on_board = {fold(row.get("title")) for row in snapshot["sessions"]
                     if row.get("source_kind") in ("project", "visible_project", "desktop_project_index")
-                    and row["status"] == "cooking"}
+                    and row["status"] == "cooking" and not row.get("index_stale")}
         untitled = []
         for row in workers:
             title = fold(row.get("title"))
@@ -1476,6 +1478,9 @@ class DesktopChatSource:
     # A project thread that scrolled out of the sidebar, or belongs to a
     # project not shown right now, keeps its last listed state this long.
     INDEX_RETAIN = 12 * 3600
+    # Working is only believable while Claude shows it. An off-screen thread
+    # that last looked busy leaves Cooking after this long.
+    INDEX_COOKING_RETAIN = 10 * 60
     INDEX_TITLE_SUFFIX = re.compile(r"\s+(?:Connected|Not connected|Disconnected|Paused|Offline)$")
     MAX_BYTES = 8_388_608
     MAX_CHATS = 4096

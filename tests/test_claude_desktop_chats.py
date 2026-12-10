@@ -135,6 +135,14 @@ class ClaudeDesktopChatTests(unittest.TestCase):
         self.assertNotIn(waiting, rows)
         self.assertFalse(rows[working].get("index_stale"))
         self.assertEqual(board["counts"]["needs_you"], 0)
+        # Off screen, Working is not trusted for long: it leaves Cooking.
+        self.publish(self.row(other, title="Make stills", status="index_working"))
+        board = self.scan(elapsed=self.source.INDEX_COOKING_RETAIN + 5)
+        self.assertNotIn(working, {r["id"] for r in board["sessions"]})
+        self.assertIn(working, {r["id"] for r in board["background"]})
+        self.publish(self.row(waiting, title="Audit the network", status="index_needs_input"),
+                     self.row(working, title="Ship the TV app", status="index_working"))
+        self.scan()
         # A thread nobody has seen for INDEX_RETAIN moves to Background.
         self.publish(self.row(other, title="Make stills", status="index_working"))
         board = self.scan(elapsed=self.source.INDEX_RETAIN + 5)
