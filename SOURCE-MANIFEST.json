@@ -462,8 +462,8 @@
     },
     {
       "path": "server.py",
-      "bytes": 123287,
-      "sha256": "603781d7c39905c33cf314b7284f2d012a95ea7da4e61e35f54e2572400c025e",
+      "bytes": 123639,
+      "sha256": "1cc91154af57ba70d4f563bb2bf99f6e8296a3dbe9559a4053758554884f6564",
       "mode": 420
     },
     {
@@ -510,8 +510,8 @@
     },
     {
       "path": "static/app.js",
-      "bytes": 72280,
-      "sha256": "5f5308a74058ce32160a2a8bd0b9113698b3812ff243d3532684dc1ec3ac0a15",
+      "bytes": 72844,
+      "sha256": "e54a07f640e8d474696b407feb8cebbb997fb1f63a9a00de0e8e360afd9a3dc5",
       "mode": 420
     },
     {
@@ -786,8 +786,8 @@
     },
     {
       "path": "tests/local_quota_ui_smoke.cjs",
-      "bytes": 11736,
-      "sha256": "2f2d2bd03c5d5d5f99f5d2910ccb7bb2ebd56afe46059c1880ef50baf9f8e58c",
+      "bytes": 11960,
+      "sha256": "a0f59338f475621f8f2441f04b336fdaefdf1d05e35c3bb029979bf00f892437",
       "mode": 420
     },
     {
@@ -954,8 +954,8 @@
     },
     {
       "path": "tests/test_claude_desktop_chats.py",
-      "bytes": 34465,
-      "sha256": "25e3b0f4838fad1b8a38a1a4221cd1f2fc723140e58ba4ce93c7e8e3a0ed1f57",
+      "bytes": 34676,
+      "sha256": "0aaa97bcea517ccb8d2e2a99b0eee7eaf6cd6dc7886d6eb8760c25f3ca2ed65d",
       "mode": 420
     },
     {
