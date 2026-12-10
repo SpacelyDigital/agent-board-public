@@ -441,9 +441,13 @@ class Monitor:
                     merged = dict(self.project_worker_threads)
                     merged.update(links)
                     self.project_worker_threads = dict(list(merged.items())[-PROJECT_LINK_LIMIT:])
-                if status.get("available") and not status.get("history_checking"):
-                    # Every history the reader sees is indexed, so each local
-                    # project session is matched to its thread.
+                if status.get("available") and not any(observation.get("history_checking") is True
+                                                       for observation in observations
+                                                       if isinstance(observation, dict)):
+                    # Every history the reader sees is indexed, background
+                    # sessions included, so each local project session is
+                    # matched to its thread. The source's own count leaves
+                    # background sessions out.
                     self.project_links_ready = True
             self._publish_health(status, True)
         if (self.sandbox or self.local_sources_only) and provider == "codex":
@@ -775,7 +779,22 @@ class Monitor:
         counts = snapshot["counts"]
 
         def clock(stamp):
-            return time.strftime("%-I:%M %p", time.localtime(stamp)).lower()
+            moment, today = time.localtime(stamp), time.localtime(now)
+            if (moment.tm_year, moment.tm_yday) == (today.tm_year, today.tm_yday):
+                return time.strftime("%-I:%M %p", moment).lower()
+            return time.strftime("%b %-d, %-I:%M %p", moment).replace("AM", "am").replace("PM", "pm")
+
+        def stopped_at(row):
+            # An inferred Ready step remembers when its session stopped, so a
+            # later stop of the same thread's work replaces it.
+            turn = str(row.get("turn_id") or "")
+            if row["status"] != "ready" or not turn.startswith("stopped:"):
+                return None
+            try:
+                value = float(turn.partition(":")[2])
+            except ValueError:
+                return None
+            return value if BoardStore._finite_number(value) and value > 0 else None
 
         def unconfirmed_since(row):
             # An inferred Unconfirmed step remembers when Claude last showed
@@ -824,12 +843,16 @@ class Monitor:
             update = None
             if record is not None and ready and (not work or settled):
                 updated = row.get("updated_at") or 0
-                seen_after = max(updated, (row.get("reviewed_at") or 0) if reviewed else 0)
-                # The work the card shows has ended, or newer work has since
-                # run and ended in this thread's session on this Mac.
-                ended = work and ((row["status"] == "cooking" and work["last"] >= last - slack)
-                                  or (since is not None and work["last"] >= since - slack)
-                                  or work["active_at"] > seen_after)
+                reviewed_at = (row.get("reviewed_at") or 0) if reviewed else 0
+                stopped = stopped_at(row)
+                # The work the card shows has ended, a later session of this
+                # thread stopped after the one it shows, or newer work has run
+                # and ended since. A review only yields to work after it.
+                ended = work and work["last"] > reviewed_at and (
+                    (row["status"] == "cooking" and work["last"] >= last - slack)
+                    or (since is not None and work["last"] >= since - slack)
+                    or (stopped is not None and work["last"] > stopped + 1)
+                    or work["active_at"] > max(updated, reviewed_at))
                 if ended:
                     # Stamped no earlier than the last time it was seen working,
                     # so this step is saved once.

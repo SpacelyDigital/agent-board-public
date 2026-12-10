@@ -269,7 +269,7 @@ class ClaudeDesktopChatTests(unittest.TestCase):
             "title": server.UNTITLED_PROJECT_WORKER, "status": status, "updated_at": stamp,
             "detail": "Claude is working.", "can_open": False, "confirmed_live": status == "cooking",
             "event_id": f"claude:{ident}:{status}:{stamp}"}], stamp)
-        self.monitor.project_worker_threads = {key: "claude:index:" + thread}
+        self.monitor.project_worker_threads[key] = "claude:index:" + thread
         event = self.monitor.store.get(key)["event_id"]
         self.monitor.active_project_workers = {key: (event, self.now + 10_000)} if active else {}
 
@@ -360,6 +360,49 @@ class ClaudeDesktopChatTests(unittest.TestCase):
         board = self.show_other(self.source.INDEX_WORKER_SETTLE + 40)
         self.assertNotIn(tv, {r["id"] for r in board["sessions"]})
         self.assertIn(tv, {r["id"] for r in board["history"]})
+
+    def test_sessions_count_as_matched_only_when_background_histories_are_read(self):
+        class Reader:
+            background_reasons = {"claude:worker-8": "internal_project_worker"}
+            def __init__(self, checking):
+                self.checking = checking
+            def scan(self, now, cutoff):
+                return ([{"provider": "claude", "id": "worker-8", "status": "cooking", "updated_at": now,
+                          "event_id": "worker-8:1", "history_checking": self.checking, "title": "Worker"}],
+                        {"available": True, "history_checking": 0})
+        with patch.object(server.time, "time", return_value=self.now):
+            self.monitor._scan_local_source(Reader(True), "claude")
+            self.assertFalse(self.monitor.project_links_ready)
+            self.monitor._scan_local_source(Reader(False), "claude")
+            self.assertTrue(self.monitor.project_links_ready)
+
+    def test_a_later_session_of_the_thread_replaces_an_earlier_stop(self):
+        tv = "project:chan_fixtureAAA:thread:cmsg_fixtureTV7"
+        self.publish(self.row(tv, title="Ship the TV app", status="index_working"))
+        self.scan()
+        listed = self.now
+        later = self.source.INDEX_COOKING_RETAIN + 5
+        stamp = self.now + later
+        saved = self.monitor.store.get("claude:index:" + tv)
+        with patch.object(server.time, "time", return_value=stamp):
+            self.monitor._record_index_inference(saved, "disconnected", stamp, "Unconfirmed.",
+                                                 f"unconfirmed:{stamp:.6f}")
+        # Only an earlier session of the thread, from last week, is matched yet.
+        old = listed - 8 * 86400
+        self.monitor.store.activated_at = old - 60  # The board has run since then.
+        self.link_worker("worker-7a", tv, "disconnected", old)
+        self.monitor.project_links_ready = True
+        row = {r["id"]: r for r in self.show_other(later + 1)["sessions"]}[tv]
+        self.assertEqual(row["status"], "ready")
+        self.assertIn(time.strftime("%b %-d, ", time.localtime(old)), row["detail"])
+        # The latest session, which stopped after Claude listed the thread, wins.
+        self.link_worker("worker-7b", tv, "ready", listed + 60)
+        row = {r["id"]: r for r in self.show_other()["sessions"]}[tv]
+        self.assertEqual(row["status"], "ready")
+        self.assertIn("stopped working at " + time.strftime("%-I:%M %p", time.localtime(listed + 60)).lower(),
+                      row["detail"])
+        event = row["event_id"]
+        self.assertEqual({r["id"]: r for r in self.show_other()["sessions"]}[tv]["event_id"], event)
 
     def test_a_late_window_reading_keeps_the_board_until_the_grace_ends(self):
         self.publish(self.row())
