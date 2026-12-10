@@ -135,11 +135,33 @@ class ClaudeDesktopChatTests(unittest.TestCase):
         self.assertNotIn(waiting, rows)
         self.assertFalse(rows[working].get("index_stale"))
         self.assertEqual(board["counts"]["needs_you"], 0)
-        # Off screen, Working is not trusted for long: it leaves Cooking.
-        self.publish(self.row(other, title="Make stills", status="index_working"))
-        board = self.scan(elapsed=self.source.INDEX_COOKING_RETAIN + 5)
+        # Off screen, Working is not trusted for long. With no local session to
+        # confirm it, the thread moves from Cooking to Unconfirmed, not away.
+        later = self.source.INDEX_COOKING_RETAIN + 5
+        self.publish(self.row(other, title="Make stills Using your Chrome", status="index_working"),
+                     observed=self.now + later)
+        board = self.scan(elapsed=later)
+        rows = {r["id"]: r for r in board["sessions"]}
+        self.assertEqual(rows[other]["title"], "Make stills")
+        self.assertEqual((rows[working]["status"], rows[other]["status"]), ("disconnected", "cooking"))
+        self.assertIn("last showed this thread working", rows[working]["detail"])
+        self.assertEqual(board["counts"]["cooking"], 1)
+        unconfirmed = rows[working]["event_id"]
+        self.assertEqual(rows[working]["event_id"], {r["id"]: r for r in self.scan()["sessions"]}[working]["event_id"])
+        # Claude's own listing replaces the inference, even when it shows no work.
+        self.publish(self.row(working, title="Ship the TV app", status="index_idle"))
+        board = self.scan()
         self.assertNotIn(working, {r["id"] for r in board["sessions"]})
-        self.assertIn(working, {r["id"] for r in board["background"]})
+        self.publish(self.row(waiting, title="Audit the network", status="index_needs_input"),
+                     self.row(working, title="Ship the TV app", status="index_working"))
+        row = {r["id"]: r for r in self.scan()["sessions"]}[working]
+        self.assertEqual(row["status"], "cooking")
+        self.assertNotEqual(row["event_id"], unconfirmed)
+        # Unconfirmed can be reviewed away like any finished card.
+        self.publish(self.row(other, title="Make stills", status="index_working"), observed=self.now + later)
+        row = {r["id"]: r for r in self.scan(elapsed=later)["sessions"]}[working]
+        self.monitor.store.review(row["key"], row["event_id"])
+        self.assertIn(working, {r["id"] for r in self.scan()["history"]})
         self.publish(self.row(waiting, title="Audit the network", status="index_needs_input"),
                      self.row(working, title="Ship the TV app", status="index_working"))
         self.scan()
@@ -148,6 +170,54 @@ class ClaudeDesktopChatTests(unittest.TestCase):
         board = self.scan(elapsed=self.source.INDEX_RETAIN + 5)
         self.assertNotIn(working, {r["id"] for r in board["sessions"]})
         self.assertIn(working, {r["id"] for r in board["background"]})
+
+    def test_off_screen_threads_follow_their_local_session_on_this_mac(self):
+        tv = "project:chan_fixtureAAA:thread:cmsg_fixtureTV1"
+        other = "project:chan_fixtureCCC:thread:cmsg_fixtureCCC"
+        worker = "claude:worker-1"
+        self.publish(self.row(tv, title="Ship the TV app", status="index_working"))
+        self.scan()
+
+        def save_worker(status, stamp):
+            self.monitor.store.apply([{
+                "key": worker, "id": "worker-1", "provider": "claude", "cwd": "",
+                "title": server.UNTITLED_PROJECT_WORKER, "status": status, "updated_at": stamp,
+                "detail": "Claude is working.", "can_open": False, "confirmed_live": status == "cooking",
+                "background_reason": "internal_project_worker",
+                "event_id": f"claude:worker-1:{status}:{stamp}"}], stamp)
+            return self.monitor.store.get(worker)["event_id"]
+
+        # Claude shows another project. This Mac runs the TV thread's session,
+        # tied to it by the thread's wakes, and that session is working.
+        self.monitor.project_worker_threads = {worker: "claude:index:" + tv}
+        event = save_worker("cooking", self.now)
+        self.monitor.active_project_workers = {worker: (event, self.now + 10_000)}
+        later = self.source.INDEX_COOKING_RETAIN + 5
+        self.publish(self.row(other, title="Make stills", status="index_working"), observed=self.now + later)
+        board = self.scan(elapsed=later)
+        rows = {r["id"]: r for r in board["sessions"]}
+        self.assertEqual(set(rows), {tv, other})
+        self.assertEqual(rows[tv]["status"], "cooking")
+        self.assertTrue(rows[tv]["worker_linked"])
+        self.assertFalse(rows[tv].get("index_stale"))
+        self.assertEqual(board["counts"]["cooking"], 2)
+        # The session finishes: the thread moves to Ready at once, and is saved
+        # that way so Review and History behave like any other reply.
+        self.monitor.active_project_workers = {}
+        save_worker("ready", self.now + 2)
+        board = self.scan()
+        row = next(r for r in board["sessions"] if r["id"] == tv)
+        self.assertEqual(row["status"], "ready")
+        self.assertIn("stopped working", row["detail"])
+        self.assertFalse(row["notification_eligible"])
+        self.assertEqual((board["counts"]["cooking"], board["counts"]["ready"]), (1, 1))
+        self.assertEqual(self.monitor.store.get(row["key"])["status"], "ready")
+        self.monitor.store.review(row["key"], row["event_id"])
+        self.assertIn(tv, {r["id"] for r in self.scan()["history"]})
+        # Back on screen, what Claude lists wins.
+        self.publish(self.row(tv, title="Ship the TV app", status="index_needs_input"))
+        row = next(r for r in self.scan()["sessions"] if r["id"] == tv)
+        self.assertEqual(row["status"], "needs_you")
 
     def test_a_late_window_reading_keeps_the_board_until_the_grace_ends(self):
         self.publish(self.row())

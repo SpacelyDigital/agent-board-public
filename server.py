@@ -38,6 +38,8 @@ LOG = logging.getLogger("agent-board")
 SNAPSHOT_LOCK_TIMEOUT = 1.0
 # Claude Desktop names a project worker this until its thread gets a title.
 UNTITLED_PROJECT_WORKER = "Local session (from a project)"
+# Local sessions tied to their project threads; a link never changes.
+PROJECT_LINK_LIMIT = 4096
 STATUS_HEARTBEAT_SECONDS = 15.0
 PROJECT_HEARTBEAT_SECONDS = 45.0
 
@@ -165,6 +167,7 @@ class Monitor:
         self.source_completed = {}
         self.desktop_views = {}
         self.active_project_workers = {}
+        self.project_worker_threads = {}
         self.lock = threading.RLock()
         # This lock never covers storage or provider reads, so a stalled scan
         # cannot also prevent the HTTP endpoint from reporting stale health.
@@ -424,6 +427,14 @@ class Monitor:
                     present_keys=present_keys, source_kind="local" if provider == "claude" else None)
             if provider == "claude":
                 self.active_project_workers = worker_proofs
+                links = {observation["key"]: observation["project_thread_key"] for observation in observations
+                         if isinstance(observation.get("key"), str)
+                         and isinstance(observation.get("project_thread_key"), str)
+                         and observation["project_thread_key"].startswith("claude:index:project:")}
+                if links:
+                    merged = dict(self.project_worker_threads)
+                    merged.update(links)
+                    self.project_worker_threads = dict(list(merged.items())[-PROJECT_LINK_LIMIT:])
             self._publish_health(status, True)
         if (self.sandbox or self.local_sources_only) and provider == "codex":
             self.refresh_local_usage(local_codex_readings, now)
@@ -643,45 +654,143 @@ class Monitor:
                     snapshot["sessions"].append(row)
                     snapshot["counts"]["cooking"] += 1
 
+    def _project_thread_work(self, snapshot, now):
+        """Local sessions on this Mac that belong to sidebar project threads.
+
+        A thread's wakes name its project and thread, so its local session is
+        tied to the exact sidebar row. That session's live state is the best
+        evidence of the thread's work while Claude shows a different project.
+        """
+        links = self.project_worker_threads
+        threads = {}
+        if not links:
+            return threads
+        for group in ("sessions", "background", "history"):
+            for row in snapshot[group]:
+                thread = links.get(row.get("key"))
+                if not thread or row.get("provider") != "claude":
+                    continue
+                proof = self.active_project_workers.get(row["key"])
+                active = bool(proof and row.get("status") == "cooking" and proof[0] == row.get("event_id")
+                              and now < proof[1])
+                info = threads.setdefault(thread, {"active": False, "last": 0.0, "workers": set()})
+                info["active"] = info["active"] or active
+                if BoardStore._finite_number(row.get("updated_at")):
+                    info["last"] = max(info["last"], float(row["updated_at"]))
+                info["workers"].add(row["key"])
+        return threads
+
+    def _record_index_inference(self, row, status, stamp, detail, kind):
+        """Save a lifecycle step inferred for an off-screen sidebar thread.
+
+        Saving it, rather than only showing it, keeps Review, History and the
+        thread's next real state consistent. What Claude lists later wins.
+        """
+        view = self.desktop_views.get("claude")
+        window = getattr(view, "window_fields", None)
+        generation = f"{kind}:{stamp:.6f}"
+        change = {"provider": "claude", "id": row["id"], "title": row.get("title") or "Claude project thread",
+                  **(window(row["id"]) if callable(window) else {}),
+                  "source_kind": "desktop_project_index", "status": status, "event_id": generation,
+                  "turn_id": generation, "updated_at": stamp, "detail": detail,
+                  "confirmed_live": False, "notification_eligible": False}
+        try:
+            self.store.apply([change], time.time())
+            saved = self.store.get(row["key"])
+        except Exception:
+            self._warn("Could not save the state of an off-screen project thread.")
+            return None
+        if not saved or saved.get("turn_id") != generation or saved.get("status") != status:
+            return None
+        update = {"status": status, "event_id": saved["event_id"], "turn_id": generation,
+                  "updated_at": saved["updated_at"], "detail": saved.get("detail") or detail}
+        if saved.get("attention_since"):
+            update["attention_since"] = saved["attention_since"]
+        return update
+
     @staticmethod
-    def _retain_project_index(snapshot, view, index_keys, now):
-        """Keep sidebar project threads steady while they are off screen.
+    def _retain_project_index(snapshot, view, index_keys, now, threads=None, record=None):
+        """Keep sidebar project threads steady and truthful while off screen.
 
         Claude Desktop only exposes the sidebar of the project it is showing.
         Switching projects, scrolling, or one slow read used to drop every other
-        project's thread from the board. Active rows now keep their last listed
-        state, labelled with when they were last seen, until Claude lists them
-        again, the owner reviews them, or INDEX_RETAIN passes.
+        project's thread from the board. Waiting and ready threads now keep their
+        last listed state, labelled with when they were last seen, until Claude
+        lists them again, the owner reviews them, or INDEX_RETAIN passes.
+
+        Working is different: it ends on its own. A thread whose local session
+        on this Mac is working shows Cooking from that session. When that
+        session stops, the thread moves to Ready. Without a local session, a
+        thread last seen working moves to Unconfirmed after INDEX_COOKING_RETAIN,
+        so Cooking never shows work nobody can see.
         """
         seen = getattr(view, "index_seen", {}) if view is not None else {}
         retain = getattr(view, "INDEX_RETAIN", DesktopChatSource.INDEX_RETAIN)
         cooking_retain = getattr(view, "INDEX_COOKING_RETAIN", DesktopChatSource.INDEX_COOKING_RETAIN)
+        slack = getattr(view, "INDEX_WORKER_SLACK", DesktopChatSource.INDEX_WORKER_SLACK)
+        threads = threads or {}
+        counts = snapshot["counts"]
+
+        def clock(stamp):
+            return time.strftime("%-I:%M %p", time.localtime(stamp)).lower()
+
+        def set_status(row, status, **fields):
+            if row["status"] != status:
+                counts[row["status"]] -= 1
+                counts[status] += 1
+            if status not in ("ready", "needs_you"):
+                for field in ("attention_since", "preview", "preview_kind", "preview_at"):
+                    row.pop(field, None)
+            row.update(status=status, **fields)
+
         for group in ("sessions", "history", "background"):
             for row in snapshot[group]:
                 if row.get("source_kind") == "desktop_project_index" and isinstance(row.get("title"), str):
                     # Rows saved by earlier builds still carry the sidebar's label.
-                    row["title"] = DesktopChatSource.INDEX_TITLE_SUFFIX.sub("", row["title"]) or row["title"]
+                    row["title"] = DesktopChatSource.strip_index_title(row["title"]) or row["title"]
         for row in list(snapshot["sessions"]):
             if row.get("source_kind") != "desktop_project_index" or row["key"] in index_keys:
                 continue
             last = seen.get(row["id"]) or row.get("observed_at") or row.get("updated_at") or 0
+            work = threads.get(row["key"])
+            if work and work["active"]:
+                set_status(row, "cooking", detail="Claude is working in this thread on this Mac.",
+                           index_stale=False, worker_linked=True, notification_eligible=False)
+                continue
+            update = None
+            if row["status"] == "cooking" and record is not None:
+                updated = row.get("updated_at") or 0
+                if work and work["last"] >= last - slack:
+                    update = record(row, "ready", max(work["last"], updated),
+                                    f"Claude stopped working at {clock(work['last'])}. "
+                                    "Open the project in Claude to see whether it needs you.", "stopped")
+                elif not 0 <= now - last <= cooking_retain:
+                    update = record(row, "disconnected", max(now, updated),
+                                    f"Claude last showed this thread working at {clock(last)}. "
+                                    "Open the project in Claude to refresh it.", "unconfirmed")
+            if update:
+                set_status(row, update.pop("status"), **update)
+            unconfirmed = (row["status"] == "disconnected"
+                           and str(row.get("turn_id") or "").startswith("unconfirmed:"))
             limit = cooking_retain if row["status"] == "cooking" else retain
-            if row["status"] not in ("cooking", "needs_you", "ready") or not 0 <= now - last <= limit:
+            if ((row["status"] not in ("cooking", "needs_you", "ready") and not unconfirmed)
+                    or not 0 <= now - last <= limit):
                 snapshot["sessions"].remove(row)
-                snapshot["counts"][row["status"]] -= 1
+                counts[row["status"]] -= 1
                 row["background_reason"] = "project_thread_not_listed"
                 snapshot["background"].append(row)
                 continue
-            stamp = time.strftime("%-I:%M %p", time.localtime(last)).lower()
-            row.update(index_stale=True, notification_eligible=False, last_listed_at=last,
-                       detail=f"{row.get('detail') or ''} Last seen in Claude at {stamp}; "
-                              "open the project in Claude to refresh it.".strip())
+            detail = row.get("detail") or ""
+            if "Open the project in Claude" not in detail:
+                detail = f"{detail} Last seen in Claude at {clock(last)}; open the project in Claude to refresh it."
+            row.update(index_stale=True, notification_eligible=False, last_listed_at=last, detail=detail.strip())
 
     def _show_local_project_work(self, snapshot, now):
         if not self.active_project_workers:
             return
-        # A worker has a local session ID, but no mapping to a project thread.
-        # A different working project cannot prove that it owns this session.
+        # Only a positive, current lifecycle shows a worker. Most workers are
+        # tied to their thread by its wakes; a different working project cannot
+        # prove that it owns a worker without that link.
         workers = []
         for row in snapshot["background"]:
             proof = self.active_project_workers.get(row["key"])
@@ -692,15 +801,31 @@ class Monitor:
                 workers.append(row)
         if not workers:
             return
-        # A worker has no thread ID, but a titled worker shares its thread's
-        # title. Hide it only when that exact thread already shows on the board,
-        # so a card never swaps places because some other project is working.
+        # An unlinked titled worker shares its thread's title. Hide it only when
+        # that exact thread already shows on the board, so a card never swaps
+        # places because some other project is working.
         def fold(title):
             return " ".join(str(title or "").split()).casefold()
         on_board = {fold(row.get("title")) for row in snapshot["sessions"]
                     if row.get("source_kind") in ("project", "visible_project", "desktop_project_index")
                     and row["status"] == "cooking" and not row.get("index_stale")}
+        # A worker tied to its thread by the thread's wakes: that thread's card
+        # carries the work, and an untitled worker can borrow the thread's title.
+        links = self.project_worker_threads
+        threads_on_board = {row["key"] for row in snapshot["sessions"]
+                            if row.get("source_kind") == "desktop_project_index"}
+        thread_titles = {row["key"]: row["title"] for group in ("sessions", "history", "background")
+                         for row in snapshot[group]
+                         if row.get("source_kind") == "desktop_project_index" and isinstance(row.get("title"), str)}
         untitled = []
+        for row in list(workers):
+            thread = links.get(row["key"])
+            if thread in threads_on_board:
+                workers.remove(row)
+                continue
+            if (thread and thread_titles.get(thread)
+                    and fold(row.get("title")) in ("", fold(UNTITLED_PROJECT_WORKER))):
+                row["title"] = thread_titles[thread]
         for row in workers:
             title = fold(row.get("title"))
             if not title or title == fold(UNTITLED_PROJECT_WORKER):
@@ -748,7 +873,9 @@ class Monitor:
                     idle = source.open_chats(now)
                     saved = self.store.session_ids(provider, candidates=idle)
                     snapshot["background"].extend(item for ident, item in idle.items() if ident not in saved)
-            self._retain_project_index(snapshot, view, index_keys, now)
+            threads = self._project_thread_work(snapshot, now)
+            self._retain_project_index(snapshot, view, index_keys, now, threads,
+                                       self._record_index_inference if self.local_sources_only else None)
             self._apply_visible_project_work(snapshot, working_keys)
             sources = self._health_snapshot()
             source_health = {source.get("id"): source for source in sources}
@@ -1481,7 +1608,21 @@ class DesktopChatSource:
     # Working is only believable while Claude shows it. An off-screen thread
     # that last looked busy leaves Cooking after this long.
     INDEX_COOKING_RETAIN = 10 * 60
-    INDEX_TITLE_SUFFIX = re.compile(r"\s+(?:Connected|Not connected|Disconnected|Paused|Offline)$")
+    # A local session that ended this long before the sidebar last showed its
+    # thread working cannot explain that work.
+    INDEX_WORKER_SLACK = 120
+    INDEX_TITLE_SUFFIX = re.compile(r"\s+(?:Connected|Not connected|Disconnected|Paused|Offline"
+                                    r"|Using your [A-Za-z][\w-]{0,24}(?: [A-Za-z][\w-]{0,24})?)$")
+
+    @classmethod
+    def strip_index_title(cls, title):
+        """Drop the labels the sidebar shows after a thread's title."""
+        for _ in range(3):
+            stripped = cls.INDEX_TITLE_SUFFIX.sub("", title)
+            if stripped == title:
+                break
+            title = stripped
+        return title
     MAX_BYTES = 8_388_608
     MAX_CHATS = 4096
     DIAGNOSTIC_FLAGS = {"deadline_reached", "request_limit_reached"}
@@ -1587,7 +1728,7 @@ class DesktopChatSource:
                 title = " ".join(title.split())
                 if index_state:
                     # The sidebar row also carries the thread's connection label.
-                    title = self.INDEX_TITLE_SUFFIX.sub("", title)
+                    title = self.strip_index_title(title)
                 chats[ident] = (title or "Claude project thread", status)
                 continue
             open_route = status == "open" and DESKTOP_CHAT_ID.fullmatch(ident)
@@ -1716,9 +1857,12 @@ class DesktopChatSource:
                 continue
             status = {"index_working": "cooking", "index_needs_input": "needs_you",
                       "index_ready": "ready"}.get(state, "disconnected")
-            if prior and prior["status"] == status and prior["automatic_title"] == title:
+            # Agent Board infers Unconfirmed while a thread is off screen; what
+            # Claude lists replaces it, even when Claude also shows no work.
+            inferred = bool(prior) and str(prior.get("turn_id") or "").startswith("unconfirmed:")
+            if prior and prior["status"] == status and prior["automatic_title"] == title and not inferred:
                 continue
-            same = prior and prior["status"] == status
+            same = prior and prior["status"] == status and not inferred
             stamp = prior["updated_at"] if same else observed
             # Only the provider's explicit transitions start a new event. Reopening
             # the index or restarting the app must not advance a wait or undo Review.

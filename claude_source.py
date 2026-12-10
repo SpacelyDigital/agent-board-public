@@ -54,6 +54,30 @@ _CONTEXT_TAG = re.compile(r"<(/?)(INSTRUCTIONS|environment_context|system-remind
                           r"environment|permissions|developer_instructions)\b[^<>]*>", re.I)
 _BACKGROUND_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _TASK_NOTIFICATION_LIMIT = 64 * 1024
+# A project thread's local session receives that thread's wakes. A wake names
+# its project and thread, which ties the session to its sidebar row exactly.
+# Only these two identifiers are kept; no message text is saved.
+_WAKE_PROJECT = re.compile(r'<project id="(chan_[0-9A-Za-z]{8,64})"')
+_WAKE_THREAD = re.compile(r'<thread ts="(cmsg_[0-9A-Za-z]{8,64})"')
+_WAKE_ROOT = re.compile(r'<message\b[^<>]{0,1024}?\sid="(cmsg_[0-9A-Za-z]{8,64})"')
+_WAKE_SCAN_CHARS = 16 * 1024
+
+
+def _wake_thread(text: str):
+    """Return (project, thread, explicit) for a project wake, or None."""
+    start = text.find("<wake ")
+    if start < 0:
+        return None
+    wake = text[start:start + _WAKE_SCAN_CHARS]
+    project = _WAKE_PROJECT.search(wake)
+    if project is None:
+        return None
+    thread = _WAKE_THREAD.search(wake, project.end())
+    if thread is not None:
+        return project.group(1), thread.group(1), True
+    # A thread's first wake carries its root message; later wakes name the thread.
+    root = _WAKE_ROOT.search(wake, project.end())
+    return (project.group(1), root.group(1), False) if root else None
 
 
 def _background_id(value: Any) -> str:
@@ -488,6 +512,9 @@ class _TranscriptConsumer:
                 if not state["turn_id"] and event.get("promptId"):
                     state["turn_id"] = str(event["promptId"])
             elif not event.get("isMeta") and (text.strip() or blocks):
+                link = _wake_thread(text) if "<wake " in text else None
+                if link and (link[2] or not state.get("project_thread")):
+                    state["project_thread"] = link[:2]
                 status, detail = "cooking", "A prompt is awaiting Claude's reply."
                 state["turn_id"] = str(event.get("promptId") or event.get("uuid") or _identity(event, offset))
                 state["started_at"] = stamp
@@ -1626,6 +1653,14 @@ class ClaudeSource:
                         and registry_stamp >= transcript.get("updated_at", 0)
                         and 0 < registry_stamp <= now < registry_stamp + REGISTRY_FRESH_SECONDS):
                     worker_until = max(worker_until, registry_stamp + REGISTRY_FRESH_SECONDS)
+                # A live process that reports busy for this turn, while its own
+                # history is still mid-turn, keeps working through a long tool
+                # call or a long think that writes nothing for minutes.
+                if (proc is True and process_status == "busy" and transcript.get("status") == "cooking"
+                        and transcript.get("history_revision") and not transcript.get("history_checking")
+                        and registry_stamp >= transcript.get("started_at", 0) - 30
+                        and 0 < registry_stamp <= now):
+                    worker_until = max(worker_until, now + INFERRED_ACTIVE_SECONDS)
             if (updated < cutoff and not verified and session_id not in self.tracked_ids
                     and not worker_until and not (registry_usable and process_status in ("busy", "waiting"))):
                 continue
@@ -1681,6 +1716,9 @@ class ClaudeSource:
                    if session_id in self.background_reasons else {}),
                 "event_id": "claude:" + session_id + ":" + status + ":" + token,
                 "turn_id": transcript.get("turn_id"),
+                **({"project_thread_key": "claude:index:project:%s:thread:%s" % tuple(transcript["project_thread"])}
+                   if transcript.get("project_thread")
+                   and self.background_reasons.get(session_id) == "internal_project_worker" else {}),
                 **preview_fields,
             })
         last_seen = max((item["updated_at"] for item in observations), default=None)

@@ -1140,6 +1140,53 @@ Build a dashboard showing aircraft near the TV.
         self.registry(pid=os.getpid(), status="busy", statusUpdatedAt=self.now - 4)
         self.assertNotIn("project_worker_active_until", self.scan())
 
+    def test_project_worker_names_its_thread_from_its_wakes(self):
+        self.desktop_metadata(remoteControlSpawn={"projectThreadChild": True, "rcChild": True})
+        first = self.prompt()
+        first["message"]["content"] = (
+            '<wake reason="mention" current-time="2026-12-09T22:58:37Z">\n'
+            '  <project id="chan_01FixtureProjectAAAA" type="project">\n'
+            '    <message trigger="true" from="human" author-id="user_01Fixture" '
+            'id="cmsg_01FixtureThreadBBBB" sent-at="2026-12-09T22:58:28Z">Ship it</message>\n'
+            '  </project>\n</wake>')
+        self.write(first)
+        key = "claude:index:project:chan_01FixtureProjectAAAA:thread:cmsg_01FixtureThreadBBBB"
+        self.assertEqual(self.scan()["project_thread_key"], key)
+        # A quoted example never relinks the session; a later wake names the thread.
+        quoted = self.prompt("prompt-2", timestamp=self.now - 20)
+        quoted["message"]["content"] = 'Like <wake reason="x"><project id="chan_…"><thread ts="cmsg_A">'
+        self.write(quoted)
+        self.assertEqual(self.scan()["project_thread_key"], key)
+        later = self.prompt("prompt-3", timestamp=self.now - 15)
+        later["message"]["content"] = ('<system-reminder>context</system-reminder><wake reason="mention">'
+                                       '<project id="chan_01FixtureProjectAAAA" type="project">'
+                                       '<thread ts="cmsg_01FixtureThreadBBBB"><message id="cmsg_01FixtureReplyCCCC">'
+                                       'Also add a test</message></thread></project></wake>')
+        self.write(later)
+        self.assertEqual(self.scan()["project_thread_key"], key)
+        # Only a project thread's own session is tied to a thread.
+        self.desktop_metadata()
+        self.assertNotIn("project_thread_key", self.scan())
+
+    def test_busy_project_worker_stays_active_through_a_long_silent_step(self):
+        self.desktop_metadata(remoteControlSpawn={"projectThreadChild": True, "rcChild": True})
+        start = self.now - 900
+        self.write(self.prompt(timestamp=start))
+        tool = self.assistant(stop_reason="tool_use", timestamp=start + 5)
+        tool["message"]["content"] = [{"type": "tool_use", "name": "Bash", "id": "t"}]
+        self.write(tool)
+        # Fifteen minutes with no history record, but the live process reports
+        # busy for this turn: a long command or a long think is still work.
+        self.registry(pid=os.getpid(), status="busy", statusUpdatedAt=(start + 1) * 1000)
+        self.assertIn("project_worker_active_until", self.scan())
+        # A busy flag from an earlier turn proves nothing about this one.
+        self.registry(pid=os.getpid(), status="busy", statusUpdatedAt=(start - 600) * 1000)
+        self.assertNotIn("project_worker_active_until", self.scan())
+        # Once the turn's reply is recorded, the session is not working.
+        self.registry(pid=os.getpid(), status="busy", statusUpdatedAt=(start + 1) * 1000)
+        self.write(self.assistant(timestamp=self.now - 1))
+        self.assertNotIn("project_worker_active_until", self.scan())
+
     def test_running_registry_worker_uses_verified_process_and_its_own_status_timestamp(self):
         self.desktop_metadata(remoteControlSpawn={"projectThreadChild": True, "rcChild": True})
         self.registry(pid=os.getpid(), status="busy", statusUpdatedAt=self.now - 2)
