@@ -40,6 +40,9 @@ SNAPSHOT_LOCK_TIMEOUT = 1.0
 UNTITLED_PROJECT_WORKER = "Local session (from a project)"
 # Local sessions tied to their project threads; a link never changes.
 PROJECT_LINK_LIMIT = 4096
+# Off-screen states are inferred only once the Claude reader has matched local
+# sessions to their threads, or after this long if it never finishes.
+PROJECT_LINKS_GRACE = 5 * 60
 STATUS_HEARTBEAT_SECONDS = 15.0
 PROJECT_HEARTBEAT_SECONDS = 45.0
 
@@ -168,6 +171,9 @@ class Monitor:
         self.desktop_views = {}
         self.active_project_workers = {}
         self.project_worker_threads = {}
+        self.project_thread_active_at = {}
+        self.project_links_ready = False
+        self.project_links_since = time.time()
         self.lock = threading.RLock()
         # This lock never covers storage or provider reads, so a stalled scan
         # cannot also prevent the HTTP endpoint from reporting stale health.
@@ -435,6 +441,10 @@ class Monitor:
                     merged = dict(self.project_worker_threads)
                     merged.update(links)
                     self.project_worker_threads = dict(list(merged.items())[-PROJECT_LINK_LIMIT:])
+                if status.get("available") and not status.get("history_checking"):
+                    # Every history the reader sees is indexed, so each local
+                    # project session is matched to its thread.
+                    self.project_links_ready = True
             self._publish_health(status, True)
         if (self.sandbox or self.local_sources_only) and provider == "codex":
             self.refresh_local_usage(local_codex_readings, now)
@@ -654,6 +664,24 @@ class Monitor:
                     snapshot["sessions"].append(row)
                     snapshot["counts"]["cooking"] += 1
 
+    def _project_links_ready(self, now):
+        return self.project_links_ready or not 0 <= now - self.project_links_since < PROJECT_LINKS_GRACE
+
+    def _linked_thread_keys(self, now, index_keys):
+        """Off-screen threads whose local session is working, or just stopped
+        after work that a review has not seen yet."""
+        links = self.project_worker_threads
+        keys = {links[key] for key, proof in self.active_project_workers.items()
+                if key in links and now < proof[1]}
+        window = DesktopChatSource.INDEX_WORKER_SETTLE + 30
+        recent = {thread: stamp for thread, stamp in self.project_thread_active_at.items()
+                  if 0 <= now - stamp <= window and thread not in keys and thread not in index_keys}
+        if recent:
+            keys.update(thread for thread, row in self.store.get_many(recent).items()
+                        if row.get("reviewed_event") == row.get("event_id")
+                        and (row.get("reviewed_at") or 0) < recent[thread])
+        return {key for key in keys if key not in index_keys}
+
     def _project_thread_work(self, snapshot, now):
         """Local sessions on this Mac that belong to sidebar project threads.
 
@@ -673,14 +701,26 @@ class Monitor:
                 proof = self.active_project_workers.get(row["key"])
                 active = bool(proof and row.get("status") == "cooking" and proof[0] == row.get("event_id")
                               and now < proof[1])
-                info = threads.setdefault(thread, {"active": False, "last": 0.0, "workers": set()})
+                info = threads.setdefault(thread, {"active": False, "busy": False, "last": 0.0,
+                                                   "active_at": 0.0, "workers": set()})
                 info["active"] = info["active"] or active
+                # A session that may still be working (its proof lapsed for a
+                # moment, or its history is being checked) settles nothing.
+                info["busy"] = info["busy"] or row.get("status") == "cooking" or row.get("history_checking") is True
                 if BoardStore._finite_number(row.get("updated_at")):
                     info["last"] = max(info["last"], float(row["updated_at"]))
                 info["workers"].add(row["key"])
+        seen = self.project_thread_active_at
+        for thread, info in threads.items():
+            if info["active"]:
+                seen[thread] = now
+            info["active_at"] = seen.get(thread, 0.0)
+        if len(seen) > PROJECT_LINK_LIMIT:
+            for thread in sorted(seen, key=seen.get)[:len(seen) - PROJECT_LINK_LIMIT]:
+                del seen[thread]
         return threads
 
-    def _record_index_inference(self, row, status, stamp, detail, kind):
+    def _record_index_inference(self, row, status, stamp, detail, generation):
         """Save a lifecycle step inferred for an off-screen sidebar thread.
 
         Saving it, rather than only showing it, keeps Review, History and the
@@ -688,7 +728,6 @@ class Monitor:
         """
         view = self.desktop_views.get("claude")
         window = getattr(view, "window_fields", None)
-        generation = f"{kind}:{stamp:.6f}"
         change = {"provider": "claude", "id": row["id"], "title": row.get("title") or "Claude project thread",
                   **(window(row["id"]) if callable(window) else {}),
                   "source_kind": "desktop_project_index", "status": status, "event_id": generation,
@@ -709,7 +748,7 @@ class Monitor:
         return update
 
     @staticmethod
-    def _retain_project_index(snapshot, view, index_keys, now, threads=None, record=None):
+    def _retain_project_index(snapshot, view, index_keys, now, threads=None, record=None, ready=True):
         """Keep sidebar project threads steady and truthful while off screen.
 
         Claude Desktop only exposes the sidebar of the project it is showing.
@@ -720,19 +759,40 @@ class Monitor:
 
         Working is different: it ends on its own. A thread whose local session
         on this Mac is working shows Cooking from that session. When that
-        session stops, the thread moves to Ready. Without a local session, a
-        thread last seen working moves to Unconfirmed after INDEX_COOKING_RETAIN,
-        so Cooking never shows work nobody can see.
+        session stops, the thread moves to Ready, also after a review when the
+        session did new work. Without a local session, a thread last seen
+        working moves to Unconfirmed after INDEX_COOKING_RETAIN, so Cooking
+        never shows work nobody can see. Nothing is inferred until the reader
+        has matched sessions to threads (ready), or while a session may still
+        be working.
         """
         seen = getattr(view, "index_seen", {}) if view is not None else {}
         retain = getattr(view, "INDEX_RETAIN", DesktopChatSource.INDEX_RETAIN)
         cooking_retain = getattr(view, "INDEX_COOKING_RETAIN", DesktopChatSource.INDEX_COOKING_RETAIN)
         slack = getattr(view, "INDEX_WORKER_SLACK", DesktopChatSource.INDEX_WORKER_SLACK)
+        settle = getattr(view, "INDEX_WORKER_SETTLE", DesktopChatSource.INDEX_WORKER_SETTLE)
         threads = threads or {}
         counts = snapshot["counts"]
 
         def clock(stamp):
             return time.strftime("%-I:%M %p", time.localtime(stamp)).lower()
+
+        def unconfirmed_since(row):
+            # An inferred Unconfirmed step remembers when Claude last showed
+            # the thread working, so a local session found later can settle it.
+            # Build 117 saved the time of the inference instead, which equals
+            # the row's own time; such a step has no reference (0).
+            turn = str(row.get("turn_id") or "")
+            if row["status"] != "disconnected" or not turn.startswith("unconfirmed:"):
+                return None
+            try:
+                value = float(turn.partition(":")[2])
+            except ValueError:
+                return None
+            if not BoardStore._finite_number(value) or value <= 0:
+                return None
+            saved = row.get("updated_at")
+            return 0.0 if BoardStore._finite_number(saved) and abs(value - float(saved)) < 0.001 else value
 
         def set_status(row, status, **fields):
             if row["status"] != status:
@@ -751,28 +811,48 @@ class Monitor:
         for row in list(snapshot["sessions"]):
             if row.get("source_kind") != "desktop_project_index" or row["key"] in index_keys:
                 continue
-            last = seen.get(row["id"]) or row.get("observed_at") or row.get("updated_at") or 0
+            since = unconfirmed_since(row)
+            last = seen.get(row["id"]) or since or row.get("observed_at") or row.get("updated_at") or 0
             work = threads.get(row["key"])
-            if work and work["active"]:
+            recent = bool(work and work["active_at"] and 0 <= now - work["active_at"] <= settle)
+            settled = bool(work and not work["active"] and not work["busy"] and now - work["last"] >= settle)
+            if work and (work["active"] or (recent and not settled)):
                 set_status(row, "cooking", detail="Claude is working in this thread on this Mac.",
                            index_stale=False, worker_linked=True, notification_eligible=False)
                 continue
+            reviewed = row.get("reviewed_event") == row.get("event_id")
             update = None
-            if row["status"] == "cooking" and record is not None:
+            if record is not None and ready and (not work or settled):
                 updated = row.get("updated_at") or 0
-                if work and work["last"] >= last - slack:
-                    update = record(row, "ready", max(work["last"], updated),
+                seen_after = max(updated, (row.get("reviewed_at") or 0) if reviewed else 0)
+                # The work the card shows has ended, or newer work has since
+                # run and ended in this thread's session on this Mac.
+                ended = work and ((row["status"] == "cooking" and work["last"] >= last - slack)
+                                  or (since is not None and work["last"] >= since - slack)
+                                  or work["active_at"] > seen_after)
+                if ended:
+                    # Stamped no earlier than the last time it was seen working,
+                    # so this step is saved once.
+                    update = record(row, "ready", max(work["last"], work["active_at"], updated),
                                     f"Claude stopped working at {clock(work['last'])}. "
-                                    "Open the project in Claude to see whether it needs you.", "stopped")
-                elif not 0 <= now - last <= cooking_retain:
+                                    "Open the project in Claude to see whether it needs you.",
+                                    f"stopped:{work['last']:.6f}")
+                elif row["status"] == "cooking" and not 0 <= now - last <= cooking_retain:
                     update = record(row, "disconnected", max(now, updated),
                                     f"Claude last showed this thread working at {clock(last)}. "
-                                    "Open the project in Claude to refresh it.", "unconfirmed")
+                                    "Open the project in Claude to refresh it.", f"unconfirmed:{last:.6f}")
             if update:
                 set_status(row, update.pop("status"), **update)
-            unconfirmed = (row["status"] == "disconnected"
-                           and str(row.get("turn_id") or "").startswith("unconfirmed:"))
-            limit = cooking_retain if row["status"] == "cooking" else retain
+            elif reviewed:
+                # Shown only while its session worked; it returns to History.
+                snapshot["sessions"].remove(row)
+                counts[row["status"]] -= 1
+                continue
+            unconfirmed = unconfirmed_since(row) is not None
+            # While evidence is still due (right after launch, or from a
+            # session that may still be working), a working card stays put.
+            pending = not ready or bool(work and not settled)
+            limit = cooking_retain if row["status"] == "cooking" and not pending else retain
             if ((row["status"] not in ("cooking", "needs_you", "ready") and not unconfirmed)
                     or not 0 <= now - last <= limit):
                 snapshot["sessions"].remove(row)
@@ -858,9 +938,13 @@ class Monitor:
             view = self.desktop_views.get("claude")
             index = view.current_index(now) if view and self.local_sources_only else {}
             index_keys = {"claude:index:" + ident for ident in index}
+            # A reviewed off-screen thread whose session on this Mac is working
+            # again returns to the board, like any thread with new work.
+            linked = self._linked_thread_keys(now, index_keys) if self.local_sources_only else set()
             snapshot = self.store.snapshot(hidden_desktop_providers=self.hidden_desktop_providers,
                                            project_scope=self.project_scope, reviewed_before=reviewed_before,
-                                           working_keys=working_keys, index_keys=tuple(sorted(index_keys)))
+                                           working_keys=tuple(sorted(set(working_keys) | linked)),
+                                           index_keys=tuple(sorted(index_keys)))
             for provider, source in self.desktop_views.items():
                 if self.local_sources_only:
                     for item in source.visible_chats(now).values():
@@ -875,7 +959,8 @@ class Monitor:
                     snapshot["background"].extend(item for ident, item in idle.items() if ident not in saved)
             threads = self._project_thread_work(snapshot, now)
             self._retain_project_index(snapshot, view, index_keys, now, threads,
-                                       self._record_index_inference if self.local_sources_only else None)
+                                       self._record_index_inference if self.local_sources_only else None,
+                                       ready=self._project_links_ready(now))
             self._apply_visible_project_work(snapshot, working_keys)
             sources = self._health_snapshot()
             source_health = {source.get("id"): source for source in sources}
@@ -1617,6 +1702,9 @@ class DesktopChatSource:
     # A local session that ended this long before the sidebar last showed its
     # thread working cannot explain that work.
     INDEX_WORKER_SLACK = 120
+    # A linked session must stay stopped this long before its thread moves to
+    # Ready, so a moment between steps never reads as the end of the work.
+    INDEX_WORKER_SETTLE = 60
     INDEX_TITLE_SUFFIX = re.compile(r"\s+(?:Connected|Not connected|Disconnected|Paused|Offline"
                                     r"|Using your [A-Za-z][\w-]{0,24}(?: [A-Za-z][\w-]{0,24})?)$")
 

@@ -177,6 +177,7 @@ class ClaudeDesktopChatTests(unittest.TestCase):
         tv = "project:chan_fixtureAAA:thread:cmsg_fixtureTV1"
         other = "project:chan_fixtureCCC:thread:cmsg_fixtureCCC"
         worker = "claude:worker-1"
+        self.monitor.project_links_ready = True
         self.publish(self.row(tv, title="Ship the TV app", status="index_working"))
         self.scan()
 
@@ -203,23 +204,162 @@ class ClaudeDesktopChatTests(unittest.TestCase):
         self.assertTrue(rows[tv]["worker_linked"])
         self.assertFalse(rows[tv].get("index_stale"))
         self.assertEqual(board["counts"]["cooking"], 2)
-        # The session finishes: the thread moves to Ready at once, and is saved
-        # that way so Review and History behave like any other reply.
+        # The session finishes. For a minute that may only be a pause between
+        # steps, so the card stays in Cooking. Then the thread moves to Ready,
+        # saved that way so Review and History behave like any other reply.
         self.monitor.active_project_workers = {}
         save_worker("ready", self.now + 2)
         board = self.scan()
+        self.assertEqual(next(r for r in board["sessions"] if r["id"] == tv)["status"], "cooking")
+        settle = self.source.INDEX_WORKER_SETTLE + 2
+        self.publish(self.row(other, title="Make stills", status="index_working"), observed=self.now + settle)
+        board = self.scan(elapsed=settle)
         row = next(r for r in board["sessions"] if r["id"] == tv)
         self.assertEqual(row["status"], "ready")
         self.assertIn("stopped working", row["detail"])
         self.assertFalse(row["notification_eligible"])
         self.assertEqual((board["counts"]["cooking"], board["counts"]["ready"]), (1, 1))
         self.assertEqual(self.monitor.store.get(row["key"])["status"], "ready")
-        self.monitor.store.review(row["key"], row["event_id"])
+        self.review(row["key"], row["event_id"])
         self.assertIn(tv, {r["id"] for r in self.scan()["history"]})
         # Back on screen, what Claude lists wins.
         self.publish(self.row(tv, title="Ship the TV app", status="index_needs_input"))
         row = next(r for r in self.scan()["sessions"] if r["id"] == tv)
         self.assertEqual(row["status"], "needs_you")
+
+    def test_a_local_session_found_after_startup_settles_an_unconfirmed_thread(self):
+        tv = "project:chan_fixtureAAA:thread:cmsg_fixtureTV2"
+        other = "project:chan_fixtureCCC:thread:cmsg_fixtureCCC"
+        worker = "claude:worker-2"
+        self.monitor.project_links_ready = True
+        self.publish(self.row(tv, title="Ship the TV app", status="index_working"))
+        self.scan()
+        seen = self.now
+        # Right after a restart the session's history is not indexed yet, so
+        # the off-screen thread is first marked Unconfirmed.
+        later = self.source.INDEX_COOKING_RETAIN + 5
+        self.publish(self.row(other, title="Make stills", status="index_working"), observed=self.now + later)
+        row = {r["id"]: r for r in self.scan(elapsed=later)["sessions"]}[tv]
+        self.assertEqual(row["status"], "disconnected")
+        # Its session is then found: it stopped after Claude last showed the
+        # thread working, so the thread moves to Ready.
+        self.monitor.store.apply([{
+            "key": worker, "id": "worker-2", "provider": "claude", "cwd": "",
+            "title": server.UNTITLED_PROJECT_WORKER, "status": "ready", "updated_at": seen + 60,
+            "detail": "Claude finished responding.", "can_open": False, "confirmed_live": False,
+            "background_reason": "internal_project_worker", "event_id": "claude:worker-2:ready"}], self.now)
+        self.monitor.project_worker_threads = {worker: "claude:index:" + tv}
+        self.publish(self.row(other, title="Make stills", status="index_working"), observed=self.now + 1)
+        row = {r["id"]: r for r in self.scan()["sessions"]}[tv]
+        self.assertEqual(row["status"], "ready")
+        self.assertIn("stopped working", row["detail"])
+        # It stays settled; nothing is rewritten on later readings.
+        self.publish(self.row(other, title="Make stills", status="index_working"), observed=self.now + 1)
+        again = {r["id"]: r for r in self.scan()["sessions"]}[tv]
+        self.assertEqual((again["status"], again["event_id"]), ("ready", row["event_id"]))
+
+    def review(self, key, event):
+        with patch.object(server.time, "time", return_value=self.now):
+            self.monitor.store.review(key, event)
+
+    def link_worker(self, ident, thread, status, stamp, active=False):
+        key = "claude:" + ident
+        self.monitor.store.apply([{
+            "key": key, "id": ident, "provider": "claude", "cwd": "",
+            "title": server.UNTITLED_PROJECT_WORKER, "status": status, "updated_at": stamp,
+            "detail": "Claude is working.", "can_open": False, "confirmed_live": status == "cooking",
+            "event_id": f"claude:{ident}:{status}:{stamp}"}], stamp)
+        self.monitor.project_worker_threads = {key: "claude:index:" + thread}
+        event = self.monitor.store.get(key)["event_id"]
+        self.monitor.active_project_workers = {key: (event, self.now + 10_000)} if active else {}
+
+    def show_other(self, elapsed=1):
+        other = "project:chan_fixtureCCC:thread:cmsg_fixtureCCC"
+        self.publish(self.row(other, title="Make stills", status="index_working"), observed=self.now + elapsed)
+        return self.scan(elapsed=elapsed)
+
+    def test_off_screen_threads_wait_for_the_session_match_after_launch(self):
+        tv = "project:chan_fixtureAAA:thread:cmsg_fixtureTV3"
+        self.publish(self.row(tv, title="Ship the TV app", status="index_working"))
+        self.scan()
+        # Agent Board relaunched ten seconds ago while Claude shows another
+        # project. Until local sessions are matched to threads, a thread last
+        # listed working long ago keeps its card and nothing is saved.
+        later = self.source.INDEX_COOKING_RETAIN + 5
+        self.monitor.project_links_ready = False
+        self.monitor.project_links_since = self.now + later - 10
+        row = {r["id"]: r for r in self.show_other(later)["sessions"]}[tv]
+        self.assertEqual((row["status"], row["index_stale"]), ("cooking", True))
+        self.assertEqual(self.monitor.store.get("claude:index:" + tv)["status"], "cooking")
+        # Matched, with no session on this Mac working on it: Unconfirmed.
+        self.monitor.project_links_ready = True
+        row = {r["id"]: r for r in self.show_other()["sessions"]}[tv]
+        self.assertEqual(row["status"], "disconnected")
+        self.assertIn("last showed this thread working", row["detail"])
+
+    def test_an_unconfirmed_step_saved_by_build_117_settles_from_its_session(self):
+        tv = "project:chan_fixtureAAA:thread:cmsg_fixtureTV4"
+        self.publish(self.row(tv, title="Ship the TV app", status="index_working"))
+        self.scan()
+        listed = self.now
+        # Build 117 saved Unconfirmed right after launch, stamped with the time
+        # it saved the step rather than when Claude last showed it working.
+        later = self.source.INDEX_COOKING_RETAIN + 5
+        stamp = self.now + later
+        saved = self.monitor.store.get("claude:index:" + tv)
+        with patch.object(server.time, "time", return_value=stamp):
+            self.assertIsNotNone(self.monitor._record_index_inference(
+                saved, "disconnected", stamp, "Claude last showed this thread working at 5:52 pm. "
+                "Open the project in Claude to refresh it.", f"unconfirmed:{stamp:.6f}"))
+        # Its session on this Mac had stopped a minute after it was listed.
+        self.link_worker("worker-4", tv, "ready", listed + 60)
+        self.monitor.project_links_ready = True
+        row = {r["id"]: r for r in self.show_other(later + 1)["sessions"]}[tv]
+        self.assertEqual(row["status"], "ready")
+        self.assertIn("stopped working", row["detail"])
+
+    def test_a_session_that_may_still_be_working_settles_nothing(self):
+        tv = "project:chan_fixtureAAA:thread:cmsg_fixtureTV5"
+        self.monitor.project_links_ready = True
+        self.publish(self.row(tv, title="Ship the TV app", status="index_working"))
+        self.scan()
+        # Its session reports working, but its proof lapsed for a moment.
+        later = self.source.INDEX_COOKING_RETAIN + 5
+        self.link_worker("worker-5", tv, "cooking", self.now + later - 1)
+        row = {r["id"]: r for r in self.show_other(later)["sessions"]}[tv]
+        self.assertEqual(row["status"], "cooking")
+        self.assertEqual(self.monitor.store.get("claude:index:" + tv)["status"], "cooking")
+
+    def test_a_reviewed_thread_comes_back_when_its_session_works_again(self):
+        tv = "project:chan_fixtureAAA:thread:cmsg_fixtureTV6"
+        key = "claude:index:" + tv
+        self.monitor.project_links_ready = True
+        self.publish(self.row(tv, title="Ship the TV app", status="index_needs_input"))
+        row = {r["id"]: r for r in self.scan()["sessions"]}[tv]
+        self.review(key, row["event_id"])
+        self.assertIn(tv, {r["id"] for r in self.show_other()["history"]})
+        # Off screen, its session on this Mac works on a new message: one card,
+        # in Cooking, with no separate worker card.
+        self.link_worker("worker-6", tv, "cooking", self.now + 1, active=True)
+        board = self.show_other(2)
+        cards = [r for r in board["sessions"] if r["title"] == "Ship the TV app"]
+        self.assertEqual([(r["id"], r["status"], r.get("worker_linked")) for r in cards], [(tv, "cooking", True)])
+        self.assertNotIn(tv, {r["id"] for r in board["history"]})
+        # It finishes: a minute later the new reply is Ready to review.
+        self.link_worker("worker-6", tv, "ready", self.now + 1)
+        self.assertEqual({r["id"]: r for r in self.show_other()["sessions"]}[tv]["status"], "cooking")
+        board = self.show_other(self.source.INDEX_WORKER_SETTLE + 2)
+        row = {r["id"]: r for r in board["sessions"]}[tv]
+        self.assertEqual(row["status"], "ready")
+        self.assertNotEqual(row["event_id"], self.monitor.store.get(key)["reviewed_event"])
+        # Reviewed again, it stays in History until there is newer work.
+        self.review(key, row["event_id"])
+        board = self.show_other()
+        self.assertNotIn(tv, {r["id"] for r in board["sessions"]})
+        self.assertIn(tv, {r["id"] for r in board["history"]})
+        board = self.show_other(self.source.INDEX_WORKER_SETTLE + 40)
+        self.assertNotIn(tv, {r["id"] for r in board["sessions"]})
+        self.assertIn(tv, {r["id"] for r in board["history"]})
 
     def test_a_late_window_reading_keeps_the_board_until_the_grace_ends(self):
         self.publish(self.row())

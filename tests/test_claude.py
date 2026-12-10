@@ -1187,6 +1187,29 @@ Build a dashboard showing aircraft near the TV.
         self.write(self.assistant(timestamp=self.now - 1))
         self.assertNotIn("project_worker_active_until", self.scan())
 
+    def test_compaction_mid_turn_keeps_the_turn_and_its_proof(self):
+        self.desktop_metadata(remoteControlSpawn={"projectThreadChild": True, "rcChild": True})
+        start = self.now - 400
+        self.write(self.prompt(timestamp=start))
+        tool = self.assistant(stop_reason="tool_use", timestamp=start + 5)
+        tool["message"]["content"] = [{"type": "tool_use", "name": "Bash", "id": "t"}]
+        self.write(tool)
+        self.registry(pid=os.getpid(), status="busy", statusUpdatedAt=(start + 1) * 1000)
+        before = self.scan()
+        self.assertIn("project_worker_active_until", before)
+        # Compaction writes a boundary and a summary stamped before the turn.
+        self.write({"type": "system", "subtype": "compact_boundary", "timestamp": self.now - 30,
+                    "uuid": "boundary-1"})
+        summary = self.prompt("summary-1", timestamp=start - 120)
+        summary.update(isCompactSummary=True, isVisibleInTranscriptOnly=True)
+        summary["message"]["content"] = "This session is being continued from a previous conversation."
+        self.write(summary)
+        after = self.scan()
+        self.assertEqual((after["status"], after["event_id"], after["updated_at"]),
+                         (before["status"], before["event_id"], before["updated_at"]))
+        self.assertIn("project_worker_active_until", after)
+        self.assertNotIn("continued from a previous conversation", after["title"])
+
     def test_running_registry_worker_uses_verified_process_and_its_own_status_timestamp(self):
         self.desktop_metadata(remoteControlSpawn={"projectThreadChild": True, "rcChild": True})
         self.registry(pid=os.getpid(), status="busy", statusUpdatedAt=self.now - 2)

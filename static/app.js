@@ -536,9 +536,11 @@
       const retry = Number.isFinite(provider?.retry_at) && provider.retry_at > now()
         ? `Retrying in ${Math.max(1, Math.ceil((provider.retry_at - now()) / 60))}m.` : "";
       // Codex writes its usage only while it runs, so a quiet Codex leaves an
-      // older reading. That is expected until the weekly window resets.
+      // older reading. That is expected until the weekly window resets. The
+      // collector marks such a reading as waiting for a newer one; rate limits
+      // and access problems are reported above.
       const resetPassed = provider?.windows?.some(window => Number.isFinite(window.reset_at) && window.reset_at > 0 && window.reset_at <= now());
-      const quietLocal = id === "codex" && local && stale && !!observed && connected && !resetPassed && !provider?.error;
+      const quietLocal = id === "codex" && local && stale && !!observed && connected && !resetPassed;
       let text = "";
       if (sample) text = id === "codex" ? "This is a sample weekly reading." : "";
       else if (rateLimited) text = ["Usage checks are temporarily rate limited.", observed ? `Last reading ${elapsed(observed)} ago.` : "", retry].filter(Boolean).join(" ");

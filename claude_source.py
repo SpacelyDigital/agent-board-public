@@ -353,7 +353,8 @@ def _prompt_caption(text: Any) -> str:
 
 def _real_user_text(event: dict) -> str:
     if (event.get("type") != "user" or event.get("isMeta") or event.get("isSidechain")
-            or event.get("agentId") or "toolUseResult" in event or event.get("promptSource") == "system"):
+            or event.get("agentId") or "toolUseResult" in event or event.get("promptSource") == "system"
+            or event.get("isCompactSummary") is True):
         return ""
     message = event.get("message")
     if not isinstance(message, dict):
@@ -511,6 +512,11 @@ class _TranscriptConsumer:
                     background.result(task_id, result_tool_id, stamp)
                 if not state["turn_id"] and event.get("promptId"):
                     state["turn_id"] = str(event["promptId"])
+            elif event.get("isCompactSummary") is True:
+                # Compaction restates the conversation as a user record, often
+                # stamped before the turn it lands in. It is not a prompt: the
+                # turn keeps its identity, start and working state.
+                pass
             elif not event.get("isMeta") and (text.strip() or blocks):
                 link = _wake_thread(text) if "<wake " in text else None
                 if link and (link[2] or not state.get("project_thread")):

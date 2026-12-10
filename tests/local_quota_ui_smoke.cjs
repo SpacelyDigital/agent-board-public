@@ -106,7 +106,8 @@ async function main() {
     assert.equal(await codexCredits.locator('.usage-value').textContent(), '0');
     assert.equal(await codexCredits.getByRole('link').count(), 0);
 
-    await phase([claude, codex({amount: -12.5, unit: 'credits', observed_at: at - 180, stale: true})]);
+    await phase([claude, {...codex({amount: -12.5, unit: 'credits', observed_at: at - 180, stale: true}),
+      stale: true, error: 'Waiting for another verified local usage reading.'}]);
     await codexCredits.locator('.usage-value').filter({hasText: '-13'}).waitFor();
     // A quiet Codex leaves an older local reading; the note explains it plainly.
     assert.match(await codexNote.textContent(), /last session, 3m ago\. It updates the next time Codex runs/);
