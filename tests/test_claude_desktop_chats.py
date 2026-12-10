@@ -86,7 +86,9 @@ class ClaudeDesktopChatTests(unittest.TestCase):
         state = self.scan()
         self.assertEqual(state["attention_count"], 0)
         with patch.object(server.time, "time", return_value=self.now):
-            self.assertIsNone(self.monitor.indexed_project(row["key"]))
+            # Off screen, the saved thread keeps its card actions and link.
+            self.assertEqual(self.monitor.indexed_project(row["key"])["key"], row["key"])
+            self.assertIsNone(self.monitor.indexed_project("claude:index:project:chan_unknown:thread:cmsg_unknown"))
             saved, = self.monitor.saved_desktop_page()["rows"]
         self.assertEqual(saved["last_observed_status"], "needs_you")
         self.assertEqual(show("index_needs_input")["history"][0]["event_id"], first)

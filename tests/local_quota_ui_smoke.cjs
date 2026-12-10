@@ -108,7 +108,9 @@ async function main() {
 
     await phase([claude, codex({amount: -12.5, unit: 'credits', observed_at: at - 180, stale: true})]);
     await codexCredits.locator('.usage-value').filter({hasText: '-13'}).waitFor();
-    assert.match(await codexNote.textContent(), /stale.*3m/);
+    // A quiet Codex leaves an older local reading; the note explains it plainly.
+    assert.match(await codexNote.textContent(), /last session, 3m ago\. It updates the next time Codex runs/);
+    assert.equal(await codexNote.evaluate(node => node.classList.contains('stale')), false);
 
     await phase([provider('claude', [], {error: 'Keychain has not allowed access to Claude Safe Storage. No permission prompt was opened.', error_code: 'claude_account_access_required'}), codex({amount: '0', unit: 'credits'})]);
     await codexCredits.locator('.usage-value').filter({hasText: 'Unavailable'}).waitFor();

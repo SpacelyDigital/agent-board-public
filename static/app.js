@@ -535,10 +535,15 @@
       const accessNeeded = provider?.error_code === "claude_account_access_required";
       const retry = Number.isFinite(provider?.retry_at) && provider.retry_at > now()
         ? `Retrying in ${Math.max(1, Math.ceil((provider.retry_at - now()) / 60))}m.` : "";
+      // Codex writes its usage only while it runs, so a quiet Codex leaves an
+      // older reading. That is expected until the weekly window resets.
+      const resetPassed = provider?.windows?.some(window => Number.isFinite(window.reset_at) && window.reset_at > 0 && window.reset_at <= now());
+      const quietLocal = id === "codex" && local && stale && !!observed && connected && !resetPassed && !provider?.error;
       let text = "";
       if (sample) text = id === "codex" ? "This is a sample weekly reading." : "";
       else if (rateLimited) text = ["Usage checks are temporarily rate limited.", observed ? `Last reading ${elapsed(observed)} ago.` : "", retry].filter(Boolean).join(" ");
       else if (accessNeeded) text = ["Allow Claude account access in Settings.", observed ? `Last reading ${elapsed(observed)} ago.` : ""].filter(Boolean).join(" ");
+      else if (quietLocal) text = `From Codex's last session, ${elapsed(observed)} ago. It updates the next time Codex runs.`;
       else if (stale && observed) text = `This reading is stale; last updated ${elapsed(observed)} ago.`;
       else if (!connected && attemptedConnection) text = "The monitor is disconnected.";
       else if (provider?.error) text = provider.error;
@@ -551,7 +556,7 @@
       }
       else if (provider && !provider.available && !provider.loading) text = "No usage reading is available.";
       note.hidden = !text;
-      note.classList.toggle("stale", !!stale || rateLimited);
+      note.classList.toggle("stale", (!!stale && !quietLocal) || rateLimited);
       setText(note, text);
       note.title = observed ? `Last usage reading: ${localTimestamp(observed)}` : "";
       hasNotes ||= !!text;

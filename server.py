@@ -1018,9 +1018,15 @@ class Monitor:
         with self.lock:
             view = self.desktop_views.get("claude")
             ident = key.removeprefix("claude:index:")
-            if not view or ident not in view.current_index(time.time()):
+            if not view or not ident.startswith("project:"):
                 return None
-            return self.store.get(key)
+            row = self.store.get(key)
+            # Off-screen threads stay on the board with their last state, so
+            # their cards keep working: open, Review, snooze, rename and move.
+            # The link names the project and thread, not the visible window.
+            if row is None or row.get("source_kind") != "desktop_project_index":
+                return None
+            return row
 
     def open_desktop_chat(self, key):
         with self.lock:
