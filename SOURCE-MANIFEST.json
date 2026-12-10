@@ -144,8 +144,8 @@
     },
     {
       "path": "claude_source.py",
-      "bytes": 92082,
-      "sha256": "44c976c02dd7aeb0f35b1f279a5e59cbc6337eeef74988202f10d608acd6876d",
+      "bytes": 92438,
+      "sha256": "24dc2acfe30030d5a4358c37e9d0de6100d4d2c43d5a2ed68b661e99d1054f08",
       "mode": 420
     },
     {
@@ -462,8 +462,8 @@
     },
     {
       "path": "server.py",
-      "bytes": 123639,
-      "sha256": "1cc91154af57ba70d4f563bb2bf99f6e8296a3dbe9559a4053758554884f6564",
+      "bytes": 129199,
+      "sha256": "3feb0f5132f01cbad976a6d46d3ed0a423b6d0dc586bde2e05388c3011c41adf",
       "mode": 420
     },
     {
@@ -510,8 +510,8 @@
     },
     {
       "path": "static/app.js",
-      "bytes": 72844,
-      "sha256": "e54a07f640e8d474696b407feb8cebbb997fb1f63a9a00de0e8e360afd9a3dc5",
+      "bytes": 72957,
+      "sha256": "694e50a79f0bf69439e3a24164583c7f4ce2543a70af4ab3ce27b1d6b9c5592a",
       "mode": 420
     },
     {
@@ -786,8 +786,8 @@
     },
     {
       "path": "tests/local_quota_ui_smoke.cjs",
-      "bytes": 11960,
-      "sha256": "a0f59338f475621f8f2441f04b336fdaefdf1d05e35c3bb029979bf00f892437",
+      "bytes": 12044,
+      "sha256": "66d12267884e50744b6af799762e5f0dd1627365676e3242928e72dfbd5b9317",
       "mode": 420
     },
     {
@@ -948,14 +948,14 @@
     },
     {
       "path": "tests/test_claude.py",
-      "bytes": 89784,
-      "sha256": "0f0b9fcac60b6921bc7bd324fe1b56f165d297e019294b39c6376f54c645e970",
+      "bytes": 91233,
+      "sha256": "64169436951ef0d6fa224c52414bb91d54c8ab7dc041317a28f1c04e2337a2ad",
       "mode": 420
     },
     {
       "path": "tests/test_claude_desktop_chats.py",
-      "bytes": 34676,
-      "sha256": "0aaa97bcea517ccb8d2e2a99b0eee7eaf6cd6dc7886d6eb8760c25f3ca2ed65d",
+      "bytes": 43489,
+      "sha256": "81976ce82f1ad0fe482bcd31ea2e87d62ad6a253aca2d48b3559751bc599300b",
       "mode": 420
     },
     {
