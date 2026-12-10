@@ -462,8 +462,8 @@
     },
     {
       "path": "server.py",
-      "bytes": 129199,
-      "sha256": "3feb0f5132f01cbad976a6d46d3ed0a423b6d0dc586bde2e05388c3011c41adf",
+      "bytes": 130533,
+      "sha256": "55817ace8111b0b1d885096fcfd9aea9b110e84bcae14ecb09b18ed165da3d44",
       "mode": 420
     },
     {
@@ -954,8 +954,8 @@
     },
     {
       "path": "tests/test_claude_desktop_chats.py",
-      "bytes": 43489,
-      "sha256": "81976ce82f1ad0fe482bcd31ea2e87d62ad6a253aca2d48b3559751bc599300b",
+      "bytes": 46138,
+      "sha256": "fad03331e901f19da80f90920858a862bf19fbdba6001b87ba1523d5e203a354",
       "mode": 420
     },
     {
